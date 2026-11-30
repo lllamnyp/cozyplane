@@ -50,6 +50,15 @@ type VPCSpec struct {
 	// MTU is the MTU advertised to ports in this VPC. Zero selects the
 	// controller default.
 	MTU int32
+
+	// ProviderNetworkRef makes the VPC VLAN-backed (docs/vlan-vpc.md §4.2).
+	// Immutable; nil means an overlay VPC.
+	ProviderNetworkRef *ProviderNetworkRef
+}
+
+// ProviderNetworkRef names a cluster-scoped ProviderNetwork.
+type ProviderNetworkRef struct {
+	Name string
 }
 
 // VPCGatewayPhase is the lifecycle phase of a VPCGateway.
@@ -628,6 +637,74 @@ type HostFirewallList struct {
 	metav1.ListMeta
 
 	Items []HostFirewall
+}
+
+// ProviderNetworkLink says where the VLAN is on each selected node.
+type ProviderNetworkLink struct {
+	Interface    string
+	VLANID       int32
+	NodeSelector metav1.LabelSelector
+}
+
+// ProviderNetworkRange is an inclusive range of addresses.
+type ProviderNetworkRange struct {
+	Start string
+	End   string
+}
+
+// ProviderNetworkSubnet is the external network's address plan.
+type ProviderNetworkSubnet struct {
+	CIDRs            []string
+	Gateway          string
+	AllocationRanges []ProviderNetworkRange
+	ExcludeIPs       []string
+}
+
+// ProviderNetworkSpec declares a physical network segment and the one VPC it
+// backs.
+type ProviderNetworkSpec struct {
+	Link   ProviderNetworkLink
+	MTU    int32
+	Subnet ProviderNetworkSubnet
+	VPCRef *VPCRef
+}
+
+// ProviderNetworkNodes counts the nodes a network selects and those that
+// realized it.
+type ProviderNetworkNodes struct {
+	Ready    int32
+	Selected int32
+}
+
+// ProviderNetworkStatus is the observed state of a ProviderNetwork.
+type ProviderNetworkStatus struct {
+	VPCVNI     int32
+	Nodes      ProviderNetworkNodes
+	Conditions []metav1.Condition
+}
+
+// +genclient
+// +genclient:nonNamespaced
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+// ProviderNetwork is the operator's declaration of a physical VLAN that backs
+// one VPC (docs/vlan-vpc.md).
+type ProviderNetwork struct {
+	metav1.TypeMeta
+	metav1.ObjectMeta
+
+	Spec   ProviderNetworkSpec
+	Status ProviderNetworkStatus
+}
+
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+// ProviderNetworkList is a list of ProviderNetwork objects.
+type ProviderNetworkList struct {
+	metav1.TypeMeta
+	metav1.ListMeta
+
+	Items []ProviderNetwork
 }
 
 // Condition types surfaced in NATGateway status (docs/vpc-egress.md §2.1).

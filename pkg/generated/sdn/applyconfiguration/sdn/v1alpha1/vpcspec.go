@@ -29,6 +29,11 @@ type VPCSpecApplyConfiguration struct {
 	// MTU is the MTU advertised to ports in this VPC. Zero selects the
 	// controller default.
 	MTU *int32 `json:"mtu,omitempty"`
+	// ProviderNetworkRef makes this VPC VLAN-backed: its transport is the
+	// named ProviderNetwork's VLAN instead of the overlay (docs/vlan-vpc.md
+	// §4.2). The binding is live only while the network's spec.vpcRef names
+	// this VPC back. Immutable; absent means an overlay VPC.
+	ProviderNetworkRef *ProviderNetworkRefApplyConfiguration `json:"providerNetworkRef,omitempty"`
 }
 
 // VPCSpecApplyConfiguration constructs a declarative configuration of the VPCSpec type for use with
@@ -52,5 +57,13 @@ func (b *VPCSpecApplyConfiguration) WithCIDRs(values ...string) *VPCSpecApplyCon
 // If called multiple times, the MTU field is set to the value of the last call.
 func (b *VPCSpecApplyConfiguration) WithMTU(value int32) *VPCSpecApplyConfiguration {
 	b.MTU = &value
+	return b
+}
+
+// WithProviderNetworkRef sets the ProviderNetworkRef field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ProviderNetworkRef field is set to the value of the last call.
+func (b *VPCSpecApplyConfiguration) WithProviderNetworkRef(value *ProviderNetworkRefApplyConfiguration) *VPCSpecApplyConfiguration {
+	b.ProviderNetworkRef = value
 	return b
 }
