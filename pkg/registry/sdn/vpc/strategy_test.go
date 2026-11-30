@@ -104,3 +104,40 @@ func TestValidateUpdateRatchets(t *testing.T) {
 		t.Fatal("changing the CIDR to garbage should be rejected")
 	}
 }
+
+// A VPC's transport is fixed at creation: its Ports were wired for the overlay
+// or for the VLAN, never both (docs/vlan-vpc.md §4.2).
+func TestProviderNetworkRefImmutable(t *testing.T) {
+	s := newStrategyForTest(t)
+	overlay := vpcWith([]string{"10.139.0.0/24"}, 0)
+	vlan := overlay.DeepCopy()
+	vlan.Spec.ProviderNetworkRef = &sdn.ProviderNetworkRef{Name: "vlan139"}
+	other := overlay.DeepCopy()
+	other.Spec.ProviderNetworkRef = &sdn.ProviderNetworkRef{Name: "vlan140"}
+
+	if errs := s.Validate(context.Background(), vlan); len(errs) != 0 {
+		t.Fatalf("a VLAN-backed VPC was refused at create: %v", errs)
+	}
+	for _, c := range []struct {
+		name     string
+		old, new *sdn.VPC
+	}{
+		{"overlay to VLAN", overlay, vlan},
+		{"VLAN to overlay", vlan, overlay},
+		{"VLAN to another VLAN", vlan, other},
+	} {
+		if errs := s.ValidateUpdate(context.Background(), c.new, c.old); len(errs) == 0 {
+			t.Errorf("%s: accepted", c.name)
+		}
+	}
+	same := vlan.DeepCopy()
+	same.Spec.MTU = 1400
+	if errs := s.ValidateUpdate(context.Background(), same, vlan); len(errs) != 0 {
+		t.Errorf("an unrelated change to a VLAN-backed VPC was refused: %v", errs)
+	}
+	empty := overlay.DeepCopy()
+	empty.Spec.ProviderNetworkRef = &sdn.ProviderNetworkRef{}
+	if errs := s.Validate(context.Background(), empty); len(errs) == 0 {
+		t.Error("an empty providerNetworkRef was accepted")
+	}
+}
