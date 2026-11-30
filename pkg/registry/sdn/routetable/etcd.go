@@ -21,6 +21,7 @@ import (
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
 	"github.com/lllamnyp/cozyplane/pkg/registry"
+	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/vlanvpc"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/registry/generic"
@@ -29,8 +30,9 @@ import (
 )
 
 // NewREST returns RESTStorage objects for RouteTables and their /status subresource.
-func NewREST(scheme *runtime.Scheme, optsGetter generic.RESTOptionsGetter) (*registry.REST, *StatusREST, error) {
+func NewREST(scheme *runtime.Scheme, optsGetter generic.RESTOptionsGetter, vlan *vlanvpc.Guard) (*registry.REST, *StatusREST, error) {
 	strategy := NewStrategy(scheme)
+	strategy.vlan = vlan
 
 	store := &genericregistry.Store{
 		NewFunc:                   func() runtime.Object { return &sdn.RouteTable{} },
