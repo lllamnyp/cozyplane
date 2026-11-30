@@ -119,6 +119,9 @@ func podGateway(ip net.IP) net.IP {
 type NetConf struct {
 	types.NetConf
 	MTU int `json:"mtu,omitempty"`
+	// VPC names the VPC a secondary attachment joins, in the AnnotationVPC syntax. Read only when the
+	// runtime asks for an interface other than eth0 (a Multus NetworkAttachmentDefinition delegating to cozyplane).
+	VPC string `json:"vpc,omitempty"`
 }
 
 // k8sArgs are the Kubernetes-specific CNI_ARGS passed by kubelet.
@@ -214,6 +217,9 @@ func cmdAdd(args *skel.CmdArgs) error {
 	if err != nil {
 		return err
 	}
+	if isSecondary(args) {
+		return addSecondary(ctx, args, conf, podNS, podName, podUID)
+	}
 
 	// Resolve VPC membership from the pod annotations (best-effort: if the API
 	// is unreachable, fall back to the default network).
@@ -227,11 +233,7 @@ func cmdAdd(args *skel.CmdArgs) error {
 			claimName = pod.Annotations[sdnv1alpha1.AnnotationPortClaim]
 			// Snapshot the pod's labels for SecurityGroup membership: the
 			// controller resolves Port.status.groups from this claim-time copy.
-			if len(pod.Labels) > 0 {
-				if b, e := json.Marshal(pod.Labels); e == nil {
-					podLabels = string(b)
-				}
-			}
+			podLabels = podLabelsJSON(pod.Labels)
 		}
 	}
 
@@ -274,6 +276,18 @@ func cmdAdd(args *skel.CmdArgs) error {
 		}
 	}
 	return types.PrintResult(result, conf.CNIVersion)
+}
+
+// podLabelsJSON is the claim-time copy of a pod's labels stamped on its Ports (AnnotationPodLabels); empty without labels.
+func podLabelsJSON(labels map[string]string) string {
+	if len(labels) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(labels)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // parseVPCRef splits the vpc annotation value into (owner namespace, name). The
@@ -711,6 +725,11 @@ func rebindPodIdentity(ctx context.Context, client sdnclientset.Interface, p *sd
 
 // attachPort returns a pod's VPC IP, pinned MAC (nil without a PortClaim), Port, and whether the Port pre-existed.
 func attachPort(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim, podLabels, routeTable string) (net.IP, net.HardwareAddr, *sdnv1alpha1.Port, bool, error) {
+	return attachPortOn(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, "", claim, podLabels, routeTable)
+}
+
+// attachPortOn is attachPort for the pod interface iface; empty means the primary interface.
+func attachPortOn(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID, iface string, claim *sdnv1alpha1.PortClaim, podLabels, routeTable string) (net.IP, net.HardwareAddr, *sdnv1alpha1.Port, bool, error) {
 	_, ipnet, err := net.ParseCIDR(vpc.Spec.CIDRs[0])
 	if err != nil {
 		return nil, nil, nil, false, fmt.Errorf("parse vpc CIDR: %w", err)
@@ -786,6 +805,9 @@ func attachPort(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1al
 			labelPodNS:        podNS,
 			labelPodName:      podName,
 			labelPodUID:       podUID,
+		}
+		if iface != "" {
+			labels[sdnv1alpha1.LabelPodInterface] = iface
 		}
 		spec := sdnv1alpha1.PortSpec{
 			VPCRef: sdnv1alpha1.VPCRef{Namespace: vpcNS, Name: vpc.Name},
@@ -1185,6 +1207,9 @@ func configureHostVeth(name string, podIPs []net.IP, netID uint32, podMAC net.Ha
 func cmdDel(args *skel.CmdArgs) error {
 	ctx, cancel := operationContext()
 	defer cancel()
+	if isSecondary(args) {
+		return delSecondary(ctx, args)
+	}
 
 	// Clear the ports map entries; the host veths (and their tc filters) go
 	// with the pod veths deleted below. Capture the VPC veth's net id first so the
@@ -1212,6 +1237,8 @@ func cmdDel(args *skel.CmdArgs) error {
 	if podUID != "" {
 		selector = labelPodUID + "=" + podUID
 	}
+	// A secondary attachment's Port is released by its own DEL, which the runtime issues per interface.
+	selector += ",!" + sdnv1alpha1.LabelPodInterface
 	if client, e := sdnClient(); e == nil && (podUID != "" || (podNS != "" && podName != "")) {
 		if list, e := client.SdnV1alpha1().Ports().List(ctx, metav1.ListOptions{
 			LabelSelector: selector,

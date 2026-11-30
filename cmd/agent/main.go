@@ -1488,6 +1488,10 @@ func severLocalPort(ctx context.Context, core kubernetes.Interface, localFactory
 	// The underlay address comes from the pod's FabricIP claim, not from a copy
 	// on the Port (docs/api-groups.md).
 	fabric := fabricByPodUID(localFactory, port.Labels[sdnv1alpha1.LabelPodUID])
+	if port.Labels[sdnv1alpha1.LabelPodInterface] != "" {
+		// A secondary attachment has no bridge; the pod's fabric IP belongs to its primary interface, which stays up.
+		fabric = ""
+	}
 	severed, err := datapath.SeverLocal(net_, net.ParseIP(port.Spec.IP), fabric)
 	if err != nil {
 		log.Error("sever local port", "port", port.Name, "err", err)
