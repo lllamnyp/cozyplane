@@ -18,6 +18,8 @@ spec:
   config: '{"cniVersion": "1.0.0", "type": "cozyplane", "vpc": "vpc-b"}'
 ```
 
+The meta-plugin has to be what kubelet runs: kubelet takes the lexically first conflist in `/etc/cni/net.d`, and Multus writes `00-multus.conf`, so cozyplane's own conflist must sort after it (`cniConfName: 05-cozyplane.conflist`, say) and be named as Multus's primary network. The agent removes a cozyplane conflist it finds under any other name, so renaming it on a running cluster does not leave the old file in charge.
+
 `vpc` takes the `sdn.cozystack.io/vpc` syntax: `<vpc>` in the pod's namespace, or `<owner-ns>/<vpc>`. The plugin recognises a secondary attachment by the interface name it is asked for (anything but `eth0`) and refuses one whose configuration names no VPC.
 
 What a secondary interface gets:
