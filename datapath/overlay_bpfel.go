@@ -428,9 +428,9 @@ type overlayVpcCounter struct {
 	TxBytes   uint64
 	RxPackets uint64
 	RxBytes   uint64
-	NsPackets [3][2]uint64
-	NsBytes   [3][2]uint64
-	NsDenied  [3]uint64
+	NsPackets [4][2]uint64
+	NsBytes   [4][2]uint64
+	NsDenied  [4]uint64
 }
 
 type overlayVpcNat struct {
@@ -521,6 +521,7 @@ const (
 	overlayProgCozyplaneLbIngress   = "cozyplane_lb_ingress"
 	overlayProgCozyplaneNatReverse  = "cozyplane_nat_reverse"
 	overlayProgCozyplaneToPod       = "cozyplane_to_pod"
+	overlayProgCozyplaneVlanEgress  = "cozyplane_vlan_egress"
 	overlayProgCozyplaneVpcEgress   = "cozyplane_vpc_egress"
 )
 
@@ -575,6 +576,7 @@ type overlayProgramSpecs struct {
 	CozyplaneLbIngress   *ebpf.ProgramSpec `ebpf:"cozyplane_lb_ingress"`
 	CozyplaneNatReverse  *ebpf.ProgramSpec `ebpf:"cozyplane_nat_reverse"`
 	CozyplaneToPod       *ebpf.ProgramSpec `ebpf:"cozyplane_to_pod"`
+	CozyplaneVlanEgress  *ebpf.ProgramSpec `ebpf:"cozyplane_vlan_egress"`
 	CozyplaneVpcEgress   *ebpf.ProgramSpec `ebpf:"cozyplane_vpc_egress"`
 }
 
@@ -837,6 +839,7 @@ type overlayPrograms struct {
 	CozyplaneLbIngress   *ebpf.Program `ebpf:"cozyplane_lb_ingress"`
 	CozyplaneNatReverse  *ebpf.Program `ebpf:"cozyplane_nat_reverse"`
 	CozyplaneToPod       *ebpf.Program `ebpf:"cozyplane_to_pod"`
+	CozyplaneVlanEgress  *ebpf.Program `ebpf:"cozyplane_vlan_egress"`
 	CozyplaneVpcEgress   *ebpf.Program `ebpf:"cozyplane_vpc_egress"`
 }
 
@@ -851,6 +854,7 @@ func (p *overlayPrograms) Close() error {
 		p.CozyplaneLbIngress,
 		p.CozyplaneNatReverse,
 		p.CozyplaneToPod,
+		p.CozyplaneVlanEgress,
 		p.CozyplaneVpcEgress,
 	)
 }

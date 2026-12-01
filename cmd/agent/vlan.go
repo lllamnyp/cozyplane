@@ -238,6 +238,11 @@ func watchProviderNetworks(ctx context.Context, factory sdninformers.SharedInfor
 			if err := mgr.EnsureVPCCounter(w.net); err != nil {
 				log.Warn("seed vpc counter", "net", w.net, "err", err)
 			}
+			// Anti-spoofing drops count here (docs/vlan-vpc.md §5.8); the
+			// security-group watcher seeds only grouped nets.
+			if err := mgr.EnsureSGDrop(w.net); err != nil {
+				log.Warn("seed sg_drops", "net", w.net, "err", err)
+			}
 			n, err := datapath.SyncVLANPorts(w.net, l.Ifindex)
 			if err != nil {
 				log.Error("sync VLAN ports", "providerNetwork", w.name, "err", err)

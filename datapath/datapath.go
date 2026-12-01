@@ -132,6 +132,9 @@ func (m *Manager) Load(vni uint32) error {
 		4: m.objs.CozyplaneVpcEgress,
 		5: m.objs.CozyplaneFromPod,
 		6: m.objs.CozyplaneNatReverse,
+		// Slot 7 is the VLAN arm (docs/vlan-vpc.md §5.2): from_pod hands it
+		// every frame of a VLAN Port; unpopulated, those Ports are isolated.
+		7: m.objs.CozyplaneVlanEgress,
 	} {
 		if err := m.objs.LbProg.Put(slot, uint32(prog.FD())); err != nil {
 			return fmt.Errorf("populate vpc egress tail-call slot %d: %w", slot, err)
