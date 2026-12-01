@@ -976,6 +976,27 @@ after the VPC is deleted, and a cross-namespace ownerRef is not an option.
 Deployment events map back to their VPC, so a manually deleted gateway
 self-heals.
 
+### VLAN-backed VPCs
+
+A VPC with `spec.providerNetworkRef` rides a physical VLAN instead of Geneve
+([vlan-vpc.md](vlan-vpc.md)). The controller holds it `Pending` until its
+`ProviderNetwork` names it back; `ProviderNetworkReconciler` reports the binding
+and the realized node count. The agent's `watchProviderNetworks` realizes the
+link of each bound network selecting its node (an 8021q subinterface, or an
+untagged parent it also uses itself), attaches `from_uplink` there, writes
+`vlan_nets`/`vlan_links`/`vlan_vids`, keeps `vlan_fdb`, the link's unicast
+filter and the `vlan_flood` copy list in step with the local Ports' veth
+records, and labels the node `providernetwork.sdn.cozystack.io/<name>`. The CNI
+marks a VLAN Port's `ports` entry with `PORT_F_VLAN` and its veth record with
+`vlan=1`. In the datapath, `from_pod` tail-calls `vlan_egress` (slot 7) for
+every frame of such a Port; broadcast and multicast go through `vlan_flood`
+(slot 8), which hands a shared link's frame back to `from_uplink` (slot 9).
+`VLAN_MARK` (bit 23) marks a frame to or from the wire, `VLAN_EW` (bit 24) one
+between two Ports on the node, `VLAN_FLOODED` (bit 25) the re-entry; `to_pod`
+admits the first two through a short path, and the uplink egress lets a
+`VLAN_MARK` frame pass untouched. `datapath/vlan_bpf_test.go` runs these
+programs in the kernel (`COZYPLANE_BPF_TEST=1`, as root).
+
 ### Why the plugin needs a kubeconfig
 
 The plugin runs in the host mount namespace and can't read the agent pod's
