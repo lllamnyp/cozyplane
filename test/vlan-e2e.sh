@@ -16,8 +16,8 @@
 # Both workers carry the VLAN; the control-plane node does not (it is not
 # selected), which is check 1's negative half.
 #
-# Checks (numbered as in docs/vlan-vpc.md §9.1): 1-7, 10 and 11, the scope of
-# increment 3. 8 (flooding) and 9 (migration) belong to later increments.
+# Checks (numbered as in docs/vlan-vpc.md §9.1): 1-8, 10 and 11, the scope of
+# increments 3 and 4. 9 (migration) belongs to increment 5.
 #
 # Usage:
 #   test/vlan-e2e.sh            # build image, create cluster, run, tear down
@@ -248,6 +248,20 @@ check "p2 resolved p3's pinned MAC" sh -c "$K -n $NS exec p2 -- ip neigh show 10
 wait
 check "cross-node frames cross the switch tagged $VID" grep -q "00:50:56:00:00:42 > 00:50:56:00:00:43.*vlan $VID" /tmp/vlan-e2e-sw.txt
 refute "same-node frames never reach the switch" grep -Eq "(00:50:56:00:00:42 > [^,]*$(E p1 cat /sys/class/net/eth0/address))" /tmp/vlan-e2e-sw.txt
+
+# ---------------------------------------------------------------------------
+phase "8. broadcast reaches every VLAN Port on every node, and nothing else"
+EXTMAC=$($X cat /sys/class/net/eth0/address)
+for p in p1 p2 p3 o1; do
+  $K -n "$NS" exec "$p" -- timeout 8 tcpdump -ni eth0 -c 1 "arp and ether src $EXTMAC" > "/tmp/vlan-e2e-bcast-$p.txt" 2>/dev/null &
+done
+sleep 2
+$X arping -c3 -U -I eth0.$VID 10.139.0.10 >/dev/null 2>&1
+wait
+for p in p1 p2 p3; do
+  check "$p received the external host's GARP" grep -q "ARP" "/tmp/vlan-e2e-bcast-$p.txt"
+done
+refute "the overlay VPC pod did not" grep -q "ARP" /tmp/vlan-e2e-bcast-o1.txt
 
 # ---------------------------------------------------------------------------
 phase "5. kubelet keeps reaching the Port through the fabric bridge"

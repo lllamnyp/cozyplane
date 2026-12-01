@@ -1,6 +1,6 @@
 # VLAN-backed VPCs: a tenant network on a physical VLAN
 
-Status: **DESIGN 2026-12-01; increments 1 to 3 built (§11).** Where building
+Status: **DESIGN 2026-12-01; increments 1 to 4 built (§11).** Where building
 it showed the design wrong, the text below was corrected and says so. A VPC whose transport is a
 physical VLAN on the node uplink instead of the Geneve overlay. A VM attached
 through a cozyplane `Port` gets an address in an external network (an external
@@ -433,6 +433,17 @@ From the VLAN:
 - The bound of 64 Ports per VLAN per node is a verifier-friendly constant and an
   operational limit (§8).
 
+As built: the copies are made by a `vlan_flood` program (`lb_prog` slot 8)
+that both arms tail-call. From the wire, every broadcast or multicast frame
+other than an ARP request for a local Port is copied, ARP requests for other
+hosts included (guests ignore them; telling them apart is not worth the
+verifier budget). The original then goes on as `from_uplink` would have sent
+it: to the kernel on a dedicated link, and on a shared link back into
+`from_uplink` (slot 9, marked so it skips the VLAN arm) because it may be for
+the node itself. The CNI keeps the copy list as Ports come and go, under a
+file lock shared with the agent, whose periodic pass rewrites it from the veth
+records; the CNI refuses the 65th Port of a net on a node.
+
 ### 5.6 East-west and placement independence
 
 | path | transport | egress policy | ingress policy |
@@ -784,7 +795,7 @@ flood, the 64-Port bound) remain open.
 
 ## 11. Increments, in dependency order
 
-Increments 1 to 3 are built; 4 and later are not.
+Increments 1 to 4 are built; 5 and later are not.
 
 1. **API and registry**: `ProviderNetwork`, `VPC.spec.providerNetworkRef`, the
    two-halves status, refusals of §4.4.
