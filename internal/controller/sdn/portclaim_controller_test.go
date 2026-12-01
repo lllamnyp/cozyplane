@@ -359,3 +359,22 @@ func TestMapPodToClaimFollowsPreClaimPod(t *testing.T) {
 		t.Errorf("finished pre-claim pod enqueued %v, want [%v]", reqs, want)
 	}
 }
+
+// A launcher naming the claim among its secondary interfaces' claims gets the Port, as one naming it as primary does.
+func TestPortClaimRebindsSecondaryClaimPod(t *testing.T) {
+	pod := claimPod("launcher-b", "pod-b", "node-b", corev1.PodRunning)
+	pod.Annotations = map[string]string{
+		sdnv1alpha1.AnnotationPortClaim:  "vm1-primary",
+		sdnv1alpha1.AnnotationPortClaims: "vm1-other, vm1",
+	}
+	r := newPCReconciler(t, newPortClaim("vm1", "u1"), claimedPortOn("vm1", "u1", "", "pod-a"), pod)
+	reconcileClaim(t, r, "vm1")
+
+	p := getClaimPort(t, r)
+	if p.Spec.Node != "node-b" || p.Labels[sdnv1alpha1.LabelPodUID] != "pod-b" {
+		t.Errorf("port = node %q pod %q, want node-b and pod-b", p.Spec.Node, p.Labels[sdnv1alpha1.LabelPodUID])
+	}
+	if got := PodPortClaim(pod); len(got) != 3 {
+		t.Errorf("PodPortClaim = %v, want the primary and both secondary claims", got)
+	}
+}
