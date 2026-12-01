@@ -483,6 +483,9 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 		if err = datapath.AddUnicastFilter(vlan.linkIfindex, podMAC); err != nil {
 			return err
 		}
+		if err = datapath.AddVLANFloodPort(uint32(vpc.Status.VNI), hv.Attrs().Index); err != nil {
+			return err
+		}
 	}
 
 	// R1 (docs/multitenancy.md): stamp the workload with the identity we just gave
@@ -1245,6 +1248,7 @@ func cmdDel(args *skel.CmdArgs) error {
 				// filter with its veth (the filter only if the entry was
 				// still this veth's: a newer ADD may own the MAC now).
 				if rec, ok := datapath.VethRecordOf(hv); ok && rec.VLAN {
+					_ = datapath.DelVLANFloodPort(rec.Net, hv.Attrs().Index)
 					if removed, e := datapath.DelVLANPort(rec.Net, rec.MAC, hv.Attrs().Index); e == nil && removed {
 						if link, _, ok, e := datapath.VLANNetOf(rec.Net); e == nil && ok {
 							_ = datapath.DelUnicastFilter(link, rec.MAC)

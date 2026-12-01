@@ -20,6 +20,8 @@ import (
 	"encoding/binary"
 	"net"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -130,6 +132,8 @@ func loadVLANBPF(t *testing.T) *vlanBPF {
 		5: v.objs.CozyplaneFromPod,
 		6: v.objs.CozyplaneNatReverse,
 		7: v.objs.CozyplaneVlanEgress,
+		8: v.objs.CozyplaneVlanFlood,
+		9: v.objs.CozyplaneFromUplink,
 	} {
 		if err := v.objs.LbProg.Put(slot, uint32(prog.FD())); err != nil {
 			t.Fatal(err)
@@ -165,6 +169,9 @@ func loadVLANBPF(t *testing.T) *vlanBPF {
 	}
 	put(v.objs.VlanNets, v.net, overlayVlanNetVal{Ifindex: uint32(v.link), Mtu: 1500})
 	put(v.objs.VlanLinks, uint32(v.link), overlayVlanLinkVal{Net: v.net})
+	flood := overlayVlanFloodVal{N: 2}
+	flood.Ifindex[0], flood.Ifindex[1] = uint32(v.portA), uint32(v.portB)
+	put(v.objs.VlanFlood, v.net, flood)
 	ncpu, err := ebpf.PossibleCPU()
 	if err != nil {
 		t.Fatal(err)
@@ -407,4 +414,96 @@ func TestBPFOverlayPodUnaffected(t *testing.T) {
 	if ret, mark := run(t, v.objs.CozyplaneFromPod, v.other, 0, frame); ret != tcActOK || mark != 0 {
 		t.Fatalf("overlay pod ARP: verdict %d mark %#x, want to the host stack", ret, mark)
 	}
+}
+
+// txPackets reads a dummy link's transmit counter: a bpf_clone_redirect to the
+// link's egress is a transmit there.
+func txPackets(t *testing.T, ifindex int) uint64 {
+	t.Helper()
+	l, err := netlink.LinkByIndex(ifindex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile("/sys/class/net/" + l.Attrs().Name + "/statistics/tx_packets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// Increment 4 (docs/vlan-vpc.md §5.5): broadcast and multicast reach every
+// local Port of the net, both from the wire and from a Port (never back to
+// the sender), and a shared link's broadcast still reaches the node.
+func TestBPFVLANFlood(t *testing.T) {
+	v := loadVLANBPF(t)
+	ext := net.HardwareAddr{0x00, 0x50, 0x56, 0, 0, 0x10}
+	extIP := net.ParseIP("10.139.0.10")
+	garp := arpFrame(bcast, ext, 1, ext, extIP, extIP)
+	mcast := ipv4Frame(net.HardwareAddr{0x01, 0x00, 0x5e, 0, 0, 0xfb}, ext, extIP, net.ParseIP("224.0.0.251"))
+
+	copies := func(t *testing.T, f func()) (a, b uint64) {
+		t.Helper()
+		a0, b0 := txPackets(t, v.portA), txPackets(t, v.portB)
+		f()
+		return txPackets(t, v.portA) - a0, txPackets(t, v.portB) - b0
+	}
+
+	for _, tc := range []struct {
+		name  string
+		frame []byte
+	}{{"GARP from the wire", garp}, {"multicast from the wire", mcast}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := copies(t, func() {
+				if ret, _ := run(t, v.objs.CozyplaneFromUplink, v.link, 0, tc.frame); ret != tcActOK {
+					t.Fatalf("verdict %d, want the original to the kernel", ret)
+				}
+			})
+			if a != 1 || b != 1 {
+				t.Fatalf("copies: port A %d, port B %d, want one each", a, b)
+			}
+		})
+	}
+
+	t.Run("GARP from a Port", func(t *testing.T) {
+		own := arpFrame(bcast, v.macA, 1, v.macA, v.ipA, v.ipA)
+		wire := v.nsVLAN(t, 0)
+		var mark uint32
+		a, b := copies(t, func() {
+			var ret int
+			ret, mark = run(t, v.objs.CozyplaneFromPod, v.portA, 0, own)
+			if ret != tcActRedirect {
+				t.Fatalf("verdict %d, want the original to the wire", ret)
+			}
+		})
+		if mark&vlanMark == 0 {
+			t.Fatalf("original left without VLAN_MARK (%#x)", mark)
+		}
+		if a != 0 || b != 1 {
+			t.Fatalf("copies: sender %d, other Port %d, want 0 and 1", a, b)
+		}
+		if v.nsVLAN(t, 0)-wire != 1 {
+			t.Fatal("the frame to the wire was not counted once")
+		}
+	})
+
+	t.Run("shared link: copies, then the uplink logic", func(t *testing.T) {
+		if err := v.objs.VlanLinks.Put(uint32(v.link), overlayVlanLinkVal{Net: v.net, Flags: vlanLinkFlagShared}); err != nil {
+			t.Fatal(err)
+		}
+		var (
+			ret  int
+			mark uint32
+		)
+		a, b := copies(t, func() { ret, mark = run(t, v.objs.CozyplaneFromUplink, v.link, 0, garp) })
+		if ret != tcActOK || mark != 0 {
+			t.Fatalf("verdict %d mark %#x, want the kernel with a clean mark", ret, mark)
+		}
+		if a != 1 || b != 1 {
+			t.Fatalf("copies: port A %d, port B %d, want one each", a, b)
+		}
+	})
 }

@@ -166,6 +166,8 @@ struct cozy_mac {
                                  // vlan_egress on transmit (the uplink egress lets it be)
 #define VLAN_EW        0x1000000 // bit 24: vlan_egress delivering between two Ports of
                                  // one VLAN net on this node
+#define VLAN_FLOODED   0x2000000 // bit 25: from_uplink re-entered by vlan_flood after
+                                 // copying a shared link's broadcast to the Ports
 
 // Security-group identity TLV (docs/security-groups.md, v2 stage B). The source
 // node stamps the source pod's authoritative {net, group bitmap} into a Geneve
@@ -1054,6 +1056,24 @@ struct {
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } vlan_fdb SEC(".maps");
+
+// vlan_flood: net -> the local Ports of a VLAN net, the copy list for
+// broadcast and multicast (docs/vlan-vpc.md §5.5). A bounded array, so the
+// copy loop is verifier-friendly; the CNI refuses a Port beyond the bound.
+#define VLAN_FLOOD_MAX 64
+struct vlan_flood_val {
+	__u32 n;
+	__u32 ifindex[VLAN_FLOOD_MAX];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, __u32);
+	__type(value, struct vlan_flood_val);
+	__uint(max_entries, 4096);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} vlan_flood SEC(".maps");
 
 // vpc_counters meters traffic per VPC (net), the metering/billing foundation
 // (#2). PERCPU so the hooks never contend — the agent sums across CPUs when it
@@ -4139,14 +4159,17 @@ struct {
 // else affected).
 struct {
 	__uint(type, BPF_MAP_TYPE_PROG_ARRAY);
-	__uint(max_entries, 8); // 0: lb_ingress (from_uplink), 1: lb_dsr
+	__uint(max_entries, 10); // 0: lb_ingress (from_uplink), 1: lb_dsr
 	                        // (from_overlay), 2: hf_ingress (host firewall,
 	                        // every host-stack fall-through), 3: hf_egress
 	                        // (node -> remote pod, from_pod's remotes hit),
 	                        // 4: vpc_egress (from_pod's route decision),
 	                        // 5: from_pod (vpc_egress hands a packet back),
 	                        // 6: nat_reverse (from_uplink, from_overlay),
-	                        // 7: vlan_egress (from_pod, a VLAN Port's frames)
+	                        // 7: vlan_egress (from_pod, a VLAN Port's frames),
+	                        // 8: vlan_flood (VLAN broadcast and multicast),
+	                        // 9: from_uplink (vlan_flood hands a shared
+	                        //    link's frame back)
 	__type(key, __u32);
 	__type(value, __u32);
 } lb_prog SEC(".maps");
@@ -5441,7 +5464,11 @@ int cozyplane_vlan_egress(struct __sk_buff *skb)
 			struct vlan_fdb_val *d = bpf_map_lookup_elem(&vlan_fdb, &dk);
 			if (d && !(d->flags & VLAN_FDB_STAGED))
 				return vlan_local(skb, d->ifindex);
+			return vlan_wire(skb, net, link);
 		}
+		// A GARP, an ARP for someone off this node, a RARP: the VLAN and
+		// this node's other Ports (the switch will not send it back here).
+		bpf_tail_call(skb, &lb_prog, 8);
 		return vlan_wire(skb, net, link);
 	}
 
@@ -5492,8 +5519,70 @@ int cozyplane_vlan_egress(struct __sk_buff *skb)
 		struct vlan_fdb_val *d = bpf_map_lookup_elem(&vlan_fdb, &dk);
 		if (d && !(d->flags & VLAN_FDB_STAGED))
 			return vlan_local(skb, d->ifindex);
+		return vlan_wire(skb, net, link);
 	}
+	// Broadcast and multicast: the VLAN and this node's other Ports.
+	bpf_tail_call(skb, &lb_prog, 8);
 	return vlan_wire(skb, net, link);
+}
+
+// cozyplane_vlan_flood (lb_prog slot 8): broadcast and multicast of a VLAN net
+// (docs/vlan-vpc.md §5.5), a copy to each local Port through its to_pod.
+//
+//   - From the wire (the frame arrived on a VLAN link): every local Port of
+//     the link's net. Then the frame goes on as from_uplink would have sent
+//     it: to the kernel on a dedicated link, back into from_uplink (slot 9)
+//     on a shared one, where it may be the node's own.
+//   - From a Port (vlan_egress): every other local Port, then the VLAN.
+//
+// No IGMP/MLD snooping: every multicast group reaches every Port.
+SEC("tc")
+int cozyplane_vlan_flood(struct __sk_buff *skb)
+{
+	__u32 ifx = skb->ifindex;
+	__u32 m = skb->mark;
+	struct vlan_link_val *vl = bpf_map_lookup_elem(&vlan_links, &ifx);
+	if (vl) {
+		__u32 net = vl->net, flags = vl->flags;
+		struct vlan_flood_val *f = bpf_map_lookup_elem(&vlan_flood, &net);
+		if (f) {
+			skb->mark = m | VLAN_MARK;
+			for (int i = 0; i < VLAN_FLOOD_MAX; i++) {
+				if (i >= (int)f->n)
+					break;
+				bpf_clone_redirect(skb, f->ifindex[i], 0);
+			}
+		}
+		if (flags & VLAN_LINK_F_SHARED) {
+			skb->mark = m | VLAN_FLOODED;
+			bpf_tail_call(skb, &lb_prog, 9);
+		}
+		skb->mark = m;
+		return TC_ACT_OK;
+	}
+
+	__u32 *sp = bpf_map_lookup_elem(&ports, &ifx);
+	if (!sp || !(*sp & PORT_F_VLAN))
+		return TC_ACT_SHOT;
+	__u32 net = PORT_NET(*sp);
+	struct vlan_net_val *vn = bpf_map_lookup_elem(&vlan_nets, &net);
+	if (!vn)
+		return TC_ACT_SHOT;
+	__u32 link = vn->ifindex;
+	struct vlan_flood_val *f = bpf_map_lookup_elem(&vlan_flood, &net);
+	if (f) {
+		skb->mark = m | VLAN_EW;
+		for (int i = 0; i < VLAN_FLOOD_MAX; i++) {
+			if (i >= (int)f->n)
+				break;
+			__u32 to = f->ifindex[i];
+			if (to != ifx)
+				bpf_clone_redirect(skb, to, 0);
+		}
+	}
+	count_ns(net, skb->len, NS_VLAN, 0);
+	skb->mark = m | VLAN_MARK;
+	return bpf_redirect(link, 0);
 }
 
 SEC("tc")
@@ -6300,9 +6389,12 @@ int cozyplane_from_overlay(struct __sk_buff *skb)
 // from a provider network's link. Frames for a local Port's MAC are
 // PACKET_OTHERHOST here by definition, so this runs before the uplink's
 // other-host test. Returns the local Port's veth to deliver to, 0 when the
-// frame is not for a Port on this node, or -1 to drop it. The caller marks and
+// frame is not for a Port on this node, -1 to drop it, or VLAN_FLOOD for a
+// broadcast or multicast the local Ports all get a copy of. The caller marks and
 // redirects, in one place: clang folds repeated skb->mark stores into a
 // modified context pointer, which the verifier refuses.
+#define VLAN_FLOOD -2
+
 static __always_inline int vlan_ingress(struct __sk_buff *skb, __u32 net)
 {
 	void *data = (void *)(long)skb->data;
@@ -6345,7 +6437,9 @@ static __always_inline int vlan_ingress(struct __sk_buff *skb, __u32 net)
 				return (int)l->ifindex;
 		}
 	}
-	return 0;
+	// Any other broadcast or multicast: a GARP refreshing the guests'
+	// caches, an ARP for someone else, DHCP, mDNS (§5.4, §5.5).
+	return VLAN_FLOOD;
 }
 
 SEC("tc")
@@ -6361,15 +6455,26 @@ int cozyplane_from_uplink(struct __sk_buff *skb)
 	struct vlan_link_val *vl = bpf_map_lookup_elem(&vlan_links, &vifx);
 	if (vl) {
 		__u32 vflags = vl->flags;
-		int to = vlan_ingress(skb, vl->net);
-		if (to < 0)
-			return TC_ACT_SHOT;
-		if (to > 0) {
-			skb->mark |= VLAN_MARK;
-			return bpf_redirect(to, 0);
+		__u32 vm = skb->mark;
+		if (vm & VLAN_FLOODED) {
+			// Back from vlan_flood: a shared link's broadcast, already
+			// copied to the Ports, goes on to the uplink logic.
+			skb->mark = vm & ~VLAN_FLOODED;
+		} else {
+			int to = vlan_ingress(skb, vl->net);
+			if (to == VLAN_FLOOD) {
+				bpf_tail_call(skb, &lb_prog, 8);
+				to = 0; // slot unpopulated: no copies
+			}
+			if (to < 0)
+				return TC_ACT_SHOT;
+			if (to > 0) {
+				skb->mark = vm | VLAN_MARK;
+				return bpf_redirect(to, 0);
+			}
+			if (!(vflags & VLAN_LINK_F_SHARED))
+				return TC_ACT_OK;
 		}
-		if (!(vflags & VLAN_LINK_F_SHARED))
-			return TC_ACT_OK;
 	} else if (skb->vlan_present) {
 		// The parent of a realized tag: the kernel runs this hook before it
 		// hands the frame to the 8021q device (§5.12).

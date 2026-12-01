@@ -247,6 +247,12 @@ func watchProviderNetworks(ctx context.Context, factory sdninformers.SharedInfor
 			if err != nil {
 				log.Error("sync VLAN ports", "providerNetwork", w.name, "err", err)
 			}
+			if dropped, err := datapath.SyncVLANFlood(w.net); err != nil {
+				log.Error("sync VLAN broadcast list", "providerNetwork", w.name, "err", err)
+			} else if dropped > 0 {
+				log.Warn("more VLAN Ports on this node than the broadcast bound; the excess gets no broadcast",
+					"providerNetwork", w.name, "bound", datapath.VLANFloodMax, "excess", dropped)
+			}
 			if _, was := realized[w.name]; !was {
 				log.Info("VLAN network realized", "providerNetwork", w.name, "link", l.Name,
 					"net", w.net, "shared", l.Shared, "ports", n)

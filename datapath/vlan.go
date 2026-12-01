@@ -20,7 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/cilium/ebpf"
@@ -299,6 +301,9 @@ func (m *Manager) UnprogramVLANNet(net_ uint32) error {
 			errs = append(errs, fmt.Errorf("del vlan_fdb: %w", err))
 		}
 	}
+	if err := m.objs.VlanFlood.Delete(net_); err != nil && !isNotExist(err) {
+		errs = append(errs, fmt.Errorf("del vlan_flood[%d]: %w", net_, err))
+	}
 	return errors.Join(errs...)
 }
 
@@ -488,4 +493,149 @@ func SyncVLANPorts(net_ uint32, linkIfindex int) (int, error) {
 		n++
 	}
 	return n, errors.Join(errs...)
+}
+
+// VLANFloodMax is the bound on local Ports of one VLAN net on one node: the
+// size of a vlan_flood copy list. Mirrors VLAN_FLOOD_MAX in bpf/overlay.c.
+const VLANFloodMax = 64
+
+// vlanFloodLock serializes read-modify-write of vlan_flood between concurrent
+// CNI invocations and the agent: kubelet runs ADDs for different pods at once,
+// and a lost update would leave a Port out of every broadcast.
+const vlanFloodLock = "/run/cozyplane/vlan-flood.lock"
+
+func withVLANFloodLock(fn func() error) error {
+	if err := os.MkdirAll(filepath.Dir(vlanFloodLock), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(vlanFloodLock, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", vlanFloodLock, err)
+	}
+	defer f.Close()
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		return fmt.Errorf("lock %s: %w", vlanFloodLock, err)
+	}
+	defer func() { _ = unix.Flock(int(f.Fd()), unix.LOCK_UN) }()
+	return fn()
+}
+
+func openVLANFlood() (*ebpf.Map, error) {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(PinRoot, "vlan_flood"), nil)
+	if err != nil {
+		return nil, fmt.Errorf("open pinned vlan_flood map: %w", err)
+	}
+	return m, nil
+}
+
+func readFlood(m *ebpf.Map, net_ uint32) ([]int, error) {
+	var v overlayVlanFloodVal
+	if err := m.Lookup(net_, &v); err != nil {
+		if isNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("look up vlan_flood[%d]: %w", net_, err)
+	}
+	out := make([]int, 0, v.N)
+	for i := 0; i < int(v.N) && i < VLANFloodMax; i++ {
+		out = append(out, int(v.Ifindex[i]))
+	}
+	return out, nil
+}
+
+func writeFlood(m *ebpf.Map, net_ uint32, members []int) error {
+	if len(members) == 0 {
+		if err := m.Delete(net_); err != nil && !isNotExist(err) {
+			return fmt.Errorf("del vlan_flood[%d]: %w", net_, err)
+		}
+		return nil
+	}
+	if len(members) > VLANFloodMax {
+		return fmt.Errorf("%d Ports of net %d on this node exceed the bound of %d", len(members), net_, VLANFloodMax)
+	}
+	var v overlayVlanFloodVal
+	v.N = uint32(len(members))
+	for i, idx := range members {
+		v.Ifindex[i] = uint32(idx)
+	}
+	if err := m.Put(net_, &v); err != nil {
+		return fmt.Errorf("set vlan_flood[%d]: %w", net_, err)
+	}
+	return nil
+}
+
+// VLANFloodCount returns how many local Ports of net are on the copy list.
+func VLANFloodCount(net_ uint32) (int, error) {
+	m, err := openVLANFlood()
+	if err != nil {
+		return 0, err
+	}
+	defer m.Close()
+	members, err := readFlood(m, net_)
+	return len(members), err
+}
+
+// AddVLANFloodPort puts a Port's veth on its net's copy list (CNI ADD).
+func AddVLANFloodPort(net_ uint32, ifindex int) error {
+	return withVLANFloodLock(func() error {
+		m, err := openVLANFlood()
+		if err != nil {
+			return err
+		}
+		defer m.Close()
+		members, err := readFlood(m, net_)
+		if err != nil {
+			return err
+		}
+		if slices.Contains(members, ifindex) {
+			return nil
+		}
+		return writeFlood(m, net_, append(members, ifindex))
+	})
+}
+
+// DelVLANFloodPort takes a veth off its net's copy list (CNI DEL).
+func DelVLANFloodPort(net_ uint32, ifindex int) error {
+	return withVLANFloodLock(func() error {
+		m, err := openVLANFlood()
+		if err != nil {
+			return err
+		}
+		defer m.Close()
+		members, err := readFlood(m, net_)
+		if err != nil {
+			return err
+		}
+		kept := slices.DeleteFunc(members, func(i int) bool { return i == ifindex })
+		return writeFlood(m, net_, kept)
+	})
+}
+
+// SyncVLANFlood makes net's copy list exactly the local VLAN Ports the veth
+// records name (the agent's periodic pass, authoritative over the CNI's
+// incremental writes). Ports beyond the bound are left out and reported.
+func SyncVLANFlood(net_ uint32) (dropped int, err error) {
+	veths, err := ListLocalPortVeths()
+	if err != nil {
+		return 0, err
+	}
+	var members []int
+	for _, v := range veths {
+		if v.Net == net_ && v.VLAN {
+			members = append(members, v.Ifindex)
+		}
+	}
+	slices.Sort(members)
+	if len(members) > VLANFloodMax {
+		dropped = len(members) - VLANFloodMax
+		members = members[:VLANFloodMax]
+	}
+	return dropped, withVLANFloodLock(func() error {
+		m, err := openVLANFlood()
+		if err != nil {
+			return err
+		}
+		defer m.Close()
+		return writeFlood(m, net_, members)
+	})
 }

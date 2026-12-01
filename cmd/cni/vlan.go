@@ -72,6 +72,13 @@ func resolveVLAN(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1a
 		return nil, fmt.Errorf("this node does not carry ProviderNetwork %q (VLAN %d on %s): schedule the pod on a node labelled %s",
 			pn.Name, pn.Spec.Link.VLANID, pn.Spec.Link.Interface, pn.NodeLabel())
 	}
+	// Broadcast reaches at most VLANFloodMax Ports of a net on a node; a
+	// Port beyond that would be on the VLAN without ARP from it (§5.5, §8).
+	if n, err := datapath.VLANFloodCount(uint32(vpc.Status.VNI)); err != nil {
+		return nil, err
+	} else if n >= datapath.VLANFloodMax {
+		return nil, fmt.Errorf("this node already hosts %d Ports of ProviderNetwork %q, the per-node bound", n, pn.Name)
+	}
 	_, ipnet, err := net.ParseCIDR(pn.Spec.Subnet.CIDRs[0])
 	if err != nil {
 		return nil, fmt.Errorf("ProviderNetwork %s subnet: %w", pn.Name, err)

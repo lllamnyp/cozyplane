@@ -404,6 +404,12 @@ type overlayVlanFdbVal struct {
 	Ip      overlayAddr128
 }
 
+type overlayVlanFloodVal struct {
+	_       structs.HostLayout
+	N       uint32
+	Ifindex [64]uint32
+}
+
 type overlayVlanLinkVal struct {
 	_     structs.HostLayout
 	Net   uint32
@@ -505,6 +511,7 @@ const (
 	overlayMapSvcVips               = "svc_vips"
 	overlayMapUplinkMac             = "uplink_mac"
 	overlayMapVlanFdb               = "vlan_fdb"
+	overlayMapVlanFlood             = "vlan_flood"
 	overlayMapVlanLinks             = "vlan_links"
 	overlayMapVlanNets              = "vlan_nets"
 	overlayMapVlanVids              = "vlan_vids"
@@ -522,6 +529,7 @@ const (
 	overlayProgCozyplaneNatReverse  = "cozyplane_nat_reverse"
 	overlayProgCozyplaneToPod       = "cozyplane_to_pod"
 	overlayProgCozyplaneVlanEgress  = "cozyplane_vlan_egress"
+	overlayProgCozyplaneVlanFlood   = "cozyplane_vlan_flood"
 	overlayProgCozyplaneVpcEgress   = "cozyplane_vpc_egress"
 )
 
@@ -577,6 +585,7 @@ type overlayProgramSpecs struct {
 	CozyplaneNatReverse  *ebpf.ProgramSpec `ebpf:"cozyplane_nat_reverse"`
 	CozyplaneToPod       *ebpf.ProgramSpec `ebpf:"cozyplane_to_pod"`
 	CozyplaneVlanEgress  *ebpf.ProgramSpec `ebpf:"cozyplane_vlan_egress"`
+	CozyplaneVlanFlood   *ebpf.ProgramSpec `ebpf:"cozyplane_vlan_flood"`
 	CozyplaneVpcEgress   *ebpf.ProgramSpec `ebpf:"cozyplane_vpc_egress"`
 }
 
@@ -644,6 +653,7 @@ type overlayMapSpecs struct {
 	SvcVips        *ebpf.MapSpec `ebpf:"svc_vips"`
 	UplinkMac      *ebpf.MapSpec `ebpf:"uplink_mac"`
 	VlanFdb        *ebpf.MapSpec `ebpf:"vlan_fdb"`
+	VlanFlood      *ebpf.MapSpec `ebpf:"vlan_flood"`
 	VlanLinks      *ebpf.MapSpec `ebpf:"vlan_links"`
 	VlanNets       *ebpf.MapSpec `ebpf:"vlan_nets"`
 	VlanVids       *ebpf.MapSpec `ebpf:"vlan_vids"`
@@ -739,6 +749,7 @@ type overlayMaps struct {
 	SvcVips        *ebpf.Map `ebpf:"svc_vips"`
 	UplinkMac      *ebpf.Map `ebpf:"uplink_mac"`
 	VlanFdb        *ebpf.Map `ebpf:"vlan_fdb"`
+	VlanFlood      *ebpf.Map `ebpf:"vlan_flood"`
 	VlanLinks      *ebpf.Map `ebpf:"vlan_links"`
 	VlanNets       *ebpf.Map `ebpf:"vlan_nets"`
 	VlanVids       *ebpf.Map `ebpf:"vlan_vids"`
@@ -810,6 +821,7 @@ func (m *overlayMaps) Close() error {
 		m.SvcVips,
 		m.UplinkMac,
 		m.VlanFdb,
+		m.VlanFlood,
 		m.VlanLinks,
 		m.VlanNets,
 		m.VlanVids,
@@ -840,6 +852,7 @@ type overlayPrograms struct {
 	CozyplaneNatReverse  *ebpf.Program `ebpf:"cozyplane_nat_reverse"`
 	CozyplaneToPod       *ebpf.Program `ebpf:"cozyplane_to_pod"`
 	CozyplaneVlanEgress  *ebpf.Program `ebpf:"cozyplane_vlan_egress"`
+	CozyplaneVlanFlood   *ebpf.Program `ebpf:"cozyplane_vlan_flood"`
 	CozyplaneVpcEgress   *ebpf.Program `ebpf:"cozyplane_vpc_egress"`
 }
 
@@ -855,6 +868,7 @@ func (p *overlayPrograms) Close() error {
 		p.CozyplaneNatReverse,
 		p.CozyplaneToPod,
 		p.CozyplaneVlanEgress,
+		p.CozyplaneVlanFlood,
 		p.CozyplaneVpcEgress,
 	)
 }
