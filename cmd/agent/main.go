@@ -715,6 +715,13 @@ func watchVPCs(factory sdninformers.SharedInformerFactory, mgr *datapath.Manager
 // like watchVPCs.
 func watchPorts(ctx context.Context, factory sdninformers.SharedInformerFactory, localFactory localinformers.SharedInformerFactory, sdn sdnclientset.Interface, core kubernetes.Interface, mgr *datapath.Manager, selfName, selfIP string, log *slog.Logger) {
 	informer := factory.Sdn().V1alpha1().Ports().Informer()
+	vpcLister := factory.Sdn().V1alpha1().VPCs().Lister()
+	// A VLAN-backed VPC's Ports are reached through the physical VLAN, never
+	// over Geneve: no remotes entries for them (docs/vlan-vpc.md §5.6).
+	onVLAN := func(port *sdnv1alpha1.Port) bool {
+		vpc, err := vpcLister.VPCs(port.Spec.VPCRef.Namespace).Get(port.Spec.VPCRef.Name)
+		return err == nil && vpc.Spec.ProviderNetworkRef != nil
+	}
 
 	// Guest-announcement cutover (stage 3): a reconcile loop, keyed on veth
 	// presence rather than Port events, runs a GARP/NA listener for every local
@@ -768,7 +775,7 @@ func watchPorts(ctx context.Context, factory sdninformers.SharedInformerFactory,
 			return // local ports are reached directly; skip incomplete ones
 		}
 		net_, ok := vniFromPortName(port.Name)
-		if !ok {
+		if !ok || onVLAN(port) {
 			return
 		}
 		// Remote VPC pods are reached within their VPC's scope, so overlapping
