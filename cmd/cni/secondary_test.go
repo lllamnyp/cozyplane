@@ -104,6 +104,50 @@ func TestSecondaryClaimMissingClaimFails(t *testing.T) {
 	}
 }
 
+func primaryListing(name, secondaries string) *sdnv1alpha1.PortClaim {
+	c := claimIn(name, "team-a", "tenant-a")
+	c.Annotations = map[string]string{sdnv1alpha1.AnnotationPortClaims: secondaries}
+	return c
+}
+
+// A network added to a running VM never reaches its later launcher pods' annotations; the primary claim's list does.
+func TestSecondaryClaimOfPrimaryFindsTheClaimOfItsVPC(t *testing.T) {
+	client := sdnfake.NewSimpleClientset(primaryListing("vm1", "vm1.b,vm1.c"),
+		claimIn("vm1.b", "team-a", "tenant-b"), claimIn("vm1.c", "team-a", "tenant-c"))
+	got, err := secondaryClaimOfPrimary(t.Context(), client, "team-a", "vm1", "team-a", "tenant-c")
+	if err != nil {
+		t.Fatalf("secondaryClaimOfPrimary: %v", err)
+	}
+	if got == nil || got.Name != "vm1.c" {
+		t.Fatalf("got %v, want vm1.c", got)
+	}
+}
+
+func TestSecondaryClaimOfPrimaryWithoutAListIsEphemeral(t *testing.T) {
+	client := sdnfake.NewSimpleClientset(claimIn("vm1", "team-a", "tenant-a"), claimIn("vm1.b", "team-a", "tenant-b"))
+	got, err := secondaryClaimOfPrimary(t.Context(), client, "team-a", "vm1", "team-a", "tenant-b")
+	if err != nil || got != nil {
+		t.Fatalf("got %v, %v; want no claim and no error: an unlisted claim is never picked up", got, err)
+	}
+}
+
+// The list is read in the pod's namespace only: a claim of the same name elsewhere is not reachable.
+func TestSecondaryClaimOfPrimaryStaysInThePodsNamespace(t *testing.T) {
+	foreign := claimIn("vm1.b", "team-a", "tenant-b")
+	foreign.Namespace = "team-b"
+	client := sdnfake.NewSimpleClientset(primaryListing("vm1", "vm1.b"), foreign)
+	if _, err := secondaryClaimOfPrimary(t.Context(), client, "team-a", "vm1", "team-a", "tenant-b"); err == nil {
+		t.Fatal("a claim listed by the primary was taken from another namespace")
+	}
+}
+
+func TestSecondaryClaimOfPrimaryMissingPrimaryFails(t *testing.T) {
+	client := sdnfake.NewSimpleClientset(claimIn("vm1.b", "team-a", "tenant-b"))
+	if _, err := secondaryClaimOfPrimary(t.Context(), client, "team-a", "vm1", "team-a", "tenant-b"); err == nil {
+		t.Fatal("a pod naming a missing primary claim attached anyway")
+	}
+}
+
 func TestSecondaryPortCarriesItsInterface(t *testing.T) {
 	client := sdnfake.NewSimpleClientset()
 	vpc := newVPC("team-a", "tenant-b", 200, "10.20.0.0/24")
