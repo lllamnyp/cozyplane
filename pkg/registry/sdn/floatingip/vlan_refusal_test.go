@@ -36,7 +36,9 @@ func TestRefusedForVLANVPC(t *testing.T) {
 		&sdn.VPC{ObjectMeta: metav1.ObjectMeta{Namespace: "t", Name: "app"},
 			Spec: sdn.VPCSpec{CIDRs: []string{"10.0.0.0/24"}}},
 	)
-	mk := func(vpc string) runtime.Object { return &sdn.FloatingIP{ObjectMeta: metav1.ObjectMeta{Namespace: "t", Name: "f"}, Spec: sdn.FloatingIPSpec{VPCRef: sdn.LocalVPCRef{Name: vpc}, Target: "10.0.0.5"}} }
+	mk := func(vpc string) runtime.Object {
+		return &sdn.FloatingIP{ObjectMeta: metav1.ObjectMeta{Namespace: "t", Name: "f"}, Spec: sdn.FloatingIPSpec{VPCRef: sdn.LocalVPCRef{Name: vpc}, Target: "10.0.0.5"}}
+	}
 	if errs := s.Validate(context.Background(), mk("legacy")); len(errs) == 0 {
 		t.Fatal("accepted for a VLAN-backed VPC")
 	}
