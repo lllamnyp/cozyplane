@@ -390,6 +390,38 @@ type overlaySvcVal struct {
 	}
 }
 
+type overlayVlanFdbKey struct {
+	_   structs.HostLayout
+	Net uint32
+	Mac [6]uint8
+	Pad [2]uint8
+}
+
+type overlayVlanFdbVal struct {
+	_       structs.HostLayout
+	Ifindex uint32
+	Flags   uint32
+	Ip      overlayAddr128
+}
+
+type overlayVlanLinkVal struct {
+	_     structs.HostLayout
+	Net   uint32
+	Flags uint32
+}
+
+type overlayVlanNetVal struct {
+	_       structs.HostLayout
+	Ifindex uint32
+	Mtu     uint32
+}
+
+type overlayVlanVidKey struct {
+	_       structs.HostLayout
+	Ifindex uint32
+	Vid     uint32
+}
+
 type overlayVpcCounter struct {
 	_         structs.HostLayout
 	TxPackets uint64
@@ -472,6 +504,10 @@ const (
 	overlayMapSvcRev                = "svc_rev"
 	overlayMapSvcVips               = "svc_vips"
 	overlayMapUplinkMac             = "uplink_mac"
+	overlayMapVlanFdb               = "vlan_fdb"
+	overlayMapVlanLinks             = "vlan_links"
+	overlayMapVlanNets              = "vlan_nets"
+	overlayMapVlanVids              = "vlan_vids"
 	overlayMapVpcCounters           = "vpc_counters"
 	overlayMapVpcIngress            = "vpc_ingress"
 	overlayMapVpcNat                = "vpc_nat"
@@ -605,6 +641,10 @@ type overlayMapSpecs struct {
 	SvcRev         *ebpf.MapSpec `ebpf:"svc_rev"`
 	SvcVips        *ebpf.MapSpec `ebpf:"svc_vips"`
 	UplinkMac      *ebpf.MapSpec `ebpf:"uplink_mac"`
+	VlanFdb        *ebpf.MapSpec `ebpf:"vlan_fdb"`
+	VlanLinks      *ebpf.MapSpec `ebpf:"vlan_links"`
+	VlanNets       *ebpf.MapSpec `ebpf:"vlan_nets"`
+	VlanVids       *ebpf.MapSpec `ebpf:"vlan_vids"`
 	VpcCounters    *ebpf.MapSpec `ebpf:"vpc_counters"`
 	VpcIngress     *ebpf.MapSpec `ebpf:"vpc_ingress"`
 	VpcNat         *ebpf.MapSpec `ebpf:"vpc_nat"`
@@ -696,6 +736,10 @@ type overlayMaps struct {
 	SvcRev         *ebpf.Map `ebpf:"svc_rev"`
 	SvcVips        *ebpf.Map `ebpf:"svc_vips"`
 	UplinkMac      *ebpf.Map `ebpf:"uplink_mac"`
+	VlanFdb        *ebpf.Map `ebpf:"vlan_fdb"`
+	VlanLinks      *ebpf.Map `ebpf:"vlan_links"`
+	VlanNets       *ebpf.Map `ebpf:"vlan_nets"`
+	VlanVids       *ebpf.Map `ebpf:"vlan_vids"`
 	VpcCounters    *ebpf.Map `ebpf:"vpc_counters"`
 	VpcIngress     *ebpf.Map `ebpf:"vpc_ingress"`
 	VpcNat         *ebpf.Map `ebpf:"vpc_nat"`
@@ -763,6 +807,10 @@ func (m *overlayMaps) Close() error {
 		m.SvcRev,
 		m.SvcVips,
 		m.UplinkMac,
+		m.VlanFdb,
+		m.VlanLinks,
+		m.VlanNets,
+		m.VlanVids,
 		m.VpcCounters,
 		m.VpcIngress,
 		m.VpcNat,

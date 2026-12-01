@@ -956,6 +956,95 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } migrate_fwd SEC(".maps");
 
+// ---------------------------------------------------------------------------
+// VLAN-backed VPCs (docs/vlan-vpc.md §5.10). A VLAN VPC's transport is a
+// physical VLAN on a node link instead of Geneve: its Ports are switch ports
+// on that VLAN with from_pod/to_pod in front of each. The agent realizes the
+// link of every bound ProviderNetwork that selects its node and writes the
+// first three maps; the CNI writes vlan_fdb for each local VLAN Port.
+
+// vlan_nets: net -> the VLAN link carrying it on this node. Absent means the
+// net is not realized here (or the binding was revoked): its Ports are
+// isolated.
+struct vlan_net_val {
+	__u32 ifindex;
+	__u32 mtu;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, __u32);
+	__type(value, struct vlan_net_val);
+	__uint(max_entries, 4096);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} vlan_nets SEC(".maps");
+
+// vlan_links: VLAN link ifindex -> the net it carries. SHARED marks a link the
+// node itself also uses (an untagged parent with the node's own addresses): a
+// frame the VLAN arm does not claim continues into the ordinary uplink logic
+// instead of ending in the kernel.
+#define VLAN_LINK_F_SHARED 1
+struct vlan_link_val {
+	__u32 net;
+	__u32 flags;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, __u32);
+	__type(value, struct vlan_link_val);
+	__uint(max_entries, 4096);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} vlan_links SEC(".maps");
+
+// vlan_vids: {parent ifindex, VID} -> net, for the tags this node realized as
+// subinterfaces. The kernel runs the parent's tc ingress before it hands a
+// tagged frame to the 8021q device, so from_uplink on a parent that is also
+// the node uplink sees external-network frames first and must leave them be
+// (docs/vlan-vpc.md §5.12).
+struct vlan_vid_key {
+	__u32 ifindex;
+	__u32 vid;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, struct vlan_vid_key);
+	__type(value, __u32);
+	__uint(max_entries, 4096);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} vlan_vids SEC(".maps");
+
+// vlan_fdb: {net, MAC} -> a local VLAN Port: its host veth, its pinned v4
+// address and flags. It is the L2 forwarding table (delivery by destination
+// MAC) and the Port's identity for anti-spoofing (source MAC, ARP sender, IP
+// source), which is why it carries the address: a staged migration target has
+// no `locals` entry yet still owns its identity (docs/vlan-vpc.md §5.8, §6).
+#define VLAN_FDB_STAGED 1
+struct vlan_fdb_key {
+	__u32 net;
+	__u8 mac[6];
+	__u8 pad[2];
+};
+
+struct vlan_fdb_val {
+	__u32 ifindex;
+	__u32 flags;
+	struct addr128 ip;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, struct vlan_fdb_key);
+	__type(value, struct vlan_fdb_val);
+	__uint(max_entries, 65536);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} vlan_fdb SEC(".maps");
+
 // vpc_counters meters traffic per VPC (net), the metering/billing foundation
 // (#2). PERCPU so the hooks never contend — the agent sums across CPUs when it
 // reads. tx/rx count EAST-WEST (from_pod egress / to_pod ingress); ns_* count
