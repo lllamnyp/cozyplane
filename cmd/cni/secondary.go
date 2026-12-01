@@ -136,6 +136,9 @@ func addSecondary(ctx context.Context, args *skel.CmdArgs, conf *NetConf, podNS,
 			return err
 		}
 	}
+	// The pod's per-VPC address map, so a floating IP can target this interface by its VPC. A migration target
+	// records it too: the address is pinned to the claim, so both launchers carry the same one.
+	stampSecondaryVPCIP(ctx, podNS, podName, vpcNS, vpcName, vpcIP)
 	return types.PrintResult(result, conf.CNIVersion)
 }
 
@@ -242,8 +245,9 @@ func setupSecondaryVeth(args *skel.CmdArgs, cniVersion string, vpcIP net.IP, vpc
 	}, nil
 }
 
-// delSecondary releases the interface args.IfName: its datapath entries, its unclaimed Port and the veth.
-func delSecondary(ctx context.Context, args *skel.CmdArgs) error {
+// delSecondary releases the interface args.IfName: its datapath entries, its unclaimed Port, its entry in the
+// pod's per-VPC address map and the veth. conf is nil when the network configuration could not be read.
+func delSecondary(ctx context.Context, args *skel.CmdArgs, conf *NetConf) error {
 	vpcNet, haveVPCNet := uint32(0), false
 	if hv, e := netlink.LinkByName(secondaryHostVethName(args.ContainerID, args.IfName)); e == nil {
 		if n, ok, e := datapath.GetPortNet(hv.Attrs().Index); e == nil && ok {
@@ -273,6 +277,12 @@ func delSecondary(ctx context.Context, args *skel.CmdArgs) error {
 				_ = client.SdnV1alpha1().Ports().Delete(ctx, p.Name, metav1.DeleteOptions{})
 			}
 		}
+	}
+	// Keyed by the VPC the configuration names, not by a Port: a migration source's claimed Port already points
+	// at the target, and an interface whose ADD failed half way may have no Port at all.
+	if conf != nil && conf.VPC != "" {
+		vpcNS, vpcName := parseVPCRef(conf.VPC, podNS)
+		stampSecondaryVPCIP(ctx, podNS, podName, vpcNS, vpcName, nil)
 	}
 
 	if args.Netns == "" {

@@ -468,7 +468,7 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 	//
 	// Best-effort: it is a convenience projection, not datapath state. If it fails
 	// the pod still works; it just cannot tell you its own address.
-	stampVPCIdentity(ctx, podNS, podName, vpcIP, podMAC)
+	stampVPCIdentity(ctx, podNS, podName, vpcNS, vpcName, vpcIP, podMAC)
 
 	// Bridge: route the (unique) fabric IP to this veth and publish the
 	// fabric -> {net, VPC IP} mapping; the eBPF datapath does the NAT. Both
@@ -1208,7 +1208,8 @@ func cmdDel(args *skel.CmdArgs) error {
 	ctx, cancel := operationContext()
 	defer cancel()
 	if isSecondary(args) {
-		return delSecondary(ctx, args)
+		conf, _ := loadConf(args.StdinData) // nil on a bad configuration: the rest of the release goes ahead
+		return delSecondary(ctx, args, conf)
 	}
 
 	// Clear the ports map entries; the host veths (and their tc filters) go
@@ -1383,13 +1384,17 @@ func nextIP(ip net.IP) net.IP {
 }
 
 // stampVPCIdentity writes the pod's own VPC address and MAC onto the pod
-// (docs/multitenancy.md R1) — the one place a tenant can read them.
+// (docs/multitenancy.md R1) — the one place a tenant can read them — and starts
+// the pod's per-VPC address map (AnnotationVPCIPs) with the primary interface's
+// entry. The primary interface is attached first, so starting the map afresh
+// here drops whatever the pod was created with, and each secondary interface
+// adds its own entry after it.
 //
 // It is deliberately a pod annotation and not a namespaced object mirroring the
 // Port: a second object holding a copy of the address is the stale-copy bug we
 // removed when Port.spec.fabricIP was normalized away. An annotation on the pod
 // cannot outlive, or drift from, the claim it describes.
-func stampVPCIdentity(ctx context.Context, podNS, podName string, vpcIP net.IP, mac net.HardwareAddr) {
+func stampVPCIdentity(ctx context.Context, podNS, podName, vpcNS, vpcName string, vpcIP net.IP, mac net.HardwareAddr) {
 	if podNS == "" || podName == "" || vpcIP == nil {
 		return
 	}
@@ -1397,9 +1402,22 @@ func stampVPCIdentity(ctx context.Context, podNS, podName string, vpcIP net.IP, 
 	if err != nil {
 		return // best-effort: the pod works, it just cannot name its own address
 	}
-	patch := fmt.Appendf(nil, `{"metadata":{"annotations":{%q:%q,%q:%q}}}`,
-		sdnv1alpha1.AnnotationVPCIP, vpcIP.String(),
-		sdnv1alpha1.AnnotationVPCMAC, mac.String())
-	_, _ = core.CoreV1().Pods(podNS).Patch(ctx, podName,
-		k8stypes.MergePatchType, patch, metav1.PatchOptions{})
+	_ = stampVPCIPs(ctx, core, podNS, podName, vpcRefKey(vpcNS, vpcName, podNS), vpcIP, true, map[string]string{
+		sdnv1alpha1.AnnotationVPCIP:  vpcIP.String(),
+		sdnv1alpha1.AnnotationVPCMAC: mac.String(),
+	})
+}
+
+// stampSecondaryVPCIP records a secondary interface's address in the pod's
+// per-VPC address map, or forgets it when ip is nil. Best-effort, like the
+// primary interface's stamp: the interface works without it.
+func stampSecondaryVPCIP(ctx context.Context, podNS, podName, vpcNS, vpcName string, ip net.IP) {
+	if podNS == "" || podName == "" || vpcName == "" {
+		return
+	}
+	core, err := coreClient()
+	if err != nil {
+		return
+	}
+	_ = stampVPCIPs(ctx, core, podNS, podName, vpcRefKey(vpcNS, vpcName, podNS), ip, false, nil)
 }
