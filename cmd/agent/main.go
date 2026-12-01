@@ -760,6 +760,17 @@ func watchPorts(ctx context.Context, factory sdninformers.SharedInformerFactory,
 				} else if err := datapath.DelLocal(net_, vmIP); err != nil {
 					log.Error("del claimed-port locals (moved away)", "port", port.Name, "err", err)
 				}
+				// A VLAN Port's L2 entry follows the same flip: the switch has
+				// already relearned the MAC from the guest's announcement, so
+				// this only moves same-node delivery (docs/vlan-vpc.md §6).
+				if onVLAN(port) {
+					here := port.Spec.Node == selfName
+					if found, err := datapath.SetVLANPortStaged(net_, vmIP, !here); err != nil {
+						log.Error("re-stage VLAN port at cutover", "port", port.Name, "err", err)
+					} else if found {
+						log.Info("VLAN port re-staged at cutover", "port", port.Name, "active", here)
+					}
+				}
 			}
 		}
 		if port.Spec.Node == "" && port.Spec.IP != "" {

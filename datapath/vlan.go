@@ -639,3 +639,32 @@ func SyncVLANFlood(net_ uint32) (dropped int, err error) {
 		return writeFlood(m, net_, members)
 	})
 }
+
+// SetVLANPortStaged re-marks the local VLAN Port that owns (net, ip) at live
+// migration cutover (docs/vlan-vpc.md §6): unstaged on the node the guest now
+// lives on, staged on the one it left. The source keeps a staged entry rather
+// than none, so a guest that resumes there after a failed migration can still
+// announce itself through the anti-spoofing checks. Returns false when no
+// local VLAN Port owns the address (the node never hosted it).
+func SetVLANPortStaged(net_ uint32, ip net.IP, staged bool) (bool, error) {
+	links, err := linkList()
+	if err != nil {
+		return false, fmt.Errorf("list links: %w", err)
+	}
+	for _, l := range links {
+		name := l.Attrs().Name
+		if !strings.HasPrefix(name, podVethPrefix) {
+			continue
+		}
+		rec, ok := VethRecordOf(l)
+		if !ok || !rec.VLAN || rec.Net != net_ {
+			continue
+		}
+		for _, aip := range rec.IPs {
+			if aip.Equal(ip) {
+				return true, SetVLANPort(net_, rec.MAC, ip, l.Attrs().Index, staged)
+			}
+		}
+	}
+	return false, nil
+}

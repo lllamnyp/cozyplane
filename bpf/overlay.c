@@ -6402,10 +6402,13 @@ static __always_inline int vlan_ingress(struct __sk_buff *skb, __u32 net)
 	struct ethhdr *eth = data;
 	if ((void *)(eth + 1) > data_end)
 		return 0;
-	// Nothing on the wire may pose as a Port that lives here.
+	// Nothing on the wire may pose as a Port that lives here. A staged
+	// entry's guest lives elsewhere (a migration target not yet cut over, or
+	// the source after it), so its frames from the wire are the real ones.
 	struct vlan_fdb_key k = { .net = net };
 	__builtin_memcpy(k.mac, eth->h_source, 6);
-	if (bpf_map_lookup_elem(&vlan_fdb, &k))
+	struct vlan_fdb_val *own = bpf_map_lookup_elem(&vlan_fdb, &k);
+	if (own && !(own->flags & VLAN_FDB_STAGED))
 		return -1;
 	__u16 proto = eth->h_proto;
 	if (proto == bpf_htons(ETH_P_IP)) {

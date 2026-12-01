@@ -507,3 +507,41 @@ func TestBPFVLANFlood(t *testing.T) {
 		}
 	})
 }
+
+// Increment 5 (docs/vlan-vpc.md §6): a staged Port is a migration target not
+// yet cut over, or the source after it. The wire reaches it (the switch sends
+// its MAC here only once the guest announced from here), its own frames pass
+// the identity checks, a same-node peer reaches it through the switch, and a
+// frame from its guest living elsewhere is not taken for an impostor.
+func TestBPFVLANStaged(t *testing.T) {
+	v := loadVLANBPF(t)
+	fk, _ := vlanFdbKey(v.net, v.macB)
+	a, _ := addr128(v.ipB)
+	if err := v.objs.VlanFdb.Put(fk, overlayVlanFdbVal{Ifindex: uint32(v.portB), Flags: vlanFdbFlagStaged, Ip: a}); err != nil {
+		t.Fatal(err)
+	}
+	lk, _ := localKey(v.net, v.ipB)
+	if err := v.objs.Locals.Delete(lk); err != nil {
+		t.Fatal(err)
+	}
+	ext := net.HardwareAddr{0x00, 0x50, 0x56, 0, 0, 0x10}
+	extIP := net.ParseIP("10.139.0.10")
+
+	if ret, mark := run(t, v.objs.CozyplaneFromUplink, v.link, 0, ipv4Frame(v.macB, ext, extIP, v.ipB)); ret != tcActRedirect || mark&vlanMark == 0 {
+		t.Fatalf("wire to a staged Port: verdict %d mark %#x, want delivered", ret, mark)
+	}
+	if ret, _ := run(t, v.objs.CozyplaneFromUplink, v.link, 0, ipv4Frame(v.macA, v.macB, v.ipB, v.ipA)); ret != tcActRedirect {
+		t.Fatalf("the staged guest's frame from elsewhere: verdict %d, want delivered, not taken for an impostor", ret)
+	}
+	if ret, mark := run(t, v.objs.CozyplaneFromPod, v.portA, 0, ipv4Frame(v.macB, v.macA, v.ipA, v.ipB)); ret != tcActRedirect || mark&vlanMark == 0 {
+		t.Fatalf("a peer to a staged Port: verdict %d mark %#x, want the wire", ret, mark)
+	}
+	if ret, mark := run(t, v.objs.CozyplaneFromPod, v.portB, 0, arpFrame(bcast, v.macB, 1, v.macB, v.ipB, v.ipB)); ret != tcActRedirect || mark&vlanMark == 0 {
+		t.Fatalf("the staged guest's GARP: verdict %d mark %#x, want the wire", ret, mark)
+	}
+	rarp := arpFrame(bcast, v.macB, 3, v.macB, net.IPv4zero, net.IPv4zero)
+	binary.BigEndian.PutUint16(rarp[12:], 0x8035)
+	if ret, mark := run(t, v.objs.CozyplaneFromPod, v.portB, 0, rarp); ret != tcActRedirect || mark&vlanMark == 0 {
+		t.Fatalf("QEMU's RARP from a staged Port: verdict %d mark %#x, want the wire", ret, mark)
+	}
+}
