@@ -17,6 +17,7 @@ limitations under the License.
 package sdn
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -40,10 +41,11 @@ const PodPortClaimIndex = "sdn.cozystack.io/port-claim"
 
 // PodPortClaim is the PodPortClaimIndex index function.
 func PodPortClaim(obj client.Object) []string {
+	var names []string
 	if v := obj.GetAnnotations()[sdnv1alpha1.AnnotationPortClaim]; v != "" {
-		return []string{v}
+		names = append(names, v)
 	}
-	return nil
+	return append(names, sdnv1alpha1.SecondaryPortClaims(obj.GetAnnotations()[sdnv1alpha1.AnnotationPortClaims])...)
 }
 
 // PortClaimReconciler ties a claimed Port to its PortClaim's lifetime and active pod (docs/live-migration.md).
@@ -181,12 +183,10 @@ func (r *PortClaimReconciler) adopt(ctx context.Context, claim *sdnv1alpha1.Port
 
 // bind points the Port at the claim's active pod or detaches it, and returns the pod holding it.
 func (r *PortClaimReconciler) bind(ctx context.Context, claim *sdnv1alpha1.PortClaim, port *sdnv1alpha1.Port) (*corev1.Pod, error) {
-	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(claim.Namespace),
-		client.MatchingFields{PodPortClaimIndex: claim.Name}); err != nil {
-		return nil, fmt.Errorf("list pods of portclaim %s/%s: %w", claim.Namespace, claim.Name, err)
+	candidates, err := r.claimPods(ctx, claim)
+	if err != nil {
+		return nil, err
 	}
-	candidates := pods.Items
 	if p, err := r.preClaimPod(ctx, claim, port); err != nil {
 		return nil, err
 	} else if p != nil {
@@ -230,6 +230,82 @@ func (r *PortClaimReconciler) bind(ctx context.Context, claim *sdnv1alpha1.PortC
 		log.FromContext(ctx).Info("claimed port re-pointed", "port", port.Name, "node", active.Spec.NodeName, "pod", active.Name)
 	}
 	return active, nil
+}
+
+// claimPods returns the pods that name the claim, directly or through the list on the primary claim they name.
+func (r *PortClaimReconciler) claimPods(ctx context.Context, claim *sdnv1alpha1.PortClaim) ([]corev1.Pod, error) {
+	names := []string{claim.Name}
+	primaries, err := r.primariesListing(ctx, claim.Namespace, claim.Name)
+	if err != nil {
+		return nil, err
+	}
+	names = append(names, primaries...)
+
+	var pods []corev1.Pod
+	seen := map[types.UID]bool{}
+	for _, name := range names {
+		var list corev1.PodList
+		if err := r.List(ctx, &list, client.InNamespace(claim.Namespace),
+			client.MatchingFields{PodPortClaimIndex: name}); err != nil {
+			return nil, fmt.Errorf("list pods of portclaim %s/%s: %w", claim.Namespace, name, err)
+		}
+		for i := range list.Items {
+			p := list.Items[i]
+			if seen[p.UID] {
+				continue
+			}
+			// A pod naming another claim as primary holds this one only through that claim's list, and
+			// only when its own list has no claim for the same VPC, which the CNI plugin prefers.
+			if name != claim.Name {
+				if p.Annotations[sdnv1alpha1.AnnotationPortClaim] != name {
+					continue
+				}
+				shadowed, err := r.ownClaimJoins(ctx, &p, claim.Spec.VPCRef)
+				if err != nil {
+					return nil, err
+				}
+				if shadowed {
+					continue
+				}
+			}
+			seen[p.UID] = true
+			pods = append(pods, p)
+		}
+	}
+	return pods, nil
+}
+
+// ownClaimJoins reports whether a claim in the pod's own secondary list joins the VPC ref names.
+func (r *PortClaimReconciler) ownClaimJoins(ctx context.Context, pod *corev1.Pod, ref sdnv1alpha1.VPCRef) (bool, error) {
+	for _, n := range sdnv1alpha1.SecondaryPortClaims(pod.Annotations[sdnv1alpha1.AnnotationPortClaims]) {
+		c := &sdnv1alpha1.PortClaim{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: n}, c); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return false, err
+		}
+		if cmp.Or(c.Spec.VPCRef.Namespace, c.Namespace) == cmp.Or(ref.Namespace, pod.Namespace) && c.Spec.VPCRef.Name == ref.Name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// primariesListing returns the claims in namespace whose secondary list names the claim name.
+func (r *PortClaimReconciler) primariesListing(ctx context.Context, namespace, name string) ([]string, error) {
+	var claims sdnv1alpha1.PortClaimList
+	if err := r.List(ctx, &claims, client.InNamespace(namespace)); err != nil {
+		return nil, fmt.Errorf("list portclaims in %s: %w", namespace, err)
+	}
+	var primaries []string
+	for i := range claims.Items {
+		c := &claims.Items[i]
+		if c.Name != name && slices.Contains(sdnv1alpha1.SecondaryPortClaims(c.Annotations[sdnv1alpha1.AnnotationPortClaims]), name) {
+			primaries = append(primaries, c.Name)
+		}
+	}
+	return primaries, nil
 }
 
 // preClaimPod returns the pod the Port records when it exists and names no PortClaim, such as a pod started before its Port was adopted.
@@ -325,6 +401,7 @@ func (r *PortClaimReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&sdnv1alpha1.PortClaim{}).
 		Watches(&sdnv1alpha1.Port{}, handler.EnqueueRequestsFromMapFunc(mapPortToClaim)).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapPodToClaim)).
+		Watches(&sdnv1alpha1.PortClaim{}, handler.EnqueueRequestsFromMapFunc(mapClaimToSecondaries)).
 		Named("portclaim").
 		Complete(r)
 }
@@ -341,10 +418,34 @@ func mapPortToClaim(_ context.Context, obj client.Object) []ctrl.Request {
 	return nil
 }
 
-// mapPodToClaim enqueues the claim a pod's annotation names, or the claim of the Port an ending pre-claim pod holds.
+// mapClaimToSecondaries enqueues the claims a primary claim lists, whose pods it names.
+func mapClaimToSecondaries(_ context.Context, obj client.Object) []ctrl.Request {
+	var reqs []ctrl.Request
+	for _, n := range sdnv1alpha1.SecondaryPortClaims(obj.GetAnnotations()[sdnv1alpha1.AnnotationPortClaims]) {
+		reqs = append(reqs, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: n}})
+	}
+	return reqs
+}
+
+// mapPodToClaim enqueues the claims a pod's annotations name, with those its primary claim lists, or the claim
+// of the Port an ending pre-claim pod holds.
 func (r *PortClaimReconciler) mapPodToClaim(ctx context.Context, obj client.Object) []ctrl.Request {
-	if names := PodPortClaim(obj); len(names) == 1 {
-		return []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: names[0]}}}
+	if names := PodPortClaim(obj); len(names) > 0 {
+		if primary := obj.GetAnnotations()[sdnv1alpha1.AnnotationPortClaim]; primary != "" {
+			claim := &sdnv1alpha1.PortClaim{}
+			if err := r.Get(ctx, types.NamespacedName{Namespace: obj.GetNamespace(), Name: primary}, claim); err == nil {
+				names = append(names, sdnv1alpha1.SecondaryPortClaims(claim.Annotations[sdnv1alpha1.AnnotationPortClaims])...)
+			}
+		}
+		reqs := make([]ctrl.Request, 0, len(names))
+		seen := map[string]bool{}
+		for _, n := range names {
+			if !seen[n] {
+				seen[n] = true
+				reqs = append(reqs, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: n}})
+			}
+		}
+		return reqs
 	}
 	if pod, ok := obj.(*corev1.Pod); !ok || len(livePods([]corev1.Pod{*pod})) > 0 {
 		return nil

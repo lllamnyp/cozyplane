@@ -359,3 +359,100 @@ func TestMapPodToClaimFollowsPreClaimPod(t *testing.T) {
 		t.Errorf("finished pre-claim pod enqueued %v, want [%v]", reqs, want)
 	}
 }
+
+// A launcher naming the claim among its secondary interfaces' claims gets the Port, as one naming it as primary does.
+func TestPortClaimRebindsSecondaryClaimPod(t *testing.T) {
+	pod := claimPod("launcher-b", "pod-b", "node-b", corev1.PodRunning)
+	pod.Annotations = map[string]string{
+		sdnv1alpha1.AnnotationPortClaim:  "vm1-primary",
+		sdnv1alpha1.AnnotationPortClaims: "vm1-other, vm1",
+	}
+	r := newPCReconciler(t, newPortClaim("vm1", "u1"), claimedPortOn("vm1", "u1", "", "pod-a"), pod)
+	reconcileClaim(t, r, "vm1")
+
+	p := getClaimPort(t, r)
+	if p.Spec.Node != "node-b" || p.Labels[sdnv1alpha1.LabelPodUID] != "pod-b" {
+		t.Errorf("port = node %q pod %q, want node-b and pod-b", p.Spec.Node, p.Labels[sdnv1alpha1.LabelPodUID])
+	}
+	if got := PodPortClaim(pod); len(got) != 3 {
+		t.Errorf("PodPortClaim = %v, want the primary and both secondary claims", got)
+	}
+}
+
+// listingPrimary is a VM's primary claim listing its secondary claims, as a workload controller keeps it current.
+func listingPrimary(name, uid, secondaries string) *sdnv1alpha1.PortClaim {
+	c := newPortClaim(name, uid)
+	c.Annotations = map[string]string{sdnv1alpha1.AnnotationPortClaims: secondaries}
+	return c
+}
+
+// A launcher started after a network was hot-added names only the primary claim; the primary's list carries the rest.
+func TestPortClaimRebindsPodThroughPrimaryList(t *testing.T) {
+	pod := claimPod("launcher-b", "pod-b", "node-b", corev1.PodRunning)
+	pod.Annotations = map[string]string{sdnv1alpha1.AnnotationPortClaim: "vm1-primary"}
+	r := newPCReconciler(t, listingPrimary("vm1-primary", "u0", "vm1"), newPortClaim("vm1", "u1"),
+		claimedPortOn("vm1", "u1", "", "pod-a"), pod)
+	reconcileClaim(t, r, "vm1")
+
+	p := getClaimPort(t, r)
+	if p.Spec.Node != "node-b" || p.Labels[sdnv1alpha1.LabelPodUID] != "pod-b" {
+		t.Errorf("port = node %q pod %q, want node-b and pod-b", p.Spec.Node, p.Labels[sdnv1alpha1.LabelPodUID])
+	}
+	if got := boundReason(t, r); got != "True/PodBound" {
+		t.Errorf("Bound = %q, want True/PodBound", got)
+	}
+}
+
+// Without the primary's list, a pod naming only its primary claim does not keep a secondary claim's Port.
+func TestPortClaimIgnoresPodOfAnUnlistingPrimary(t *testing.T) {
+	pod := claimPod("launcher-b", "pod-b", "node-b", corev1.PodRunning)
+	pod.Annotations = map[string]string{sdnv1alpha1.AnnotationPortClaim: "vm1-primary"}
+	r := newPCReconciler(t, newPortClaim("vm1-primary", "u0"), newPortClaim("vm1", "u1"),
+		claimedPortOn("vm1", "u1", "node-a", "pod-a"), pod)
+	reconcileClaim(t, r, "vm1")
+	if n := getClaimPort(t, r).Spec.Node; n != "" {
+		t.Errorf("node = %q, want detached", n)
+	}
+}
+
+// The CNI plugin prefers the pod's own list, so a pod whose own list joins the VPC does not hold the primary's claim.
+func TestPortClaimPodsOwnListShadowsThePrimarys(t *testing.T) {
+	own := newPortClaim("vm1-own", "u2")
+	pod := claimPod("launcher-b", "pod-b", "node-b", corev1.PodRunning)
+	pod.Annotations = map[string]string{
+		sdnv1alpha1.AnnotationPortClaim:  "vm1-primary",
+		sdnv1alpha1.AnnotationPortClaims: "vm1-own",
+	}
+	r := newPCReconciler(t, listingPrimary("vm1-primary", "u0", "vm1"), newPortClaim("vm1", "u1"), own,
+		claimedPortOn("vm1", "u1", "node-a", "pod-a"), pod)
+	reconcileClaim(t, r, "vm1")
+	if n := getClaimPort(t, r).Spec.Node; n != "" {
+		t.Errorf("node = %q, want detached", n)
+	}
+}
+
+func TestMapPodToClaimFollowsThePrimarysList(t *testing.T) {
+	pod := claimPod("launcher-b", "pod-b", "node-b", corev1.PodRunning)
+	pod.Annotations = map[string]string{
+		sdnv1alpha1.AnnotationPortClaim:  "vm1-primary",
+		sdnv1alpha1.AnnotationPortClaims: "vm1-b",
+	}
+	r := newPCReconciler(t, listingPrimary("vm1-primary", "u0", "vm1-b, vm1-c"))
+	var got []string
+	for _, req := range r.mapPodToClaim(context.Background(), pod) {
+		got = append(got, req.Name)
+	}
+	if want := []string{"vm1-primary", "vm1-b", "vm1-c"}; !slices.Equal(got, want) {
+		t.Errorf("enqueued %v, want %v", got, want)
+	}
+}
+
+func TestMapClaimToSecondaries(t *testing.T) {
+	var got []string
+	for _, req := range mapClaimToSecondaries(context.Background(), listingPrimary("vm1-primary", "u0", "vm1-b,vm1-c")) {
+		got = append(got, req.Namespace+"/"+req.Name)
+	}
+	if want := []string{"tenant/vm1-b", "tenant/vm1-c"}; !slices.Equal(got, want) {
+		t.Errorf("enqueued %v, want %v", got, want)
+	}
+}
