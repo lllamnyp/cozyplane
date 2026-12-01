@@ -468,6 +468,9 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 			if err := watchHostFirewalls(ctx, factory, client, mgr, nodeName, log); err != nil {
 				log.Error("watch hostfirewalls", "err", err)
 			}
+			if err := watchProviderNetworks(ctx, factory, client, mgr, nodeName, log); err != nil {
+				log.Error("watch providernetworks", "err", err)
+			}
 			factory.Start(ctx.Done())
 			return nil
 		}

@@ -38,7 +38,9 @@ import (
 
 // LocalPortVeth is a host-side pod/gateway veth with a rebuild alias.
 type LocalPortVeth struct {
-	Net     uint32
+	Net uint32
+	// VLAN is true for a Port of a VLAN-backed VPC.
+	VLAN    bool
 	IPs     []net.IP
 	MAC     net.HardwareAddr
 	Ifindex int
@@ -63,7 +65,7 @@ func ListLocalPortVeths() ([]LocalPortVeth, error) {
 		if !ok {
 			continue
 		}
-		out = append(out, LocalPortVeth{Net: PortNet(rawNet), IPs: ips, MAC: mac, Ifindex: l.Attrs().Index})
+		out = append(out, LocalPortVeth{Net: PortNet(rawNet), VLAN: rawNet&PortVLANFlag != 0, IPs: ips, MAC: mac, Ifindex: l.Attrs().Index})
 	}
 	return out, nil
 }
