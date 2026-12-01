@@ -253,6 +253,12 @@ func setupSDNControllers(mgr manager.Manager, cfg sdnControllerConfig) error {
 		return fmt.Errorf("unable to create controller %s: %w", "VPC", err)
 	}
 
+	if err := (&sdncontroller.ProviderNetworkReconciler{
+		Client: c,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("unable to create controller %s: %w", "ProviderNetwork", err)
+	}
+
 	if err := (&sdncontroller.VPCBindingReconciler{
 		Client: c,
 		Scheme: mgr.GetScheme(),

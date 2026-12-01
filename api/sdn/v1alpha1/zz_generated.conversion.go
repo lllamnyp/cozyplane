@@ -317,6 +317,96 @@ func RegisterConversions(s *runtime.Scheme) error {
 	}); err != nil {
 		return err
 	}
+	if err := s.AddGeneratedConversionFunc((*ProviderNetwork)(nil), (*sdn.ProviderNetwork)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_ProviderNetwork_To_sdn_ProviderNetwork(a.(*ProviderNetwork), b.(*sdn.ProviderNetwork), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.ProviderNetwork)(nil), (*ProviderNetwork)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_ProviderNetwork_To_v1alpha1_ProviderNetwork(a.(*sdn.ProviderNetwork), b.(*ProviderNetwork), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*ProviderNetworkLink)(nil), (*sdn.ProviderNetworkLink)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_ProviderNetworkLink_To_sdn_ProviderNetworkLink(a.(*ProviderNetworkLink), b.(*sdn.ProviderNetworkLink), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.ProviderNetworkLink)(nil), (*ProviderNetworkLink)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_ProviderNetworkLink_To_v1alpha1_ProviderNetworkLink(a.(*sdn.ProviderNetworkLink), b.(*ProviderNetworkLink), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*ProviderNetworkList)(nil), (*sdn.ProviderNetworkList)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_ProviderNetworkList_To_sdn_ProviderNetworkList(a.(*ProviderNetworkList), b.(*sdn.ProviderNetworkList), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.ProviderNetworkList)(nil), (*ProviderNetworkList)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_ProviderNetworkList_To_v1alpha1_ProviderNetworkList(a.(*sdn.ProviderNetworkList), b.(*ProviderNetworkList), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*ProviderNetworkNodes)(nil), (*sdn.ProviderNetworkNodes)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_ProviderNetworkNodes_To_sdn_ProviderNetworkNodes(a.(*ProviderNetworkNodes), b.(*sdn.ProviderNetworkNodes), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.ProviderNetworkNodes)(nil), (*ProviderNetworkNodes)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_ProviderNetworkNodes_To_v1alpha1_ProviderNetworkNodes(a.(*sdn.ProviderNetworkNodes), b.(*ProviderNetworkNodes), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*ProviderNetworkRange)(nil), (*sdn.ProviderNetworkRange)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_ProviderNetworkRange_To_sdn_ProviderNetworkRange(a.(*ProviderNetworkRange), b.(*sdn.ProviderNetworkRange), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.ProviderNetworkRange)(nil), (*ProviderNetworkRange)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_ProviderNetworkRange_To_v1alpha1_ProviderNetworkRange(a.(*sdn.ProviderNetworkRange), b.(*ProviderNetworkRange), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*ProviderNetworkRef)(nil), (*sdn.ProviderNetworkRef)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_ProviderNetworkRef_To_sdn_ProviderNetworkRef(a.(*ProviderNetworkRef), b.(*sdn.ProviderNetworkRef), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.ProviderNetworkRef)(nil), (*ProviderNetworkRef)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_ProviderNetworkRef_To_v1alpha1_ProviderNetworkRef(a.(*sdn.ProviderNetworkRef), b.(*ProviderNetworkRef), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*ProviderNetworkSpec)(nil), (*sdn.ProviderNetworkSpec)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_ProviderNetworkSpec_To_sdn_ProviderNetworkSpec(a.(*ProviderNetworkSpec), b.(*sdn.ProviderNetworkSpec), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.ProviderNetworkSpec)(nil), (*ProviderNetworkSpec)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_ProviderNetworkSpec_To_v1alpha1_ProviderNetworkSpec(a.(*sdn.ProviderNetworkSpec), b.(*ProviderNetworkSpec), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*ProviderNetworkStatus)(nil), (*sdn.ProviderNetworkStatus)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_ProviderNetworkStatus_To_sdn_ProviderNetworkStatus(a.(*ProviderNetworkStatus), b.(*sdn.ProviderNetworkStatus), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.ProviderNetworkStatus)(nil), (*ProviderNetworkStatus)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_ProviderNetworkStatus_To_v1alpha1_ProviderNetworkStatus(a.(*sdn.ProviderNetworkStatus), b.(*ProviderNetworkStatus), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*ProviderNetworkSubnet)(nil), (*sdn.ProviderNetworkSubnet)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_ProviderNetworkSubnet_To_sdn_ProviderNetworkSubnet(a.(*ProviderNetworkSubnet), b.(*sdn.ProviderNetworkSubnet), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.ProviderNetworkSubnet)(nil), (*ProviderNetworkSubnet)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_ProviderNetworkSubnet_To_v1alpha1_ProviderNetworkSubnet(a.(*sdn.ProviderNetworkSubnet), b.(*ProviderNetworkSubnet), scope)
+	}); err != nil {
+		return err
+	}
 	if err := s.AddGeneratedConversionFunc((*Route)(nil), (*sdn.Route)(nil), func(a, b interface{}, scope conversion.Scope) error {
 		return Convert_v1alpha1_Route_To_sdn_Route(a.(*Route), b.(*sdn.Route), scope)
 	}); err != nil {
@@ -1490,6 +1580,236 @@ func Convert_sdn_PortStatus_To_v1alpha1_PortStatus(in *sdn.PortStatus, out *Port
 	return autoConvert_sdn_PortStatus_To_v1alpha1_PortStatus(in, out, s)
 }
 
+func autoConvert_v1alpha1_ProviderNetwork_To_sdn_ProviderNetwork(in *ProviderNetwork, out *sdn.ProviderNetwork, s conversion.Scope) error {
+	out.ObjectMeta = in.ObjectMeta
+	if err := Convert_v1alpha1_ProviderNetworkSpec_To_sdn_ProviderNetworkSpec(&in.Spec, &out.Spec, s); err != nil {
+		return err
+	}
+	if err := Convert_v1alpha1_ProviderNetworkStatus_To_sdn_ProviderNetworkStatus(&in.Status, &out.Status, s); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Convert_v1alpha1_ProviderNetwork_To_sdn_ProviderNetwork is an autogenerated conversion function.
+func Convert_v1alpha1_ProviderNetwork_To_sdn_ProviderNetwork(in *ProviderNetwork, out *sdn.ProviderNetwork, s conversion.Scope) error {
+	return autoConvert_v1alpha1_ProviderNetwork_To_sdn_ProviderNetwork(in, out, s)
+}
+
+func autoConvert_sdn_ProviderNetwork_To_v1alpha1_ProviderNetwork(in *sdn.ProviderNetwork, out *ProviderNetwork, s conversion.Scope) error {
+	out.ObjectMeta = in.ObjectMeta
+	if err := Convert_sdn_ProviderNetworkSpec_To_v1alpha1_ProviderNetworkSpec(&in.Spec, &out.Spec, s); err != nil {
+		return err
+	}
+	if err := Convert_sdn_ProviderNetworkStatus_To_v1alpha1_ProviderNetworkStatus(&in.Status, &out.Status, s); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Convert_sdn_ProviderNetwork_To_v1alpha1_ProviderNetwork is an autogenerated conversion function.
+func Convert_sdn_ProviderNetwork_To_v1alpha1_ProviderNetwork(in *sdn.ProviderNetwork, out *ProviderNetwork, s conversion.Scope) error {
+	return autoConvert_sdn_ProviderNetwork_To_v1alpha1_ProviderNetwork(in, out, s)
+}
+
+func autoConvert_v1alpha1_ProviderNetworkLink_To_sdn_ProviderNetworkLink(in *ProviderNetworkLink, out *sdn.ProviderNetworkLink, s conversion.Scope) error {
+	out.Interface = in.Interface
+	out.VLANID = in.VLANID
+	out.NodeSelector = in.NodeSelector
+	return nil
+}
+
+// Convert_v1alpha1_ProviderNetworkLink_To_sdn_ProviderNetworkLink is an autogenerated conversion function.
+func Convert_v1alpha1_ProviderNetworkLink_To_sdn_ProviderNetworkLink(in *ProviderNetworkLink, out *sdn.ProviderNetworkLink, s conversion.Scope) error {
+	return autoConvert_v1alpha1_ProviderNetworkLink_To_sdn_ProviderNetworkLink(in, out, s)
+}
+
+func autoConvert_sdn_ProviderNetworkLink_To_v1alpha1_ProviderNetworkLink(in *sdn.ProviderNetworkLink, out *ProviderNetworkLink, s conversion.Scope) error {
+	out.Interface = in.Interface
+	out.VLANID = in.VLANID
+	out.NodeSelector = in.NodeSelector
+	return nil
+}
+
+// Convert_sdn_ProviderNetworkLink_To_v1alpha1_ProviderNetworkLink is an autogenerated conversion function.
+func Convert_sdn_ProviderNetworkLink_To_v1alpha1_ProviderNetworkLink(in *sdn.ProviderNetworkLink, out *ProviderNetworkLink, s conversion.Scope) error {
+	return autoConvert_sdn_ProviderNetworkLink_To_v1alpha1_ProviderNetworkLink(in, out, s)
+}
+
+func autoConvert_v1alpha1_ProviderNetworkList_To_sdn_ProviderNetworkList(in *ProviderNetworkList, out *sdn.ProviderNetworkList, s conversion.Scope) error {
+	out.ListMeta = in.ListMeta
+	out.Items = *(*[]sdn.ProviderNetwork)(unsafe.Pointer(&in.Items))
+	return nil
+}
+
+// Convert_v1alpha1_ProviderNetworkList_To_sdn_ProviderNetworkList is an autogenerated conversion function.
+func Convert_v1alpha1_ProviderNetworkList_To_sdn_ProviderNetworkList(in *ProviderNetworkList, out *sdn.ProviderNetworkList, s conversion.Scope) error {
+	return autoConvert_v1alpha1_ProviderNetworkList_To_sdn_ProviderNetworkList(in, out, s)
+}
+
+func autoConvert_sdn_ProviderNetworkList_To_v1alpha1_ProviderNetworkList(in *sdn.ProviderNetworkList, out *ProviderNetworkList, s conversion.Scope) error {
+	out.ListMeta = in.ListMeta
+	out.Items = *(*[]ProviderNetwork)(unsafe.Pointer(&in.Items))
+	return nil
+}
+
+// Convert_sdn_ProviderNetworkList_To_v1alpha1_ProviderNetworkList is an autogenerated conversion function.
+func Convert_sdn_ProviderNetworkList_To_v1alpha1_ProviderNetworkList(in *sdn.ProviderNetworkList, out *ProviderNetworkList, s conversion.Scope) error {
+	return autoConvert_sdn_ProviderNetworkList_To_v1alpha1_ProviderNetworkList(in, out, s)
+}
+
+func autoConvert_v1alpha1_ProviderNetworkNodes_To_sdn_ProviderNetworkNodes(in *ProviderNetworkNodes, out *sdn.ProviderNetworkNodes, s conversion.Scope) error {
+	out.Ready = in.Ready
+	out.Selected = in.Selected
+	return nil
+}
+
+// Convert_v1alpha1_ProviderNetworkNodes_To_sdn_ProviderNetworkNodes is an autogenerated conversion function.
+func Convert_v1alpha1_ProviderNetworkNodes_To_sdn_ProviderNetworkNodes(in *ProviderNetworkNodes, out *sdn.ProviderNetworkNodes, s conversion.Scope) error {
+	return autoConvert_v1alpha1_ProviderNetworkNodes_To_sdn_ProviderNetworkNodes(in, out, s)
+}
+
+func autoConvert_sdn_ProviderNetworkNodes_To_v1alpha1_ProviderNetworkNodes(in *sdn.ProviderNetworkNodes, out *ProviderNetworkNodes, s conversion.Scope) error {
+	out.Ready = in.Ready
+	out.Selected = in.Selected
+	return nil
+}
+
+// Convert_sdn_ProviderNetworkNodes_To_v1alpha1_ProviderNetworkNodes is an autogenerated conversion function.
+func Convert_sdn_ProviderNetworkNodes_To_v1alpha1_ProviderNetworkNodes(in *sdn.ProviderNetworkNodes, out *ProviderNetworkNodes, s conversion.Scope) error {
+	return autoConvert_sdn_ProviderNetworkNodes_To_v1alpha1_ProviderNetworkNodes(in, out, s)
+}
+
+func autoConvert_v1alpha1_ProviderNetworkRange_To_sdn_ProviderNetworkRange(in *ProviderNetworkRange, out *sdn.ProviderNetworkRange, s conversion.Scope) error {
+	out.Start = in.Start
+	out.End = in.End
+	return nil
+}
+
+// Convert_v1alpha1_ProviderNetworkRange_To_sdn_ProviderNetworkRange is an autogenerated conversion function.
+func Convert_v1alpha1_ProviderNetworkRange_To_sdn_ProviderNetworkRange(in *ProviderNetworkRange, out *sdn.ProviderNetworkRange, s conversion.Scope) error {
+	return autoConvert_v1alpha1_ProviderNetworkRange_To_sdn_ProviderNetworkRange(in, out, s)
+}
+
+func autoConvert_sdn_ProviderNetworkRange_To_v1alpha1_ProviderNetworkRange(in *sdn.ProviderNetworkRange, out *ProviderNetworkRange, s conversion.Scope) error {
+	out.Start = in.Start
+	out.End = in.End
+	return nil
+}
+
+// Convert_sdn_ProviderNetworkRange_To_v1alpha1_ProviderNetworkRange is an autogenerated conversion function.
+func Convert_sdn_ProviderNetworkRange_To_v1alpha1_ProviderNetworkRange(in *sdn.ProviderNetworkRange, out *ProviderNetworkRange, s conversion.Scope) error {
+	return autoConvert_sdn_ProviderNetworkRange_To_v1alpha1_ProviderNetworkRange(in, out, s)
+}
+
+func autoConvert_v1alpha1_ProviderNetworkRef_To_sdn_ProviderNetworkRef(in *ProviderNetworkRef, out *sdn.ProviderNetworkRef, s conversion.Scope) error {
+	out.Name = in.Name
+	return nil
+}
+
+// Convert_v1alpha1_ProviderNetworkRef_To_sdn_ProviderNetworkRef is an autogenerated conversion function.
+func Convert_v1alpha1_ProviderNetworkRef_To_sdn_ProviderNetworkRef(in *ProviderNetworkRef, out *sdn.ProviderNetworkRef, s conversion.Scope) error {
+	return autoConvert_v1alpha1_ProviderNetworkRef_To_sdn_ProviderNetworkRef(in, out, s)
+}
+
+func autoConvert_sdn_ProviderNetworkRef_To_v1alpha1_ProviderNetworkRef(in *sdn.ProviderNetworkRef, out *ProviderNetworkRef, s conversion.Scope) error {
+	out.Name = in.Name
+	return nil
+}
+
+// Convert_sdn_ProviderNetworkRef_To_v1alpha1_ProviderNetworkRef is an autogenerated conversion function.
+func Convert_sdn_ProviderNetworkRef_To_v1alpha1_ProviderNetworkRef(in *sdn.ProviderNetworkRef, out *ProviderNetworkRef, s conversion.Scope) error {
+	return autoConvert_sdn_ProviderNetworkRef_To_v1alpha1_ProviderNetworkRef(in, out, s)
+}
+
+func autoConvert_v1alpha1_ProviderNetworkSpec_To_sdn_ProviderNetworkSpec(in *ProviderNetworkSpec, out *sdn.ProviderNetworkSpec, s conversion.Scope) error {
+	if err := Convert_v1alpha1_ProviderNetworkLink_To_sdn_ProviderNetworkLink(&in.Link, &out.Link, s); err != nil {
+		return err
+	}
+	out.MTU = in.MTU
+	if err := Convert_v1alpha1_ProviderNetworkSubnet_To_sdn_ProviderNetworkSubnet(&in.Subnet, &out.Subnet, s); err != nil {
+		return err
+	}
+	out.VPCRef = (*sdn.VPCRef)(unsafe.Pointer(in.VPCRef))
+	return nil
+}
+
+// Convert_v1alpha1_ProviderNetworkSpec_To_sdn_ProviderNetworkSpec is an autogenerated conversion function.
+func Convert_v1alpha1_ProviderNetworkSpec_To_sdn_ProviderNetworkSpec(in *ProviderNetworkSpec, out *sdn.ProviderNetworkSpec, s conversion.Scope) error {
+	return autoConvert_v1alpha1_ProviderNetworkSpec_To_sdn_ProviderNetworkSpec(in, out, s)
+}
+
+func autoConvert_sdn_ProviderNetworkSpec_To_v1alpha1_ProviderNetworkSpec(in *sdn.ProviderNetworkSpec, out *ProviderNetworkSpec, s conversion.Scope) error {
+	if err := Convert_sdn_ProviderNetworkLink_To_v1alpha1_ProviderNetworkLink(&in.Link, &out.Link, s); err != nil {
+		return err
+	}
+	out.MTU = in.MTU
+	if err := Convert_sdn_ProviderNetworkSubnet_To_v1alpha1_ProviderNetworkSubnet(&in.Subnet, &out.Subnet, s); err != nil {
+		return err
+	}
+	out.VPCRef = (*VPCRef)(unsafe.Pointer(in.VPCRef))
+	return nil
+}
+
+// Convert_sdn_ProviderNetworkSpec_To_v1alpha1_ProviderNetworkSpec is an autogenerated conversion function.
+func Convert_sdn_ProviderNetworkSpec_To_v1alpha1_ProviderNetworkSpec(in *sdn.ProviderNetworkSpec, out *ProviderNetworkSpec, s conversion.Scope) error {
+	return autoConvert_sdn_ProviderNetworkSpec_To_v1alpha1_ProviderNetworkSpec(in, out, s)
+}
+
+func autoConvert_v1alpha1_ProviderNetworkStatus_To_sdn_ProviderNetworkStatus(in *ProviderNetworkStatus, out *sdn.ProviderNetworkStatus, s conversion.Scope) error {
+	out.VPCVNI = in.VPCVNI
+	if err := Convert_v1alpha1_ProviderNetworkNodes_To_sdn_ProviderNetworkNodes(&in.Nodes, &out.Nodes, s); err != nil {
+		return err
+	}
+	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
+	return nil
+}
+
+// Convert_v1alpha1_ProviderNetworkStatus_To_sdn_ProviderNetworkStatus is an autogenerated conversion function.
+func Convert_v1alpha1_ProviderNetworkStatus_To_sdn_ProviderNetworkStatus(in *ProviderNetworkStatus, out *sdn.ProviderNetworkStatus, s conversion.Scope) error {
+	return autoConvert_v1alpha1_ProviderNetworkStatus_To_sdn_ProviderNetworkStatus(in, out, s)
+}
+
+func autoConvert_sdn_ProviderNetworkStatus_To_v1alpha1_ProviderNetworkStatus(in *sdn.ProviderNetworkStatus, out *ProviderNetworkStatus, s conversion.Scope) error {
+	out.VPCVNI = in.VPCVNI
+	if err := Convert_sdn_ProviderNetworkNodes_To_v1alpha1_ProviderNetworkNodes(&in.Nodes, &out.Nodes, s); err != nil {
+		return err
+	}
+	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
+	return nil
+}
+
+// Convert_sdn_ProviderNetworkStatus_To_v1alpha1_ProviderNetworkStatus is an autogenerated conversion function.
+func Convert_sdn_ProviderNetworkStatus_To_v1alpha1_ProviderNetworkStatus(in *sdn.ProviderNetworkStatus, out *ProviderNetworkStatus, s conversion.Scope) error {
+	return autoConvert_sdn_ProviderNetworkStatus_To_v1alpha1_ProviderNetworkStatus(in, out, s)
+}
+
+func autoConvert_v1alpha1_ProviderNetworkSubnet_To_sdn_ProviderNetworkSubnet(in *ProviderNetworkSubnet, out *sdn.ProviderNetworkSubnet, s conversion.Scope) error {
+	out.CIDRs = *(*[]string)(unsafe.Pointer(&in.CIDRs))
+	out.Gateway = in.Gateway
+	out.AllocationRanges = *(*[]sdn.ProviderNetworkRange)(unsafe.Pointer(&in.AllocationRanges))
+	out.ExcludeIPs = *(*[]string)(unsafe.Pointer(&in.ExcludeIPs))
+	return nil
+}
+
+// Convert_v1alpha1_ProviderNetworkSubnet_To_sdn_ProviderNetworkSubnet is an autogenerated conversion function.
+func Convert_v1alpha1_ProviderNetworkSubnet_To_sdn_ProviderNetworkSubnet(in *ProviderNetworkSubnet, out *sdn.ProviderNetworkSubnet, s conversion.Scope) error {
+	return autoConvert_v1alpha1_ProviderNetworkSubnet_To_sdn_ProviderNetworkSubnet(in, out, s)
+}
+
+func autoConvert_sdn_ProviderNetworkSubnet_To_v1alpha1_ProviderNetworkSubnet(in *sdn.ProviderNetworkSubnet, out *ProviderNetworkSubnet, s conversion.Scope) error {
+	out.CIDRs = *(*[]string)(unsafe.Pointer(&in.CIDRs))
+	out.Gateway = in.Gateway
+	out.AllocationRanges = *(*[]ProviderNetworkRange)(unsafe.Pointer(&in.AllocationRanges))
+	out.ExcludeIPs = *(*[]string)(unsafe.Pointer(&in.ExcludeIPs))
+	return nil
+}
+
+// Convert_sdn_ProviderNetworkSubnet_To_v1alpha1_ProviderNetworkSubnet is an autogenerated conversion function.
+func Convert_sdn_ProviderNetworkSubnet_To_v1alpha1_ProviderNetworkSubnet(in *sdn.ProviderNetworkSubnet, out *ProviderNetworkSubnet, s conversion.Scope) error {
+	return autoConvert_sdn_ProviderNetworkSubnet_To_v1alpha1_ProviderNetworkSubnet(in, out, s)
+}
+
 func autoConvert_v1alpha1_Route_To_sdn_Route(in *Route, out *sdn.Route, s conversion.Scope) error {
 	out.ObjectMeta = in.ObjectMeta
 	if err := Convert_v1alpha1_RouteSpec_To_sdn_RouteSpec(&in.Spec, &out.Spec, s); err != nil {
@@ -2593,6 +2913,7 @@ func Convert_sdn_VPCRef_To_v1alpha1_VPCRef(in *sdn.VPCRef, out *VPCRef, s conver
 func autoConvert_v1alpha1_VPCSpec_To_sdn_VPCSpec(in *VPCSpec, out *sdn.VPCSpec, s conversion.Scope) error {
 	out.CIDRs = *(*[]string)(unsafe.Pointer(&in.CIDRs))
 	out.MTU = in.MTU
+	out.ProviderNetworkRef = (*sdn.ProviderNetworkRef)(unsafe.Pointer(in.ProviderNetworkRef))
 	return nil
 }
 
@@ -2604,6 +2925,7 @@ func Convert_v1alpha1_VPCSpec_To_sdn_VPCSpec(in *VPCSpec, out *sdn.VPCSpec, s co
 func autoConvert_sdn_VPCSpec_To_v1alpha1_VPCSpec(in *sdn.VPCSpec, out *VPCSpec, s conversion.Scope) error {
 	out.CIDRs = *(*[]string)(unsafe.Pointer(&in.CIDRs))
 	out.MTU = in.MTU
+	out.ProviderNetworkRef = (*ProviderNetworkRef)(unsafe.Pointer(in.ProviderNetworkRef))
 	return nil
 }
 

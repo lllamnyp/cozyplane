@@ -48,6 +48,10 @@ func (c *FakeSdnV1alpha1) PortClaims(namespace string) v1alpha1.PortClaimInterfa
 	return newFakePortClaims(c, namespace)
 }
 
+func (c *FakeSdnV1alpha1) ProviderNetworks() v1alpha1.ProviderNetworkInterface {
+	return newFakeProviderNetworks(c)
+}
+
 func (c *FakeSdnV1alpha1) Routes(namespace string) v1alpha1.RouteInterface {
 	return newFakeRoutes(c, namespace)
 }

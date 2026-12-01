@@ -67,6 +67,8 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&SecurityGroupList{},
 		&HostFirewall{},
 		&HostFirewallList{},
+		&ProviderNetwork{},
+		&ProviderNetworkList{},
 		&NATGateway{},
 		&NATGatewayList{},
 		&RouteTable{},

@@ -134,6 +134,10 @@ func validateVPCSpec(vpc *sdn.VPC) field.ErrorList {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "mtu"), m,
 			"must be 0 (the controller default) or between 576 and 65535"))
 	}
+	if ref := vpc.Spec.ProviderNetworkRef; ref != nil && ref.Name == "" {
+		errs = append(errs, field.Required(field.NewPath("spec", "providerNetworkRef", "name"),
+			"the ProviderNetwork name is required"))
+	}
 	return errs
 }
 
@@ -159,6 +163,12 @@ func (vpcStrategy) Canonicalize(obj runtime.Object) {
 func (vpcStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
 	newVPC := obj.(*sdn.VPC)
 	oldVPC := old.(*sdn.VPC)
+	// The transport of a VPC with live Ports cannot change: its Ports were
+	// wired for one or the other (docs/vlan-vpc.md §4.2). A new VPC is.
+	if !apiequality.Semantic.DeepEqual(newVPC.Spec.ProviderNetworkRef, oldVPC.Spec.ProviderNetworkRef) {
+		return field.ErrorList{field.Forbidden(field.NewPath("spec", "providerNetworkRef"),
+			"is immutable: the transport of a VPC is fixed at creation")}
+	}
 	if slices.Equal(newVPC.Spec.CIDRs, oldVPC.Spec.CIDRs) && newVPC.Spec.MTU == oldVPC.Spec.MTU {
 		return field.ErrorList{}
 	}

@@ -60,6 +60,15 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.PortList":                schema_cozyplane_api_sdn_v1alpha1_PortList(ref),
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.PortSpec":                schema_cozyplane_api_sdn_v1alpha1_PortSpec(ref),
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.PortStatus":              schema_cozyplane_api_sdn_v1alpha1_PortStatus(ref),
+		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetwork":         schema_cozyplane_api_sdn_v1alpha1_ProviderNetwork(ref),
+		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkLink":     schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkLink(ref),
+		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkList":     schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkList(ref),
+		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkNodes":    schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkNodes(ref),
+		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkRange":    schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkRange(ref),
+		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkRef":      schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkRef(ref),
+		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkSpec":     schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkSpec(ref),
+		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkStatus":   schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkStatus(ref),
+		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkSubnet":   schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkSubnet(ref),
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.Route":                   schema_cozyplane_api_sdn_v1alpha1_Route(ref),
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.RouteBlackholeTarget":    schema_cozyplane_api_sdn_v1alpha1_RouteBlackholeTarget(ref),
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.RouteInternetTarget":     schema_cozyplane_api_sdn_v1alpha1_RouteInternetTarget(ref),
@@ -1416,6 +1425,376 @@ func schema_cozyplane_api_sdn_v1alpha1_PortStatus(ref common.ReferenceCallback) 
 				},
 			},
 		},
+	}
+}
+
+func schema_cozyplane_api_sdn_v1alpha1_ProviderNetwork(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProviderNetwork is the operator's declaration of a physical VLAN that backs one VPC (docs/vlan-vpc.md). Cluster-scoped and operator-only: a field on a tenant-owned VPC could not be gated by RBAC, so the grant is an object.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(v1.ObjectMeta{}.OpenAPIModelName()),
+						},
+					},
+					"spec": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkSpec"),
+						},
+					},
+					"status": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkStatus"),
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkSpec", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkStatus", v1.ObjectMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkLink(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProviderNetworkLink says where the VLAN is on each selected node.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"interface": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Interface is the parent link on each selected node (bond0, eno1, ...).",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"vlanID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "VLANID is the 802.1Q tag, 1..4094. Zero (omitted) means the network is untagged on Interface itself.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"nodeSelector": {
+						SchemaProps: spec.SchemaProps{
+							Description: "NodeSelector selects the nodes that carry the VLAN. Empty selects every node.",
+							Default:     map[string]interface{}{},
+							Ref:         ref(v1.LabelSelector{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"interface"},
+			},
+		},
+		Dependencies: []string{
+			v1.LabelSelector{}.OpenAPIModelName()},
+	}
+}
+
+func schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkList(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProviderNetworkList contains a list of ProviderNetwork.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(v1.ListMeta{}.OpenAPIModelName()),
+						},
+					},
+					"items": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: map[string]interface{}{},
+										Ref:     ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetwork"),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"items"},
+			},
+		},
+		Dependencies: []string{
+			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetwork", v1.ListMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkNodes(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProviderNetworkNodes counts the nodes a network selects and those that realized it.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"ready": {
+						SchemaProps: spec.SchemaProps{
+							Default: 0,
+							Type:    []string{"integer"},
+							Format:  "int32",
+						},
+					},
+					"selected": {
+						SchemaProps: spec.SchemaProps{
+							Default: 0,
+							Type:    []string{"integer"},
+							Format:  "int32",
+						},
+					},
+				},
+				Required: []string{"ready", "selected"},
+			},
+		},
+	}
+}
+
+func schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkRange(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProviderNetworkRange is an inclusive range of addresses.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"start": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+					"end": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+				},
+				Required: []string{"start", "end"},
+			},
+		},
+	}
+}
+
+func schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkRef(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProviderNetworkRef names a cluster-scoped ProviderNetwork.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+				},
+				Required: []string{"name"},
+			},
+		},
+	}
+}
+
+func schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProviderNetworkSpec declares a physical network segment and the one VPC it backs.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"link": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkLink"),
+						},
+					},
+					"mtu": {
+						SchemaProps: spec.SchemaProps{
+							Description: "MTU of the VLAN link; zero takes the parent's. A VPC on this network may not ask for more.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"subnet": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkSubnet"),
+						},
+					},
+					"vpcRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "VPCRef names the one VPC this network backs. The binding is live only while that VPC's spec.providerNetworkRef names this network back. Clearing it revokes the binding.",
+							Ref:         ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.VPCRef"),
+						},
+					},
+				},
+				Required: []string{"link", "subnet"},
+			},
+		},
+		Dependencies: []string{
+			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkLink", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkSubnet", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.VPCRef"},
+	}
+}
+
+func schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProviderNetworkStatus is the observed state of a ProviderNetwork.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"vpcVNI": {
+						SchemaProps: spec.SchemaProps{
+							Description: "VPCVNI is the network id of the bound VPC. Zero while unbound.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"nodes": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkNodes"),
+						},
+					},
+					"conditions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"type",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Conditions represent the latest available observations.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: map[string]interface{}{},
+										Ref:     ref(v1.Condition{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkNodes", v1.Condition{}.OpenAPIModelName()},
+	}
+}
+
+func schema_cozyplane_api_sdn_v1alpha1_ProviderNetworkSubnet(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProviderNetworkSubnet is the external network's address plan, as far as cozyplane needs to know it.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"cidrs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CIDRs is the subnet of the VLAN. One IPv4 CIDR today.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: "",
+										Type:    []string{"string"},
+										Format:  "",
+									},
+								},
+							},
+						},
+					},
+					"gateway": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Gateway is the external network's router on the subnet. It is never allocated and it is the default route handed to pods.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"allocationRanges": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AllocationRanges are where cozyplane may pick an address on its own. Empty means no automatic allocation: every Port must request its address (PortClaim.spec.ip).",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: map[string]interface{}{},
+										Ref:     ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkRange"),
+									},
+								},
+							},
+						},
+					},
+					"excludeIPs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ExcludeIPs are never handed out, requested or not.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: "",
+										Type:    []string{"string"},
+										Format:  "",
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"cidrs", "gateway"},
+			},
+		},
+		Dependencies: []string{
+			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkRange"},
 	}
 }
 
@@ -3229,9 +3608,17 @@ func schema_cozyplane_api_sdn_v1alpha1_VPCSpec(ref common.ReferenceCallback) com
 							Format:      "int32",
 						},
 					},
+					"providerNetworkRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ProviderNetworkRef makes this VPC VLAN-backed: its transport is the named ProviderNetwork's VLAN instead of the overlay (docs/vlan-vpc.md §4.2). The binding is live only while the network's spec.vpcRef names this VPC back. Immutable; absent means an overlay VPC.",
+							Ref:         ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkRef"),
+						},
+					},
 				},
 			},
 		},
+		Dependencies: []string{
+			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ProviderNetworkRef"},
 	}
 }
 

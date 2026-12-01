@@ -29,6 +29,7 @@
 #define ETH_P_IP   0x0800
 #define ETH_P_IPV6 0x86DD
 #define ETH_P_ARP  0x0806
+#define ETH_P_RARP 0x8035
 #define ARPOP_REQUEST 1
 #define ARPOP_REPLY   2
 #define AF_INET 2 // for bpf_redir_neigh.nh_family (vmlinux.h carries no macros)
@@ -141,10 +142,12 @@ struct cozy_mac {
 #define EMB6_DPORT_OFF    (EMB6_L4_OFF + 2)
 #define EMB6_UDP_CSUM_OFF (EMB6_L4_OFF + 6)
 
-// ports-map value layout: bit 31 flags a VPC egress-gateway leg; the low bits
-// are the network id (VNIs stay far below 2^23, see TUN_F_GATEWAY).
+// ports-map value layout: bit 31 flags a VPC egress-gateway leg, bit 30 a Port
+// of a VLAN-backed VPC (docs/vlan-vpc.md); the low bits are the network id
+// (VNIs stay far below 2^23, see TUN_F_GATEWAY).
 #define PORT_F_GATEWAY (1u << 31)
-#define PORT_NET(v) ((v) & ~PORT_F_GATEWAY)
+#define PORT_F_VLAN    (1u << 30)
+#define PORT_NET(v) ((v) & ~(PORT_F_GATEWAY | PORT_F_VLAN))
 
 // Gateway-forwarded traffic may carry an off-VPC source (the internet) into a
 // tenant pod, which the ingress anti-spoof check would otherwise drop. It is
@@ -156,6 +159,15 @@ struct cozy_mac {
 #define NS_MARK        0x400000  // bit 22: pod-originated north-south (subject to SG); host-
                                  // originated (kubelet) reaches the bridge unmarked and exempt
 #define TUN_F_GATEWAY  (1 << 23) // top bit of the Geneve VNI; real VNIs are < 2^23
+// VLAN-backed VPCs (docs/vlan-vpc.md). Like GW_MARK, set only in-kernel: a
+// pod's mark is cleared when its packet leaves the pod's namespace.
+#define VLAN_MARK      0x800000  // bit 23: a frame of a VLAN net from or to the wire:
+                                 // set by from_uplink's VLAN arm on delivery and by
+                                 // vlan_egress on transmit (the uplink egress lets it be)
+#define VLAN_EW        0x1000000 // bit 24: vlan_egress delivering between two Ports of
+                                 // one VLAN net on this node
+#define VLAN_FLOODED   0x2000000 // bit 25: from_uplink re-entered by vlan_flood after
+                                 // copying a shared link's broadcast to the Ports
 
 // Security-group identity TLV (docs/security-groups.md, v2 stage B). The source
 // node stamps the source pod's authoritative {net, group bitmap} into a Geneve
@@ -956,6 +968,113 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } migrate_fwd SEC(".maps");
 
+// ---------------------------------------------------------------------------
+// VLAN-backed VPCs (docs/vlan-vpc.md §5.10). A VLAN VPC's transport is a
+// physical VLAN on a node link instead of Geneve: its Ports are switch ports
+// on that VLAN with from_pod/to_pod in front of each. The agent realizes the
+// link of every bound ProviderNetwork that selects its node and writes the
+// first three maps; the CNI writes vlan_fdb for each local VLAN Port.
+
+// vlan_nets: net -> the VLAN link carrying it on this node. Absent means the
+// net is not realized here (or the binding was revoked): its Ports are
+// isolated.
+struct vlan_net_val {
+	__u32 ifindex;
+	__u32 mtu;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, __u32);
+	__type(value, struct vlan_net_val);
+	__uint(max_entries, 4096);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} vlan_nets SEC(".maps");
+
+// vlan_links: VLAN link ifindex -> the net it carries. SHARED marks a link the
+// node itself also uses (an untagged parent with the node's own addresses): a
+// frame the VLAN arm does not claim continues into the ordinary uplink logic
+// instead of ending in the kernel.
+#define VLAN_LINK_F_SHARED 1
+struct vlan_link_val {
+	__u32 net;
+	__u32 flags;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, __u32);
+	__type(value, struct vlan_link_val);
+	__uint(max_entries, 4096);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} vlan_links SEC(".maps");
+
+// vlan_vids: {parent ifindex, VID} -> net, for the tags this node realized as
+// subinterfaces. The kernel runs the parent's tc ingress before it hands a
+// tagged frame to the 8021q device, so from_uplink on a parent that is also
+// the node uplink sees external-network frames first and must leave them be
+// (docs/vlan-vpc.md §5.12).
+struct vlan_vid_key {
+	__u32 ifindex;
+	__u32 vid;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, struct vlan_vid_key);
+	__type(value, __u32);
+	__uint(max_entries, 4096);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} vlan_vids SEC(".maps");
+
+// vlan_fdb: {net, MAC} -> a local VLAN Port: its host veth, its pinned v4
+// address and flags. It is the L2 forwarding table (delivery by destination
+// MAC) and the Port's identity for anti-spoofing (source MAC, ARP sender, IP
+// source), which is why it carries the address: a staged migration target has
+// no `locals` entry yet still owns its identity (docs/vlan-vpc.md §5.8, §6).
+#define VLAN_FDB_STAGED 1
+struct vlan_fdb_key {
+	__u32 net;
+	__u8 mac[6];
+	__u8 pad[2];
+};
+
+struct vlan_fdb_val {
+	__u32 ifindex;
+	__u32 flags;
+	struct addr128 ip;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, struct vlan_fdb_key);
+	__type(value, struct vlan_fdb_val);
+	__uint(max_entries, 65536);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} vlan_fdb SEC(".maps");
+
+// vlan_flood: net -> the local Ports of a VLAN net, the copy list for
+// broadcast and multicast (docs/vlan-vpc.md §5.5). A bounded array, so the
+// copy loop is verifier-friendly; the CNI refuses a Port beyond the bound.
+#define VLAN_FLOOD_MAX 64
+struct vlan_flood_val {
+	__u32 n;
+	__u32 ifindex[VLAN_FLOOD_MAX];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, __u32);
+	__type(value, struct vlan_flood_val);
+	__uint(max_entries, 4096);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} vlan_flood SEC(".maps");
+
 // vpc_counters meters traffic per VPC (net), the metering/billing foundation
 // (#2). PERCPU so the hooks never contend — the agent sums across CPUs when it
 // reads. tx/rx count EAST-WEST (from_pod egress / to_pod ingress); ns_* count
@@ -975,7 +1094,9 @@ struct {
                  // carries an identity the TENANT owns rather than the node's
 #define NS_LB  2 // LoadBalancer/NodePort ingress landing on a VPC backend —
                  // the door that rides the platform's stack all the way in
-#define NS_MECH_MAX 3
+#define NS_VLAN 3 // a VLAN-backed VPC's frames to and from its physical VLAN
+                  // (docs/vlan-vpc.md §5.11): the external router is its door
+#define NS_MECH_MAX 4
 
 struct vpc_counter {
 	__u64 tx_packets;
@@ -4038,13 +4159,17 @@ struct {
 // else affected).
 struct {
 	__uint(type, BPF_MAP_TYPE_PROG_ARRAY);
-	__uint(max_entries, 7); // 0: lb_ingress (from_uplink), 1: lb_dsr
+	__uint(max_entries, 10); // 0: lb_ingress (from_uplink), 1: lb_dsr
 	                        // (from_overlay), 2: hf_ingress (host firewall,
 	                        // every host-stack fall-through), 3: hf_egress
 	                        // (node -> remote pod, from_pod's remotes hit),
 	                        // 4: vpc_egress (from_pod's route decision),
 	                        // 5: from_pod (vpc_egress hands a packet back),
-	                        // 6: nat_reverse (from_uplink, from_overlay)
+	                        // 6: nat_reverse (from_uplink, from_overlay),
+	                        // 7: vlan_egress (from_pod, a VLAN Port's frames),
+	                        // 8: vlan_flood (VLAN broadcast and multicast),
+	                        // 9: from_uplink (vlan_flood hands a shared
+	                        //    link's frame back)
 	__type(key, __u32);
 	__type(value, __u32);
 } lb_prog SEC(".maps");
@@ -5231,20 +5356,260 @@ int cozyplane_vpc_egress(struct __sk_buff *skb)
 	return TC_ACT_SHOT;
 }
 
+// mac_eq compares two MACs.
+static __always_inline int mac_eq(const __u8 *a, const __u8 *b)
+{
+	return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] &&
+	       a[3] == b[3] && a[4] == b[4] && a[5] == b[5];
+}
+
+// vlan_wire sends a VLAN Port's frame to its VLAN, unchanged: the guest
+// already addressed it to the right next hop (a neighbour, or the external
+// router). Counted as the VPC's north-south crossing: it never reaches a
+// to_pod (docs/vlan-vpc.md §5.11).
+static __always_inline int vlan_wire(struct __sk_buff *skb, __u32 net, __u32 link)
+{
+	count_ns(net, skb->len, NS_VLAN, 0);
+	skb->mark |= VLAN_MARK;
+	return bpf_redirect(link, 0);
+}
+
+// vlan_local delivers a VLAN Port's frame to another Port of the same net on
+// this node, through that Port's to_pod. The switch never hairpins a frame
+// back out the port it came in on, so this is the only way two Ports on one
+// node reach each other (docs/vlan-vpc.md §5.4, §5.6).
+static __always_inline int vlan_local(struct __sk_buff *skb, __u32 ifindex)
+{
+	skb->mark |= VLAN_EW;
+	return bpf_redirect(ifindex, 0);
+}
+
+// cozyplane_vlan_egress (lb_prog slot 7): every frame a VLAN Port sends, IP
+// or not (docs/vlan-vpc.md §5.2, §5.4, §5.8). The guest is an ordinary L2
+// host on the external VLAN; this program is the switch port in front of it.
+// Its own program, because from_pod's frame is already at 496 bytes and
+// anti-spoofing here reads ARP as well as IP.
+SEC("tc")
+int cozyplane_vlan_egress(struct __sk_buff *skb)
+{
+	__u32 ifindex = skb->ifindex;
+	__u32 *sp = bpf_map_lookup_elem(&ports, &ifindex);
+	if (!sp || !(*sp & PORT_F_VLAN))
+		return TC_ACT_SHOT;
+	__u32 net = PORT_NET(*sp);
+	// Not realized on this node, or the binding was revoked: the Port is
+	// isolated (its address and its Port object are kept, §4.2).
+	struct vlan_net_val *vn = bpf_map_lookup_elem(&vlan_nets, &net);
+	if (!vn)
+		return TC_ACT_SHOT;
+	__u32 link = vn->ifindex;
+
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > data_end)
+		return TC_ACT_SHOT;
+
+	// L2 anti-spoofing: every frame carries the Port's pinned MAC. A forged
+	// one would move the physical switch's entry for another host, the
+	// external router included.
+	struct vlan_fdb_key sk = { .net = net };
+	__builtin_memcpy(sk.mac, eth->h_source, 6);
+	struct vlan_fdb_val *self = bpf_map_lookup_elem(&vlan_fdb, &sk);
+	if (!self || self->ifindex != ifindex) {
+		count_sg_drop(net);
+		return TC_ACT_SHOT;
+	}
+	__u32 my_ip = v4_of_128(&self->ip);
+
+	struct vlan_fdb_key dk = { .net = net };
+	__builtin_memcpy(dk.mac, eth->h_dest, 6);
+	int unicast = !(dk.mac[0] & 1);
+	__u16 proto = eth->h_proto;
+
+	if (proto == bpf_htons(ETH_P_ARP) || proto == bpf_htons(ETH_P_RARP)) {
+		struct arp_eth *arp = (void *)(eth + 1);
+		if ((void *)(arp + 1) > data_end)
+			return TC_ACT_SHOT;
+		if (arp->htype != bpf_htons(1) || arp->ptype != bpf_htons(ETH_P_IP) ||
+		    arp->hlen != 6 || arp->plen != 4 || !mac_eq(arp->sha, eth->h_source)) {
+			count_sg_drop(net);
+			return TC_ACT_SHOT;
+		}
+		__u32 sip = arp->sip, tip = arp->tip;
+		__u16 op = arp->op;
+		if (proto == bpf_htons(ETH_P_ARP)) {
+			// ARP inspection: the sender is the Port, or nobody (an RFC
+			// 5227 probe). A VM claiming the router's address in a GARP
+			// stops here.
+			if (sip && sip != my_ip) {
+				count_sg_drop(net);
+				return TC_ACT_SHOT;
+			}
+			// The fabric bridge's masquerade address is answered by the
+			// host veth's proxy_arp, as for any VPC pod.
+			if (op == bpf_htons(ARPOP_REQUEST) && tip == bpf_htonl(LINK_LOCAL_GW))
+				return TC_ACT_OK;
+			if (op == bpf_htons(ARPOP_REQUEST) && !unicast) {
+				struct addr128 t;
+				v4_to_128(&t, tip);
+				struct endpoint *l = local_of(net, t);
+				if (l && l->ifindex != ifindex)
+					return vlan_local(skb, l->ifindex);
+			}
+		}
+		// RARP (QEMU's self-announce after migration) carries no address:
+		// the sender hardware check above is the whole inspection.
+		if (unicast) {
+			struct vlan_fdb_val *d = bpf_map_lookup_elem(&vlan_fdb, &dk);
+			if (d && !(d->flags & VLAN_FDB_STAGED))
+				return vlan_local(skb, d->ifindex);
+			return vlan_wire(skb, net, link);
+		}
+		// A GARP, an ARP for someone off this node, a RARP: the VLAN and
+		// this node's other Ports (the switch will not send it back here).
+		bpf_tail_call(skb, &lb_prog, 8);
+		return vlan_wire(skb, net, link);
+	}
+
+	// IPv4 only in the first increment (docs/vlan-vpc.md §11): IPv6, and any
+	// other ethertype (a guest's own 802.1Q tag included), stays on the Port.
+	if (proto != bpf_htons(ETH_P_IP))
+		return TC_ACT_SHOT;
+	struct iphdr *ip = (void *)(eth + 1);
+	if ((void *)(ip + 1) > data_end)
+		return TC_ACT_SHOT;
+	// IP anti-spoofing: the Port's own address only.
+	if (ip->saddr != my_ip) {
+		count_sg_drop(net);
+		return TC_ACT_SHOT;
+	}
+	__u32 daddr = ip->daddr;
+	// The fabric bridge's reply half: caught by address whatever the
+	// destination MAC, so a guest that sends it to its default router (no
+	// 169.254.1.1 route) still answers kubelet. The frame then goes up the
+	// host stack, which drops a frame addressed to another host's MAC unless
+	// it is marked as ours.
+	if (daddr == bpf_htonl(LINK_LOCAL_GW)) {
+		bpf_skb_change_type(skb, 0 /* PACKET_HOST */);
+		struct iphdr *rip;
+		if (parse_ipv4(skb, &rip) < 0)
+			return TC_ACT_SHOT;
+		return bridge_reverse(skb, rip, net);
+	}
+	// Nothing else link-local ever reaches the external router: a stale
+	// bridge reply, the ServiceVIP hairpin address (no ServiceVIPs here).
+	if ((bpf_ntohl(daddr) & 0xffff0000) == 0xa9fe0000)
+		return TC_ACT_SHOT;
+
+	// The cluster DNS address is steered to the node-local resolver, as for
+	// any VPC pod, when it is off the VLAN's subnet.
+	struct pkt p;
+	if (parse_ip(skb, &p) < 0)
+		return TC_ACT_SHOT;
+	if (!net_of(&networks, net, p.dst)) {
+		int d = dns_steer(skb, &p, net);
+		if (d != DNS_MISS) {
+			bpf_skb_change_type(skb, 0 /* PACKET_HOST */);
+			return d;
+		}
+	}
+
+	if (unicast) {
+		struct vlan_fdb_val *d = bpf_map_lookup_elem(&vlan_fdb, &dk);
+		if (d && !(d->flags & VLAN_FDB_STAGED))
+			return vlan_local(skb, d->ifindex);
+		return vlan_wire(skb, net, link);
+	}
+	// Broadcast and multicast: the VLAN and this node's other Ports.
+	bpf_tail_call(skb, &lb_prog, 8);
+	return vlan_wire(skb, net, link);
+}
+
+// cozyplane_vlan_flood (lb_prog slot 8): broadcast and multicast of a VLAN net
+// (docs/vlan-vpc.md §5.5), a copy to each local Port through its to_pod.
+//
+//   - From the wire (the frame arrived on a VLAN link): every local Port of
+//     the link's net. Then the frame goes on as from_uplink would have sent
+//     it: to the kernel on a dedicated link, back into from_uplink (slot 9)
+//     on a shared one, where it may be the node's own.
+//   - From a Port (vlan_egress): every other local Port, then the VLAN.
+//
+// No IGMP/MLD snooping: every multicast group reaches every Port.
+SEC("tc")
+int cozyplane_vlan_flood(struct __sk_buff *skb)
+{
+	__u32 ifx = skb->ifindex;
+	__u32 m = skb->mark;
+	struct vlan_link_val *vl = bpf_map_lookup_elem(&vlan_links, &ifx);
+	if (vl) {
+		__u32 net = vl->net, flags = vl->flags;
+		struct vlan_flood_val *f = bpf_map_lookup_elem(&vlan_flood, &net);
+		if (f) {
+			skb->mark = m | VLAN_MARK;
+			for (int i = 0; i < VLAN_FLOOD_MAX; i++) {
+				if (i >= (int)f->n)
+					break;
+				bpf_clone_redirect(skb, f->ifindex[i], 0);
+			}
+		}
+		if (flags & VLAN_LINK_F_SHARED) {
+			skb->mark = m | VLAN_FLOODED;
+			bpf_tail_call(skb, &lb_prog, 9);
+		}
+		skb->mark = m;
+		return TC_ACT_OK;
+	}
+
+	__u32 *sp = bpf_map_lookup_elem(&ports, &ifx);
+	if (!sp || !(*sp & PORT_F_VLAN))
+		return TC_ACT_SHOT;
+	__u32 net = PORT_NET(*sp);
+	struct vlan_net_val *vn = bpf_map_lookup_elem(&vlan_nets, &net);
+	if (!vn)
+		return TC_ACT_SHOT;
+	__u32 link = vn->ifindex;
+	struct vlan_flood_val *f = bpf_map_lookup_elem(&vlan_flood, &net);
+	if (f) {
+		skb->mark = m | VLAN_EW;
+		for (int i = 0; i < VLAN_FLOOD_MAX; i++) {
+			if (i >= (int)f->n)
+				break;
+			__u32 to = f->ifindex[i];
+			if (to != ifx)
+				bpf_clone_redirect(skb, to, 0);
+		}
+	}
+	count_ns(net, skb->len, NS_VLAN, 0);
+	skb->mark = m | VLAN_MARK;
+	return bpf_redirect(link, 0);
+}
+
 SEC("tc")
 int cozyplane_from_pod(struct __sk_buff *skb)
 {
-	struct pkt p;
-	if (parse_ip(skb, &p) < 0)
-		return TC_ACT_OK;
-
 	__u32 ifindex = skb->ifindex;
 	__u32 srcnet = 0, is_gw = 0;
 	__u32 *sp = bpf_map_lookup_elem(&ports, &ifindex);
 	if (sp) {
+		// A VLAN Port's frames, IP or not, take the VLAN arm instead of
+		// the overlay path (docs/vlan-vpc.md §5.2).
+		if (*sp & PORT_F_VLAN) {
+			bpf_tail_call(skb, &lb_prog, 7);
+			return TC_ACT_SHOT; // slot unpopulated: the Port stays isolated
+		}
 		srcnet = PORT_NET(*sp);
 		is_gw = *sp & PORT_F_GATEWAY;
+	} else if (skb->mark & VLAN_MARK) {
+		// The uplink egress transmitting a frame vlan_egress sent out (through
+		// a subinterface of this link, or untagged on it): not the node's,
+		// so no masquerade and no encapsulation (docs/vlan-vpc.md §5.12).
+		return TC_ACT_OK;
 	}
+
+	struct pkt p;
+	if (parse_ip(skb, &p) < 0)
+		return TC_ACT_OK;
 
 	// At the uplink-egress attachment only: bpf cluster-egress masquerade
 	// (#10). A kernel-forwarded pod packet leaving the cluster gets SNAT'd
@@ -5610,6 +5975,29 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 SEC("tc")
 int cozyplane_to_pod(struct __sk_buff *skb)
 {
+	// A VLAN Port's ingress from its VLAN or from a Port of its net on this
+	// node (docs/vlan-vpc.md §5.7). The short path skips the bridge, floating,
+	// DNS and ServiceVIP translations and the 169.254.1.1 exemption: an
+	// external host may hold an address equal to a fabric IP or a floating
+	// address, and a frame from the wire must never be translated or admitted
+	// by them. Isolation is structural: only the VLAN arms set these marks,
+	// and only toward Ports of the frame's own net.
+	__u32 vm = skb->mark;
+	if (vm & (VLAN_MARK | VLAN_EW)) {
+		__u32 vifx = skb->ifindex;
+		__u32 *vp = bpf_map_lookup_elem(&ports, &vifx);
+		if (!vp || !(*vp & PORT_F_VLAN))
+			return TC_ACT_SHOT;
+		__u32 vnet = PORT_NET(*vp);
+		if (vm & VLAN_MARK) {
+			count_ns(vnet, skb->len, NS_VLAN, 1);
+		} else {
+			count_dir(vnet, skb->len, 0);
+			count_dir(vnet, skb->len, 1);
+		}
+		return TC_ACT_OK;
+	}
+
 	struct pkt p;
 	if (parse_ip(skb, &p) < 0)
 		return TC_ACT_OK;
@@ -5997,9 +6385,107 @@ int cozyplane_from_overlay(struct __sk_buff *skb)
 // does the public->VPC DNAT (source-preserving) at the far end either way.
 // Everything else — overlay traffic, node traffic — is left to the kernel
 // untouched, at the cost of one hash lookup.
+// vlan_ingress is from_uplink's VLAN arm (docs/vlan-vpc.md §5.3, §5.4): a frame
+// from a provider network's link. Frames for a local Port's MAC are
+// PACKET_OTHERHOST here by definition, so this runs before the uplink's
+// other-host test. Returns the local Port's veth to deliver to, 0 when the
+// frame is not for a Port on this node, -1 to drop it, or VLAN_FLOOD for a
+// broadcast or multicast the local Ports all get a copy of. The caller marks and
+// redirects, in one place: clang folds repeated skb->mark stores into a
+// modified context pointer, which the verifier refuses.
+#define VLAN_FLOOD -2
+
+static __always_inline int vlan_ingress(struct __sk_buff *skb, __u32 net)
+{
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > data_end)
+		return 0;
+	// Nothing on the wire may pose as a Port that lives here. A staged
+	// entry's guest lives elsewhere (a migration target not yet cut over, or
+	// the source after it), so its frames from the wire are the real ones.
+	struct vlan_fdb_key k = { .net = net };
+	__builtin_memcpy(k.mac, eth->h_source, 6);
+	struct vlan_fdb_val *own = bpf_map_lookup_elem(&vlan_fdb, &k);
+	if (own && !(own->flags & VLAN_FDB_STAGED))
+		return -1;
+	__u16 proto = eth->h_proto;
+	if (proto == bpf_htons(ETH_P_IP)) {
+		struct iphdr *ip = (void *)(eth + 1);
+		if ((void *)(ip + 1) > data_end)
+			return 0;
+		// ...nor as the fabric bridge.
+		if ((bpf_ntohl(ip->saddr) & 0xffff0000) == 0xa9fe0000)
+			return -1;
+	}
+	__builtin_memcpy(k.mac, eth->h_dest, 6);
+	if (!(k.mac[0] & 1)) {
+		// Unicast for a local Port, staged ones included: a frame for a
+		// migration target arrives only once the switch learned its MAC
+		// there, which follows the guest's own announcement (§6).
+		struct vlan_fdb_val *f = bpf_map_lookup_elem(&vlan_fdb, &k);
+		return f ? (int)f->ifindex : 0; // a miss is flooded unknown unicast
+	}
+	// A broadcast ARP request for a local Port goes to that Port only.
+	if (proto == bpf_htons(ETH_P_ARP)) {
+		struct arp_eth *arp = (void *)(eth + 1);
+		if ((void *)(arp + 1) > data_end)
+			return 0;
+		if (arp->op == bpf_htons(ARPOP_REQUEST)) {
+			struct addr128 t;
+			v4_to_128(&t, arp->tip);
+			struct endpoint *l = local_of(net, t);
+			if (l)
+				return (int)l->ifindex;
+		}
+	}
+	// Any other broadcast or multicast: a GARP refreshing the guests'
+	// caches, an ARP for someone else, DHCP, mDNS (§5.4, §5.5).
+	return VLAN_FLOOD;
+}
+
 SEC("tc")
 int cozyplane_from_uplink(struct __sk_buff *skb)
 {
+	// A provider network's link (docs/vlan-vpc.md §5.3). On a link the node
+	// does not use itself, a frame the VLAN arm does not claim ends in the
+	// kernel, which has no address there and answers nothing; none of the
+	// uplink logic below runs for it, because those maps are not net-scoped
+	// and an external address may equal a floating, NAT or node address. On a
+	// shared link (an untagged parent the node also uses) it continues below.
+	__u32 vifx = skb->ifindex;
+	struct vlan_link_val *vl = bpf_map_lookup_elem(&vlan_links, &vifx);
+	if (vl) {
+		__u32 vflags = vl->flags;
+		__u32 vm = skb->mark;
+		if (vm & VLAN_FLOODED) {
+			// Back from vlan_flood: a shared link's broadcast, already
+			// copied to the Ports, goes on to the uplink logic.
+			skb->mark = vm & ~VLAN_FLOODED;
+		} else {
+			int to = vlan_ingress(skb, vl->net);
+			if (to == VLAN_FLOOD) {
+				bpf_tail_call(skb, &lb_prog, 8);
+				to = 0; // slot unpopulated: no copies
+			}
+			if (to < 0)
+				return TC_ACT_SHOT;
+			if (to > 0) {
+				skb->mark = vm | VLAN_MARK;
+				return bpf_redirect(to, 0);
+			}
+			if (!(vflags & VLAN_LINK_F_SHARED))
+				return TC_ACT_OK;
+		}
+	} else if (skb->vlan_present) {
+		// The parent of a realized tag: the kernel runs this hook before it
+		// hands the frame to the 8021q device (§5.12).
+		struct vlan_vid_key vk = { .ifindex = vifx, .vid = skb->vlan_tci & 0x0fff };
+		if (bpf_map_lookup_elem(&vlan_vids, &vk))
+			return TC_ACT_OK;
+	}
+
 	// A frame addressed to another host's MAC is not ours. An L2 fabric that
 	// floods (an OCI VLAN does) hands every node the frames for an address
 	// another node attracts; handling them would deliver one copy per node.

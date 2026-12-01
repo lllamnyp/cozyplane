@@ -22,6 +22,7 @@ import (
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/authz"
+	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/vlanvpc"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
@@ -69,13 +70,14 @@ type vpcPeeringStrategy struct {
 	runtime.ObjectTyper
 	names.NameGenerator
 	authz authorizer.Authorizer
+	vlan  *vlanvpc.Guard
 }
 
 // NewStrategy creates and returns a vpcPeeringStrategy instance.
 // NewStrategy builds the strategy. auth is the delegated authorizer for the
 // peer-verb check; nil skips it (CRD mode, where the VAP twin enforces).
 func NewStrategy(typer runtime.ObjectTyper, auth authorizer.Authorizer) vpcPeeringStrategy {
-	return vpcPeeringStrategy{typer, names.SimpleNameGenerator, auth}
+	return vpcPeeringStrategy{typer, names.SimpleNameGenerator, auth, nil}
 }
 
 func (vpcPeeringStrategy) NamespaceScoped() bool {
@@ -116,6 +118,17 @@ func (s vpcPeeringStrategy) Validate(ctx context.Context, obj runtime.Object) fi
 	if peering.Spec.PeerRef.Namespace == peering.Namespace && peering.Spec.PeerRef.Name == peering.Spec.VPCRef.Name {
 		errs = append(errs, field.Invalid(specPath.Child("peerRef"), peering.Spec.PeerRef,
 			"a VPC cannot peer with itself"))
+	}
+	// A VLAN-backed VPC peers with nothing (docs/vlan-vpc.md §4.4, Q6): peered
+	// traffic is routed natively, which on a VLAN would put overlay sources on
+	// a segment that does not route them back.
+	if len(errs) == 0 {
+		if err := s.vlan.Refuse(ctx, peering.Namespace, peering.Spec.VPCRef.Name, specPath.Child("vpcRef"), "VPCPeering"); err != nil {
+			errs = append(errs, err)
+		}
+		if err := s.vlan.Refuse(ctx, peering.Spec.PeerRef.Namespace, peering.Spec.PeerRef.Name, specPath.Child("peerRef"), "VPCPeering"); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	// Creating a half connects the LOCAL VPC outward — that is what the peer
 	// verb on it authorizes (issue #1). The local VPC lives in the peering's

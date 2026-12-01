@@ -102,6 +102,13 @@ func (r *ServiceVIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if vpc.Status.VNI == 0 || len(vpc.Spec.CIDRs) == 0 {
 		return ctrl.Result{Requeue: true}, nil
 	}
+	// A VLAN-backed VPC has no ServiceVIPs: a VIP would be drawn from address
+	// space the external network owns, and the registry refuses it
+	// (docs/vlan-vpc.md §4.4). Detach instead of retrying a create forever.
+	if vpc.Spec.ProviderNetworkRef != nil {
+		logger.Info("service annotated into a VLAN-backed VPC; ServiceVIPs are not supported there", "service", req.NamespacedName, "vpc", vpcNS+"/"+vpcName)
+		return ctrl.Result{}, r.detach(ctx, svc)
+	}
 
 	// A VPC re-attachment (annotation now names a different VPC) reaps the old
 	// VIP; the new one is allocated below.

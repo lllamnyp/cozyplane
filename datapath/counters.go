@@ -28,11 +28,14 @@ const (
 	NSGateway = 0 // out through the VPC's egress gateway (and back)
 	NSEIP     = 1 // a floating address: 1:1, the tenant's own identity
 	NSLB      = 2 // LoadBalancer/NodePort ingress landing on a VPC backend
-	nsDoors   = 3
+	// NSVLAN is a VLAN-backed VPC's traffic to and from its physical VLAN
+	// (docs/vlan-vpc.md §5.11): the external router is that VPC's door.
+	NSVLAN  = 3
+	nsDoors = 4
 )
 
 // NSDoorNames labels the doors for metrics; index by the NS* constants.
-var NSDoorNames = [nsDoors]string{"gateway", "eip", "loadbalancer"}
+var NSDoorNames = [nsDoors]string{"gateway", "eip", "loadbalancer", "vlan"}
 
 // VPCCounter is the per-VPC traffic tally read from the datapath (#2).
 //

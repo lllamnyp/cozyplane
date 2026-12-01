@@ -468,6 +468,9 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 			if err := watchHostFirewalls(ctx, factory, client, mgr, nodeName, log); err != nil {
 				log.Error("watch hostfirewalls", "err", err)
 			}
+			if err := watchProviderNetworks(ctx, factory, client, mgr, nodeName, log); err != nil {
+				log.Error("watch providernetworks", "err", err)
+			}
 			factory.Start(ctx.Done())
 			return nil
 		}
@@ -712,6 +715,13 @@ func watchVPCs(factory sdninformers.SharedInformerFactory, mgr *datapath.Manager
 // like watchVPCs.
 func watchPorts(ctx context.Context, factory sdninformers.SharedInformerFactory, localFactory localinformers.SharedInformerFactory, sdn sdnclientset.Interface, core kubernetes.Interface, mgr *datapath.Manager, selfName, selfIP string, log *slog.Logger) {
 	informer := factory.Sdn().V1alpha1().Ports().Informer()
+	vpcLister := factory.Sdn().V1alpha1().VPCs().Lister()
+	// A VLAN-backed VPC's Ports are reached through the physical VLAN, never
+	// over Geneve: no remotes entries for them (docs/vlan-vpc.md §5.6).
+	onVLAN := func(port *sdnv1alpha1.Port) bool {
+		vpc, err := vpcLister.VPCs(port.Spec.VPCRef.Namespace).Get(port.Spec.VPCRef.Name)
+		return err == nil && vpc.Spec.ProviderNetworkRef != nil
+	}
 
 	// Guest-announcement cutover (stage 3): a reconcile loop, keyed on veth
 	// presence rather than Port events, runs a GARP/NA listener for every local
@@ -750,6 +760,17 @@ func watchPorts(ctx context.Context, factory sdninformers.SharedInformerFactory,
 				} else if err := datapath.DelLocal(net_, vmIP); err != nil {
 					log.Error("del claimed-port locals (moved away)", "port", port.Name, "err", err)
 				}
+				// A VLAN Port's L2 entry follows the same flip: the switch has
+				// already relearned the MAC from the guest's announcement, so
+				// this only moves same-node delivery (docs/vlan-vpc.md §6).
+				if onVLAN(port) {
+					here := port.Spec.Node == selfName
+					if found, err := datapath.SetVLANPortStaged(net_, vmIP, !here); err != nil {
+						log.Error("re-stage VLAN port at cutover", "port", port.Name, "err", err)
+					} else if found {
+						log.Info("VLAN port re-staged at cutover", "port", port.Name, "active", here)
+					}
+				}
 			}
 		}
 		if port.Spec.Node == "" && port.Spec.IP != "" {
@@ -765,7 +786,7 @@ func watchPorts(ctx context.Context, factory sdninformers.SharedInformerFactory,
 			return // local ports are reached directly; skip incomplete ones
 		}
 		net_, ok := vniFromPortName(port.Name)
-		if !ok {
+		if !ok || onVLAN(port) {
 			return
 		}
 		// Remote VPC pods are reached within their VPC's scope, so overlapping

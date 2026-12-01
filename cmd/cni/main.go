@@ -344,7 +344,7 @@ func addDefault(ctx context.Context, args *skel.CmdArgs, conf *NetConf) (result 
 		}
 	}()
 
-	result, _, err = setupVeth(args, conf.CNIVersion, podIPs, nil, mtu, 0)
+	result, _, err = setupVeth(args, conf.CNIVersion, podIPs, nil, mtu, 0, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -393,6 +393,17 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 	if len(vpc.Spec.CIDRs) == 0 {
 		return fmt.Errorf("vpc %s/%s has no CIDR", vpcNS, vpcName)
 	}
+	// A VLAN-backed VPC (docs/vlan-vpc.md): bound, and carried by this node.
+	var (
+		vlan    *vlanPlan
+		network *sdnv1alpha1.ProviderNetwork
+	)
+	if vpc.Spec.ProviderNetworkRef != nil {
+		if vlan, err = resolveVLAN(ctx, client, vpc); err != nil {
+			return err
+		}
+		network = vlan.network
+	}
 
 	state, err := datapath.LoadAgentState()
 	if err != nil {
@@ -404,6 +415,11 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 	}
 	if mtu == 0 {
 		mtu = state.MTU
+	}
+	if vlan != nil {
+		// No Geneve overhead on a VLAN: the conf's (overlay) MTU does not
+		// apply, the VPC's or the link's does.
+		mtu = cmp.Or(int(vpc.Spec.MTU), vlan.linkMTU, state.MTU)
 	}
 
 	// Fabric IP (status.podIP): the pod's underlay identity, claimed as a
@@ -442,7 +458,7 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 	fabricIP := fabricIPs[0]
 
 	// bound: the Port pre-existed, so never delete it on our error.
-	vpcIP, pinnedMAC, port, bound, err := attachPort(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, claim, podLabels, routeTable)
+	vpcIP, pinnedMAC, port, bound, err := attachPort(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, claim, podLabels, routeTable, network)
 	if err != nil {
 		return err
 	}
@@ -456,9 +472,34 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 
 	// The pod interface carries the VPC IP + pinned MAC (nil for an ordinary pod);
 	// tag the veth with the VPC net id.
-	result, podMAC, err := setupVeth(args, conf.CNIVersion, []net.IP{vpcIP}, pinnedMAC, mtu, uint32(vpc.Status.VNI))
+	rawNet := uint32(vpc.Status.VNI)
+	var iface *vlanIface
+	if vlan != nil {
+		rawNet |= datapath.PortVLANFlag
+		iface = &vlan.iface
+	}
+	result, podMAC, err := setupVeth(args, conf.CNIVersion, []net.IP{vpcIP}, pinnedMAC, mtu, rawNet, iface)
 	if err != nil {
 		return err
+	}
+	// A VLAN Port is a switch port: the L2 table and the link's unicast filter
+	// learn its MAC (docs/vlan-vpc.md §5.1, §5.10). A migration target is
+	// staged until cutover, like its locals entry below.
+	if vlan != nil {
+		staged := bound && port.Spec.Node != "" && port.Spec.Node != state.NodeName
+		hv, lerr := netlink.LinkByName(hostVethNameFor(args.ContainerID))
+		if lerr != nil {
+			return fmt.Errorf("host veth: %w", lerr)
+		}
+		if err = datapath.SetVLANPort(uint32(vpc.Status.VNI), podMAC, vpcIP, hv.Attrs().Index, staged); err != nil {
+			return err
+		}
+		if err = datapath.AddUnicastFilter(vlan.linkIfindex, podMAC); err != nil {
+			return err
+		}
+		if err = datapath.AddVLANFloodPort(uint32(vpc.Status.VNI), hv.Attrs().Index); err != nil {
+			return err
+		}
 	}
 
 	// R1 (docs/multitenancy.md): stamp the workload with the identity we just gave
@@ -724,15 +765,22 @@ func rebindPodIdentity(ctx context.Context, client sdnclientset.Interface, p *sd
 }
 
 // attachPort returns a pod's VPC IP, pinned MAC (nil without a PortClaim), Port, and whether the Port pre-existed.
-func attachPort(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim, podLabels, routeTable string) (net.IP, net.HardwareAddr, *sdnv1alpha1.Port, bool, error) {
-	return attachPortOn(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, "", claim, podLabels, routeTable)
+func attachPort(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim, podLabels, routeTable string, network *sdnv1alpha1.ProviderNetwork) (net.IP, net.HardwareAddr, *sdnv1alpha1.Port, bool, error) {
+	return attachPortOn(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, "", claim, podLabels, routeTable, network)
 }
 
 // attachPortOn is attachPort for the pod interface iface; empty means the primary interface.
-func attachPortOn(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID, iface string, claim *sdnv1alpha1.PortClaim, podLabels, routeTable string) (net.IP, net.HardwareAddr, *sdnv1alpha1.Port, bool, error) {
+// network is the provider network backing a VLAN VPC, nil for an overlay VPC.
+func attachPortOn(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID, iface string, claim *sdnv1alpha1.PortClaim, podLabels, routeTable string, network *sdnv1alpha1.ProviderNetwork) (net.IP, net.HardwareAddr, *sdnv1alpha1.Port, bool, error) {
 	_, ipnet, err := net.ParseCIDR(vpc.Spec.CIDRs[0])
 	if err != nil {
 		return nil, nil, nil, false, fmt.Errorf("parse vpc CIDR: %w", err)
+	}
+	// Overlay VPCs allocate from network+2 (.1 is the gateway leg's); a
+	// VLAN-backed VPC allocates inside its ProviderNetwork's plan (§4.3).
+	policy := overlayPolicy(ipnet)
+	if network != nil {
+		policy = vlanPolicy(network, ipnet)
 	}
 
 	if claim != nil {
@@ -771,9 +819,7 @@ func attachPortOn(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1
 		used[vips.Items[i].Spec.IP] = true
 	}
 
-	// Start at network+2 (reserve .0 network and .1 for a future gateway).
-	first := nextIP(nextIP(cloneIP(ipnet.IP)))
-	candidate := first
+	candidate := policy.start()
 
 	// A claimed Port pins a MAC, and its pinned or requested address is the only candidate.
 	var mac net.HardwareAddr
@@ -782,7 +828,7 @@ func attachPortOn(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1
 		if mac, err = claimMAC(claim, usedMAC); err != nil {
 			return nil, nil, nil, false, err
 		}
-		if want, err = claimIP(claim, ipnet, first); err != nil {
+		if want, err = claimIP(claim, policy); err != nil {
 			return nil, nil, nil, false, err
 		}
 		if want != nil {
@@ -790,13 +836,13 @@ func attachPortOn(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1
 		}
 	}
 
-	for ipnet.Contains(candidate) {
+	for candidate != nil {
 		ipStr := candidate.String()
 		if used[ipStr] {
 			if want != nil {
 				return nil, nil, nil, false, fmt.Errorf("PortClaim %s/%s: address %s is held by another Port", claim.Namespace, claim.Name, ipStr)
 			}
-			candidate = nextIP(candidate)
+			candidate = policy.next(candidate)
 			continue
 		}
 		labels := map[string]string{
@@ -850,7 +896,7 @@ func attachPortOn(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1
 				return nil, nil, nil, false, fmt.Errorf("PortClaim %s/%s: address %s is held by another Port", claim.Namespace, claim.Name, ipStr)
 			}
 			used[ipStr] = true
-			candidate = nextIP(candidate)
+			candidate = policy.next(candidate)
 			continue
 		}
 		if err != nil {
@@ -858,7 +904,7 @@ func attachPortOn(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1
 		}
 		return candidate, mac, created, false, nil
 	}
-	return nil, nil, nil, false, fmt.Errorf("no free address in VPC %q (%s)", vpc.Name, vpc.Spec.CIDRs[0])
+	return nil, nil, nil, false, policy.exhausted(vpc.Name)
 }
 
 // getPortClaim returns the live PortClaim name in the pod's namespace.
@@ -959,17 +1005,14 @@ func claimMAC(claim *sdnv1alpha1.PortClaim, used map[string]bool) (net.HardwareA
 }
 
 // claimIP returns the claim's pinned or requested address, nil if it has none.
-func claimIP(claim *sdnv1alpha1.PortClaim, ipnet *net.IPNet, first net.IP) (net.IP, error) {
+func claimIP(claim *sdnv1alpha1.PortClaim, policy addrPolicy) (net.IP, error) {
 	s := cmp.Or(claim.Status.IP, claim.Spec.IP)
 	if s == "" {
 		return nil, nil
 	}
 	ip := net.ParseIP(s)
-	if ip == nil || !ipnet.Contains(ip) || (isV6(ip) != isV6(ipnet.IP)) {
-		return nil, fmt.Errorf("PortClaim %s/%s: address %s is outside the VPC CIDR %s", claim.Namespace, claim.Name, s, ipnet)
-	}
-	if bytesLess(ip, first) {
-		return nil, fmt.Errorf("PortClaim %s/%s: address %s is reserved in %s", claim.Namespace, claim.Name, s, ipnet)
+	if err := policy.checkRequested(ip); err != nil {
+		return nil, fmt.Errorf("PortClaim %s/%s: address %s %w", claim.Namespace, claim.Name, s, err)
 	}
 	return ip, nil
 }
@@ -1004,7 +1047,7 @@ func portName(vni int32, ip string) string {
 // configures the host side, and attaches the classifier with the given net id.
 // It also returns the pod interface MAC (the pinned one for a claimed Port) — the bridge
 // records it as the fabric IP's permanent neighbour.
-func setupVeth(args *skel.CmdArgs, cniVersion string, podIPs []net.IP, pinnedMAC net.HardwareAddr, mtu int, netID uint32) (*current.Result, net.HardwareAddr, error) {
+func setupVeth(args *skel.CmdArgs, cniVersion string, podIPs []net.IP, pinnedMAC net.HardwareAddr, mtu int, netID uint32, vlan *vlanIface) (*current.Result, net.HardwareAddr, error) {
 	hostNS, err := ns.GetCurrentNS()
 	if err != nil {
 		return nil, nil, fmt.Errorf("get host netns: %w", err)
@@ -1019,7 +1062,7 @@ func setupVeth(args *skel.CmdArgs, cniVersion string, podIPs []net.IP, pinnedMAC
 			return e
 		}
 		hostVethName = hostVeth.Name
-		mac, e := configurePodIface(podIPs, pinnedMAC)
+		mac, e := configurePodIface(podIPs, pinnedMAC, vlan)
 		podMAC = mac
 		return e
 	}); err != nil {
@@ -1037,8 +1080,8 @@ func setupVeth(args *skel.CmdArgs, cniVersion string, podIPs []net.IP, pinnedMAC
 }
 
 // configurePodIface configures eth0 inside the pod netns, applying pinnedMAC when
-// set, and returns the eth0 MAC.
-func configurePodIface(podIPs []net.IP, pinnedMAC net.HardwareAddr) (net.HardwareAddr, error) {
+// set, and returns the eth0 MAC. vlan is set for a Port of a VLAN-backed VPC.
+func configurePodIface(podIPs []net.IP, pinnedMAC net.HardwareAddr, vlan *vlanIface) (net.HardwareAddr, error) {
 	link, err := netlink.LinkByName(contVethName)
 	if err != nil {
 		return nil, err
@@ -1054,7 +1097,11 @@ func configurePodIface(podIPs []net.IP, pinnedMAC net.HardwareAddr) (net.Hardwar
 	// One address per family (dual-stack default pods get a v4 and a v6), each
 	// with its own on-link gateway + default route.
 	for _, podIP := range podIPs {
-		if err := addPodAddrRoute(link, podIP); err != nil {
+		add := addPodAddrRoute
+		if vlan != nil {
+			add = func(l netlink.Link, ip net.IP) error { return addVLANAddrRoute(l, ip, vlan) }
+		}
+		if err := add(link, podIP); err != nil {
 			return nil, err
 		}
 	}
@@ -1222,6 +1269,17 @@ func cmdDel(args *skel.CmdArgs) error {
 			if name == hostVethNameFor(args.ContainerID) {
 				if n, ok, e := datapath.GetPortNet(hv.Attrs().Index); e == nil && ok {
 					vpcNet, haveVPCNet = n, true
+				}
+				// A VLAN Port leaves the L2 table and the link's unicast
+				// filter with its veth (the filter only if the entry was
+				// still this veth's: a newer ADD may own the MAC now).
+				if rec, ok := datapath.VethRecordOf(hv); ok && rec.VLAN {
+					_ = datapath.DelVLANFloodPort(rec.Net, hv.Attrs().Index)
+					if removed, e := datapath.DelVLANPort(rec.Net, rec.MAC, hv.Attrs().Index); e == nil && removed {
+						if link, _, ok, e := datapath.VLANNetOf(rec.Net); e == nil && ok {
+							_ = datapath.DelUnicastFilter(link, rec.MAC)
+						}
+					}
 				}
 			}
 			_ = datapath.DelPortNet(hv.Attrs().Index)

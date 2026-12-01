@@ -21,11 +21,15 @@ import (
 	"fmt"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 )
@@ -67,6 +71,7 @@ func (r *VPCReconciler) reader() client.Reader {
 
 // +kubebuilder:rbac:groups=sdn.cozystack.io,resources=vpcs,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=sdn.cozystack.io,resources=vpcs/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sdn.cozystack.io,resources=providernetworks,verbs=get;list;watch
 
 // Reconcile assigns a VNI to the VPC if it has none, then sets phase Ready.
 func (r *VPCReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -100,6 +105,26 @@ func (r *VPCReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		vpc.Status.VNI = vni
 	}
 	vpc.Status.Phase = sdnv1alpha1.VPCPhaseReady
+	// A VLAN-backed VPC is Ready only while its two halves agree (docs/vlan-vpc.md
+	// §4.2). It keeps its VNI either way: the VNI is the internal net id and
+	// never reaches the wire, and a revoked VPC keeps its Ports.
+	if ref := vpc.Spec.ProviderNetworkRef; ref != nil {
+		var pn *sdnv1alpha1.ProviderNetwork
+		got := &sdnv1alpha1.ProviderNetwork{}
+		if err := r.Get(ctx, types.NamespacedName{Name: ref.Name}, got); err == nil {
+			pn = got
+		} else if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, fmt.Errorf("get ProviderNetwork %s: %w", ref.Name, err)
+		}
+		bound, reason, msg := sdnv1alpha1.ProviderNetworkBinding(pn, vpc)
+		apimeta.SetStatusCondition(&vpc.Status.Conditions, metav1.Condition{
+			Type: sdnv1alpha1.VPCConditionProviderNetworkBound, Status: condStatus(bound),
+			Reason: reason, Message: msg, ObservedGeneration: vpc.Generation,
+		})
+		if !bound {
+			vpc.Status.Phase = sdnv1alpha1.VPCPhasePending
+		}
+	}
 
 	if err := r.Status().Update(ctx, vpc); err != nil {
 		if apierrors.IsConflict(err) {
@@ -175,6 +200,31 @@ func vpcClaimOlder(a, b vpcClaim) bool {
 func (r *VPCReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&sdnv1alpha1.VPC{}).
+		Watches(&sdnv1alpha1.ProviderNetwork{}, handler.EnqueueRequestsFromMapFunc(r.vpcsOfNetwork)).
 		Named("vpc").
 		Complete(r)
+}
+
+// vpcsOfNetwork maps a ProviderNetwork to the VPC it names and the VPCs that
+// name it, so either half changing re-evaluates the binding.
+func (r *VPCReconciler) vpcsOfNetwork(ctx context.Context, obj client.Object) []reconcile.Request {
+	pn, ok := obj.(*sdnv1alpha1.ProviderNetwork)
+	if !ok {
+		return nil
+	}
+	var out []reconcile.Request
+	if ref := pn.Spec.VPCRef; ref != nil {
+		out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}})
+	}
+	var list sdnv1alpha1.VPCList
+	if err := r.List(ctx, &list); err != nil {
+		return out
+	}
+	for i := range list.Items {
+		v := &list.Items[i]
+		if ref := v.Spec.ProviderNetworkRef; ref != nil && ref.Name == pn.Name {
+			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: v.Namespace, Name: v.Name}})
+		}
+	}
+	return out
 }
