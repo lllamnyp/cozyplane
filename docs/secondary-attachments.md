@@ -28,6 +28,26 @@ What a secondary interface gets:
 - **The same authorisation as a primary attachment.** A `VPCBinding` in the pod's namespace must name the VPC; the network configuration is not trusted to grant anything.
 - **Its own Port**, labelled `sdn.cozystack.io/pod-interface: <ifname>`. The label keeps the two DELs apart: the runtime releases each interface separately, and the primary DEL skips labelled Ports.
 - **Security groups and floating IPs per address.** Membership is computed per Port from the pod's labels, and a `FloatingIP` targets a VPC address, so each interface can carry its own public address.
+- **Its address on the pod.** The pod's `sdn.cozystack.io/vpc-ips` annotation maps every VPC the pod has an interface in to that interface's address, keyed in the `vpc` syntax above, so a consumer that targets one interface, such as a floating IP for a VM's second NIC, reads the address instead of guessing it (see below).
+
+## The per-VPC address map
+
+`sdn.cozystack.io/vpc-ip` names the primary interface's address only. A pod with secondary interfaces also carries `sdn.cozystack.io/vpc-ips`, a JSON object from VPC to address:
+
+```yaml
+metadata:
+  annotations:
+    sdn.cozystack.io/vpc-ip: 10.0.0.5
+    sdn.cozystack.io/vpc-ips: '{"vpc-a":"10.0.0.5","vpc-b":"10.1.0.7","shared/vpc-c":"10.2.0.9"}'
+```
+
+The plugin writes it, using the agent's service account like the `vpc-ip` stamp:
+
+- **The primary ADD starts the map afresh** with its own entry, in the same patch as `vpc-ip` and `vpc-mac`. The primary interface is attached first, so entries the pod was created with are dropped before anything reads them.
+- **Each secondary ADD adds its entry**, and its DEL removes it. The entry is keyed by the VPC the network configuration names, not by the Port, because a migration source's claimed Port already points at the target when the source is torn down. A migration target records the same address as the source: it is pinned to the claim.
+- **Writes are a read-modify-write with the pod's `resourceVersion`**, retried on conflict, so two interfaces attached close together do not overwrite each other's entry. The stamp is best-effort: an interface works without it.
+
+Like `vpc-ip` it is a copy for readers ([multitenancy.md](multitenancy.md) R1); the Port stays the source of truth, and nothing in cozyplane reads the map back. The map holds one address per VPC, which is why two interfaces into one VPC stay outside the contract below. A tenant can edit the annotation on its own pod, so a consumer must treat an entry as the tenant's statement, exactly as it treats `vpc-ip`: it may point at any address in a VPC the pod's namespace is bound to, including a shared VPC's other members. The next primary ADD resets the map.
 
 ## Pinned identity: PortClaims for secondary interfaces
 
