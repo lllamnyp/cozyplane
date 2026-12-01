@@ -233,7 +233,9 @@ must not be built to satisfy R3 (which is dropped) — only R1.
 
 The CNI already knows the VPC address and MAC at ADD time — it *allocated* them.
 It writes them back onto **the pod**: `sdn.cozystack.io/vpc-ip`,
-`sdn.cozystack.io/vpc-mac`.
+`sdn.cozystack.io/vpc-mac`, and, for a pod with interfaces in more than one VPC,
+`sdn.cozystack.io/vpc-ips` — a JSON map from VPC to that interface's address
+([secondary-attachments.md](secondary-attachments.md) "The per-VPC address map").
 
 - **No new kind, no new API surface, no new RBAC.** A tenant reads its own pods
   already; the namespace scoping is the one that already exists and is already
