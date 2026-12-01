@@ -16,8 +16,10 @@
 # Both workers carry the VLAN; the control-plane node does not (it is not
 # selected), which is check 1's negative half.
 #
-# Checks (numbered as in docs/vlan-vpc.md §9.1): 1-8, 10 and 11, the scope of
-# increments 3 and 4. 9 (migration) belongs to increment 5.
+# Checks (numbered as in docs/vlan-vpc.md §9.1): 1 to 11, the scope of
+# increments 3 to 5. Check 9 emulates a migration with two pods sharing a
+# PortClaim and a GARP; QEMU's RARP and real KubeVirt timing need hardware
+# (§9.2).
 #
 # Usage:
 #   test/vlan-e2e.sh            # build image, create cluster, run, tear down
@@ -156,7 +158,7 @@ spec:
   containers:
     - name: s
       image: nicolaka/netshoot
-      command: [sh, -c, "python3 -m http.server 8080"]
+      command: [sh, -c, "cd /tmp && hostname > id && python3 -m http.server 8080"]
       securityContext: {capabilities: {add: [NET_ADMIN, NET_RAW]}}
       readinessProbe: {httpGet: {port: 8080}, periodSeconds: 2}
 EOF
@@ -262,6 +264,25 @@ for p in p1 p2 p3; do
   check "$p received the external host's GARP" grep -q "ARP" "/tmp/vlan-e2e-bcast-$p.txt"
 done
 refute "the overlay VPC pod did not" grep -q "ARP" /tmp/vlan-e2e-bcast-o1.txt
+
+# ---------------------------------------------------------------------------
+phase "9. migration, emulated: the switch follows the guest's own announcement"
+portnode() { $K get ports -l "sdn.cozystack.io/claim-namespace=$NS,sdn.cozystack.io/claim-name=vm43" -o jsonpath='{.items[0].spec.node}'; }
+is_on() { [ "$(portnode)" = "$1" ]; }
+serves() { [ "$($X curl -s -m2 http://10.139.0.43:8080/id)" = "$1" ]; }
+# The source goes quiet the way a paused domain does; a second pod then binds
+# the same claim on the other node and is staged until the guest announces.
+E p3 ip link set eth0 down
+pod p3b "$W1" legacy vm43
+$K -n "$NS" wait --for=jsonpath='{.status.phase}'=Running pod/p3b --timeout=120s >/dev/null
+check "the target is staged: the Port still names $W2" is_on "$W2"
+E p3b arping -c3 -U -I eth0 10.139.0.43 >/dev/null 2>&1
+check "the guest's announcement moved the Port to $W1" retry is_on "$W1"
+check "the external host reaches the guest on its new node" retry serves p3b
+check "a Port on the new node reaches it locally" retry E p1 ping -c1 -W1 10.139.0.43
+sleep 10
+check "the old node does not take the Port back (its copy of the GARP is not the guest's)" is_on "$W1"
+$K -n "$NS" delete pod p3 --wait=false >/dev/null
 
 # ---------------------------------------------------------------------------
 phase "5. kubelet keeps reaching the Port through the fabric bridge"

@@ -1,6 +1,6 @@
 # VLAN-backed VPCs: a tenant network on a physical VLAN
 
-Status: **DESIGN 2026-12-01; increments 1 to 4 built (§11).** Where building
+Status: **DESIGN 2026-12-01; increments 1 to 5 built (§11).** Where building
 it showed the design wrong, the text below was corrected and says so. A VPC whose transport is a
 physical VLAN on the node uplink instead of the Geneve overlay. A VM attached
 through a cozyplane `Port` gets an address in an external network (an external
@@ -637,6 +637,21 @@ The sequence:
    unicast filter entry; the source removes them. Same-node peers on either node
    follow at watch latency.
 
+**Corrections (built):**
+
+- The source does not remove its `vlan_fdb` entry, it marks it staged. A guest
+  that resumes on the source after a failed migration must announce itself
+  through the anti-spoofing checks, which read the Port's identity from that
+  entry; the CNI removes it with the source's veth. `locals` goes, as on the
+  overlay, so same-node peers send to the switch.
+- `from_uplink`'s "posing as a local Port" drop ignores staged entries: their
+  guest lives elsewhere, so a frame from the wire with that MAC is the real
+  one (the source's peers would otherwise lose the migrated guest's ARP).
+- The listener receives every ethertype on the veth and **ignores frames the
+  host transmits into it**. With the bounded flood (§5.5) the migrated guest's
+  GARP reaches the source node from the wire and is copied into the source
+  veth; a listener reading both directions would flip the Port straight back.
+
 Choices that differ from the overlay:
 
 - **`vlan_fdb` for a staged target is programmed at ADD but marked staged**, and
@@ -795,7 +810,8 @@ flood, the 64-Port bound) remain open.
 
 ## 11. Increments, in dependency order
 
-Increments 1 to 4 are built; 5 and later are not.
+Increments 1 to 5 are built; 6 and 7 are not, and the hardware half of check
+9 (KubeVirt, a physical switch) has not been run.
 
 1. **API and registry**: `ProviderNetwork`, `VPC.spec.providerNetworkRef`, the
    two-halves status, refusals of §4.4.
