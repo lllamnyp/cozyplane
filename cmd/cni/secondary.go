@@ -75,14 +75,20 @@ func addSecondary(ctx context.Context, args *skel.CmdArgs, conf *NetConf, podNS,
 		return err
 	}
 
-	claimNames, podLabels := "", ""
+	claimNames, primaryClaim, podLabels := "", "", ""
 	if pod, e := getPod(ctx, podNS, podName); e == nil {
 		claimNames = pod.Annotations[sdnv1alpha1.AnnotationPortClaims]
+		primaryClaim = pod.Annotations[sdnv1alpha1.AnnotationPortClaim]
 		podLabels = podLabelsJSON(pod.Labels)
 	}
 	claim, err := secondaryClaim(ctx, client, podNS, claimNames, vpcNS, vpcName)
 	if err != nil {
 		return err
+	}
+	if claim == nil && primaryClaim != "" {
+		if claim, err = secondaryClaimOfPrimary(ctx, client, podNS, primaryClaim, vpcNS, vpcName); err != nil {
+			return err
+		}
 	}
 
 	vpc, err := client.SdnV1alpha1().VPCs(vpcNS).Get(ctx, vpcName, metav1.GetOptions{})
@@ -158,6 +164,20 @@ func secondaryClaim(ctx context.Context, client sdnclientset.Interface, podNS, n
 		found = claim
 	}
 	return found, nil
+}
+
+// secondaryClaimOfPrimary looks the secondary claim up in the list the pod's primary PortClaim carries,
+// for a pod whose own annotation does not reach it: KubeVirt copies a VM's template annotations to the
+// VMI only when the VMI is created, so after a network is added to a running VM no later launcher pod
+// names that network's claim. The primary claim is in the pod's namespace and named by the pod, and every
+// claim it lists is read from that namespace too, so the lookup grants nothing the pod's author could not
+// already name in the pod itself.
+func secondaryClaimOfPrimary(ctx context.Context, client sdnclientset.Interface, podNS, primary, vpcNS, vpcName string) (*sdnv1alpha1.PortClaim, error) {
+	claim, err := getPortClaim(ctx, client, podNS, primary)
+	if err != nil {
+		return nil, err
+	}
+	return secondaryClaim(ctx, client, podNS, claim.Annotations[sdnv1alpha1.AnnotationPortClaims], vpcNS, vpcName)
 }
 
 // setupSecondaryVeth creates the interface args.IfName carrying vpcIP, routes the VPC's own range

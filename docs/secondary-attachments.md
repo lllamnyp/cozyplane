@@ -43,7 +43,17 @@ metadata:
 
 Keying the choice by VPC rather than by interface name is deliberate: KubeVirt names a secondary pod interface after a hash of the network name, which the author of the VM never sees. The cost is that a pod attaches to one VPC through at most one claimed interface; two claims for one VPC are refused. A secondary attachment with no matching claim is ephemeral, like an unclaimed pod's.
 
-The `PortClaim` controller indexes pods by both annotations, so cutover re-points a secondary claim's Port to the active launcher exactly as it does the primary one.
+The primary claim can carry the same list in its own `sdn.cozystack.io/port-claims` annotation. A secondary attachment whose pod lists no claim for its VPC looks there next, so a workload controller keeps the list on the claim when it cannot reach the annotations of a pod it already runs. KubeVirt is the case in point: it copies a VM's template annotations to the VMI only when the VMI is created, and builds every later launcher, migration targets included, from the VMI, so a network added to a running VM would otherwise never find its claim and get a new address on every migration. The lookup stays in the pod's namespace and follows only the claim the pod itself names, so it grants nothing the pod's author could not already name in the pod; the pod's own list wins when both have a claim for one VPC:
+
+```yaml
+kind: PortClaim
+metadata:
+  name: vm1
+  annotations:
+    sdn.cozystack.io/port-claims: vm1-vpc-b,vm1-vpc-c   # vm1-vpc-c was added while the VM ran
+```
+
+The `PortClaim` controller indexes pods by both annotations and follows the primary claim's list the same way, so cutover re-points a secondary claim's Port to the active launcher exactly as it does the primary one.
 
 ## What is not covered
 

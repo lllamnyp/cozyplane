@@ -72,6 +72,9 @@ const (
 
 	// AnnotationPortClaims on a pod lists, comma-separated, the PortClaims in the pod's namespace that its
 	// secondary interfaces bind. Each names a different VPC: a secondary attachment binds the one whose VPC it joins.
+	// The same annotation on the PortClaim a pod names in AnnotationPortClaim lists claims for that pod too, consulted
+	// when the pod's own list has none for the VPC: a workload controller can keep it current on the claim when it
+	// cannot reach the annotations of pods it already runs, as with a network added to a running KubeVirt VM.
 	AnnotationPortClaims = "sdn.cozystack.io/port-claims"
 
 	// LabelPodInterface is the pod interface a secondary attachment's Port is wired to; the primary interface's Port carries none.
