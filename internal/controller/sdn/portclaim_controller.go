@@ -40,10 +40,11 @@ const PodPortClaimIndex = "sdn.cozystack.io/port-claim"
 
 // PodPortClaim is the PodPortClaimIndex index function.
 func PodPortClaim(obj client.Object) []string {
+	var names []string
 	if v := obj.GetAnnotations()[sdnv1alpha1.AnnotationPortClaim]; v != "" {
-		return []string{v}
+		names = append(names, v)
 	}
-	return nil
+	return append(names, sdnv1alpha1.SecondaryPortClaims(obj.GetAnnotations()[sdnv1alpha1.AnnotationPortClaims])...)
 }
 
 // PortClaimReconciler ties a claimed Port to its PortClaim's lifetime and active pod (docs/live-migration.md).
@@ -343,8 +344,12 @@ func mapPortToClaim(_ context.Context, obj client.Object) []ctrl.Request {
 
 // mapPodToClaim enqueues the claim a pod's annotation names, or the claim of the Port an ending pre-claim pod holds.
 func (r *PortClaimReconciler) mapPodToClaim(ctx context.Context, obj client.Object) []ctrl.Request {
-	if names := PodPortClaim(obj); len(names) == 1 {
-		return []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: names[0]}}}
+	if names := PodPortClaim(obj); len(names) > 0 {
+		reqs := make([]ctrl.Request, 0, len(names))
+		for _, n := range names {
+			reqs = append(reqs, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: n}})
+		}
+		return reqs
 	}
 	if pod, ok := obj.(*corev1.Pod); !ok || len(livePods([]corev1.Pod{*pod})) > 0 {
 		return nil

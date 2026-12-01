@@ -1509,6 +1509,10 @@ func severLocalPort(ctx context.Context, core kubernetes.Interface, localFactory
 	// The underlay address comes from the pod's FabricIP claim, not from a copy
 	// on the Port (docs/api-groups.md).
 	fabric := fabricByPodUID(localFactory, port.Labels[sdnv1alpha1.LabelPodUID])
+	if port.Labels[sdnv1alpha1.LabelPodInterface] != "" {
+		// A secondary attachment has no bridge; the pod's fabric IP belongs to its primary interface, which stays up.
+		fabric = ""
+	}
 	severed, err := datapath.SeverLocal(net_, net.ParseIP(port.Spec.IP), fabric)
 	if err != nil {
 		log.Error("sever local port", "port", port.Name, "err", err)
@@ -1521,15 +1525,37 @@ func severLocalPort(ctx context.Context, core kubernetes.Interface, localFactory
 }
 
 func writeCNIConf(name string, mtu int) error {
-	if err := os.MkdirAll(cniConfDir, 0o755); err != nil {
+	return writeCNIConfIn(cniConfDir, name, mtu)
+}
+
+// writeCNIConfIn installs the conflist as dir/name and removes any cozyplane conflist left under another name.
+// Kubelet runs the lexically first conflist, so a renamed one (moved behind a meta-plugin's, say) would
+// otherwise stay in charge on every node it was ever written to.
+func writeCNIConfIn(dir, name string, mtu int) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	body := fmt.Sprintf(cniConfBody, mtu)
-	tmp := filepath.Join(cniConfDir, "."+name+".tmp")
+	tmp := filepath.Join(dir, "."+name+".tmp")
 	if err := os.WriteFile(tmp, []byte(body), 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(cniConfDir, name))
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+		return err
+	}
+	stale, err := filepath.Glob(filepath.Join(dir, "*cozyplane.conflist"))
+	if err != nil {
+		return err
+	}
+	for _, f := range stale {
+		if filepath.Base(f) == name {
+			continue
+		}
+		if err := os.Remove(f); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove stale conflist %s: %w", f, err)
+		}
+	}
+	return nil
 }
 
 func internalIP(node *corev1.Node) string {

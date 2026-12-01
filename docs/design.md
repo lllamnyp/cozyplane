@@ -296,6 +296,8 @@ The CNI natively understands **multiple attachments per pod**:
   additional interfaces by the single CNI — no meta-CNI, no `net-attach-def`
   chaining. Multus goes away.
 
+Until that lands, a cluster that already runs Multus (Cozystack does, and KubeVirt describes a VM's second NIC only as a Multus network) delegates each secondary interface to cozyplane with a VPC named in the network configuration — see [secondary-attachments.md](secondary-attachments.md). The tenant-facing shape does not change when native multi-attach replaces it.
+
 ## 10. Controlled doors: Services, DNS, metadata, egress
 
 The VPC gateway address is the single, policy-controlled door between a tenant

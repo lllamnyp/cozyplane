@@ -18,6 +18,9 @@ package main
 
 import (
 	"net"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -300,4 +303,29 @@ func TestNormalizeBindAddr(t *testing.T) {
 		t.Fatalf("normalized %q is not listenable: %v", addr, err)
 	}
 	l.Close()
+}
+
+// A renamed conflist must not leave the old one in charge: kubelet runs the lexically first.
+func TestWriteCNIConfRemovesARenamedConflist(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"00-cozyplane.conflist", "00-multus.conf", "05-cilium.conflist"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeCNIConfIn(dir, "05-cozyplane.conflist", 1400); err != nil {
+		t.Fatalf("writeCNIConfIn: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.Name())
+	}
+	want := []string{"00-multus.conf", "05-cilium.conflist", "05-cozyplane.conflist"}
+	if !slices.Equal(got, want) {
+		t.Errorf("files = %v, want %v", got, want)
+	}
 }
