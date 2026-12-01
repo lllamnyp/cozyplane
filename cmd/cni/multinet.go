@@ -239,17 +239,18 @@ func addPodNetworks(ctx context.Context, args *skel.CmdArgs, conf *NetConf, prim
 	}
 
 	statuses := []networkStatus{statusOf(clusterNetworkName(conf.Name), contVethName, primary, true)}
-	var attached []string
+	type attachment struct{ iface, vpc string }
+	var attached []attachment
 	defer func() {
 		if err == nil {
 			return
 		}
 		cctx, ccancel := cleanupContext(ctx)
 		defer ccancel()
-		for _, iface := range attached {
+		for _, a := range attached {
 			sub := *args
-			sub.IfName = iface
-			_ = delSecondary(cctx, &sub)
+			sub.IfName = a.iface
+			_ = delSecondary(cctx, &sub, &NetConf{VPC: a.vpc})
 		}
 	}()
 
@@ -272,7 +273,7 @@ func addPodNetworks(ctx context.Context, args *skel.CmdArgs, conf *NetConf, prim
 		if err != nil {
 			return fmt.Errorf("network %s: %w", s.ref(), err)
 		}
-		attached = append(attached, s.Interface)
+		attached = append(attached, attachment{s.Interface, vpc})
 		statuses = append(statuses, statusOf(s.ref(), s.Interface, res, false))
 	}
 	return writeNetworkStatus(ctx, podNS, podName, statuses)
@@ -346,6 +347,8 @@ func delPodNetworks(ctx context.Context, args *skel.CmdArgs, podNS, podName, pod
 		done[iface] = true
 		sub := *args
 		sub.IfName = iface
-		_ = delSecondary(ctx, &sub)
+		// No configuration names the VPC here, so the pod's per-VPC address map keeps the entry; the pod is
+		// going away with it.
+		_ = delSecondary(ctx, &sub, nil)
 	}
 }
