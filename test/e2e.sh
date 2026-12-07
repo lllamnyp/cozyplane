@@ -1185,6 +1185,45 @@ wantnorm=$(python3 -c "import ipaddress,sys; print(ipaddress.ip_address(sys.argv
 [ -n "$gotnorm" ] && [ "$gotnorm" = "$wantnorm" ] && pass "v6 LB IP $LBIP6 served, source preserved (backend saw $gotnorm)" \
   || fail "v6 LB IP $LBIP6 source-preserving delivery (got '$got', client $LBCLIP6)"
 
+# No ready backend anywhere: the client is refused at once (curl exit 7)
+# rather than left to its timeout (exit 28). kube-proxy runs here and would
+# refuse too, so its KUBE-EXTERNAL-SERVICES counter must stay flat.
+LBIPN="198.51.100.10"
+LBIPN6="2001:db8:42::a"
+$K apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: lbnone, namespace: default}
+spec:
+  type: LoadBalancer
+  ipFamilyPolicy: PreferDualStack
+  ipFamilies: [IPv4, IPv6]
+  selector: {app: nothing-matches}
+  ports: [{port: 80, targetPort: 8080}]
+EOF
+$K -n default patch svc lbnone --subresource=status --type=merge \
+  -p "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"$LBIPN\"},{\"ip\":\"$LBIPN6\"}]}}}" >/dev/null
+docker exec lbcli ip route add "$LBIPN/32" via "$WIP" >/dev/null 2>&1
+docker exec lbcli ip -6 route add "$LBIPN6/128" via "$WIP6" >/dev/null 2>&1
+sleep 3
+xscount() { docker exec "$W" sh -c 'iptables -L KUBE-EXTERNAL-SERVICES -v -x; ip6tables -L KUBE-EXTERNAL-SERVICES -v -x' 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {n+=$1} END {print n+0}'; }
+refused() { # url: pass when curl fails to connect within 2s
+  local t0 rc ms
+  t0=$(date +%s%N)
+  docker exec lbcli curl -gs -m5 "$1" >/dev/null 2>&1
+  rc=$?
+  ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+  [ "$rc" = 7 ] && [ "$ms" -lt 2000 ] && pass "$1 with no backend refused in ${ms}ms" \
+    || fail "$1 with no backend: curl exit $rc after ${ms}ms, want 7 (refused) at once"
+}
+xs0=$(xscount)
+refused "http://$LBIPN/"
+refused "http://[$LBIPN6]/"
+xs1=$(xscount)
+[ "$xs0" = "$xs1" ] && pass "kube-proxy KUBE-EXTERNAL-SERVICES counter flat: cozyplane refused it" \
+  || fail "kube-proxy KUBE-EXTERNAL-SERVICES counter moved ($xs0 -> $xs1): kube-proxy refused it"
+$K -n default delete svc lbnone --wait=false >/dev/null 2>&1
+
 # A VPC-pod backend: the row carries the pod's fabric address; lb_ingress
 # takes the bridges hop and DNATs straight to the VPC IP with NO client
 # masquerade — the tenant pod sees the real external caller.

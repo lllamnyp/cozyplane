@@ -232,6 +232,99 @@ func TestNodePortAndSourceRangeRows(t *testing.T) {
 	}
 }
 
+// A frontend whose Service has no ready backend anywhere gets a reject row
+// (N 0, svcFReject), so the datapath refuses instead of dropping. Only when
+// some node has a ready backend does a node without one keep no row.
+func TestRejectRows(t *testing.T) {
+	lbIP := "198.51.100.7"
+	lbKey := keyFor(lbIP, 80)
+	isReject := func(v svcVal, ok bool) bool { return ok && v.N == 0 && v.Flags&svcFReject != 0 }
+	nodeAddrs := []net.IP{net.ParseIP("10.0.0.5")}
+
+	// The zone's case: the mirrored Service has no EndpointSlice at all.
+	for _, etp := range []corev1.ServiceExternalTrafficPolicy{
+		corev1.ServiceExternalTrafficPolicyCluster, corev1.ServiceExternalTrafficPolicyLocal,
+	} {
+		svc := lbSvc(etp, corev1.LoadBalancerIngress{IP: lbIP})
+		svc.Spec.Ports[0].NodePort = 30080
+		for _, dsr := range []bool{false, true} {
+			rows, _ := computeRows(svc, nil, "node-a", nodeAddrs, dsr)
+			if v, ok := rows[lbKey]; !isReject(v, ok) {
+				t.Errorf("etp %s dsr %v: LB row n=%d flags=%d ok=%v, want a reject row", etp, dsr, v.N, v.Flags, ok)
+			}
+			// ClusterIP and NodePort keep no row: socket-LB and the host stack
+			// already refuse those.
+			if _, ok := rows[keyFor("10.96.0.50", 80)]; ok {
+				t.Errorf("etp %s: ClusterIP row with no backends", etp)
+			}
+			if _, ok := rows[keyFor("10.0.0.5", 30080)]; ok {
+				t.Errorf("etp %s: NodePort row with no backends", etp)
+			}
+		}
+	}
+
+	// Endpoints that exist but are not Ready count as none.
+	notReady := slice("node-a", "node-b")
+	f := false
+	for i := range notReady[0].Endpoints {
+		notReady[0].Endpoints[i].Conditions.Ready = &f
+	}
+	rows, _ := computeRows(lbSvc(corev1.ServiceExternalTrafficPolicyCluster,
+		corev1.LoadBalancerIngress{IP: lbIP}), notReady, "node-a", nil, false)
+	if v, ok := rows[lbKey]; !isReject(v, ok) {
+		t.Errorf("not-Ready endpoints: LB row n=%d flags=%d ok=%v, want a reject row", v.N, v.Flags, ok)
+	}
+
+	// A ready backend elsewhere: this node has none, so no row (Local's
+	// contract, and Cluster without DSR) — never a reject.
+	elsewhere := slice("node-b", "node-b")
+	for _, etp := range []corev1.ServiceExternalTrafficPolicy{
+		corev1.ServiceExternalTrafficPolicyCluster, corev1.ServiceExternalTrafficPolicyLocal,
+	} {
+		rows, _ := computeRows(lbSvc(etp, corev1.LoadBalancerIngress{IP: lbIP}), elsewhere, "node-a", nil, false)
+		if v, ok := rows[lbKey]; ok {
+			t.Errorf("etp %s, backend only on node-b: node-a LB row n=%d flags=%d, want none", etp, v.N, v.Flags)
+		}
+	}
+
+	// loadBalancerSourceRanges still firewalls a refused frontend.
+	ranged := lbSvc(corev1.ServiceExternalTrafficPolicyCluster, corev1.LoadBalancerIngress{IP: lbIP})
+	ranged.Spec.LoadBalancerSourceRanges = []string{"192.0.2.0/24"}
+	rows, srcs := computeRows(ranged, nil, "node-a", nil, false)
+	if v, ok := rows[lbKey]; !isReject(v, ok) || v.Flags&svcFSrcRanges == 0 {
+		t.Errorf("ranged reject row n=%d flags=%d ok=%v, want reject + range flag", v.N, v.Flags, ok)
+	}
+	if len(srcs) != 1 {
+		t.Errorf("ranged reject: %d lb_src entries, want 1", len(srcs))
+	}
+
+	// Per family: a v4-only backend set refuses the Service's v6 ingress IP.
+	dual := lbSvc(corev1.ServiceExternalTrafficPolicyCluster,
+		corev1.LoadBalancerIngress{IP: lbIP}, corev1.LoadBalancerIngress{IP: "2001:db8:42::7"})
+	rows, _ = computeRows(dual, slice("node-a", "node-b"), "node-a", nil, false)
+	if v, ok := rows[lbKey]; !ok || v.N != 1 {
+		t.Errorf("dual-stack v4 LB row n=%d ok=%v, want the local backend", v.N, ok)
+	}
+	if v, ok := rows[keyFor("2001:db8:42::7", 80)]; !isReject(v, ok) {
+		t.Errorf("dual-stack v6 LB row n=%d flags=%d ok=%v, want a reject row", v.N, v.Flags, ok)
+	}
+
+	// externalIPs follow the LB rule, without the range flag.
+	ext := extIPSvc(corev1.ServiceExternalTrafficPolicyCluster, "10.20.0.16")
+	ext.Spec.LoadBalancerSourceRanges = []string{"192.0.2.0/24"}
+	rows, _ = computeRows(ext, nil, "node-a", nil, false)
+	if v, ok := rows[keyFor("10.20.0.16", 80)]; !isReject(v, ok) || v.Flags&svcFSrcRanges != 0 {
+		t.Errorf("externalIP row n=%d flags=%d ok=%v, want a plain reject row", v.N, v.Flags, ok)
+	}
+
+	// No node name disables external rows, reject rows included.
+	rows, _ = computeRows(lbSvc(corev1.ServiceExternalTrafficPolicyCluster,
+		corev1.LoadBalancerIngress{IP: lbIP}), nil, "", nil, false)
+	if v, ok := rows[lbKey]; ok {
+		t.Errorf("empty nodeName produced an LB row (n=%d flags=%d)", v.N, v.Flags)
+	}
+}
+
 // extIPSvc is Cozystack's stock host-ingress shape: a plain ClusterIP Service
 // carrying spec.externalIPs — not a LoadBalancer, and with no NodePort.
 func extIPSvc(etp corev1.ServiceExternalTrafficPolicy, externalIPs ...string) *corev1.Service {

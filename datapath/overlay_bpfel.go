@@ -106,6 +106,62 @@ type overlayHfAllowKey struct {
 	Src       overlayAddr128
 }
 
+type overlayLbRejRlVal struct {
+	_      structs.HostLayout
+	Last   uint64
+	Tokens uint64
+}
+
+type overlayLbRejScratch struct {
+	_     structs.HostLayout
+	Quote [128]uint8
+	H4    struct {
+		_        structs.HostLayout
+		Pad      uint16
+		Dst      [6]uint8
+		Src      [6]uint8
+		Proto    uint16
+		Vihl     uint8
+		Tos      uint8
+		TotLen   uint16
+		Id       uint16
+		Frag     uint16
+		Ttl      uint8
+		Protocol uint8
+		Check    uint16
+		Saddr    uint32
+		Daddr    uint32
+		Type     uint8
+		Code     uint8
+		Csum     uint16
+		Unused   uint32
+	}
+	H6 struct {
+		_       structs.HostLayout
+		Pad     uint16
+		Dst     [6]uint8
+		Src     [6]uint8
+		Proto   uint16
+		Vtcfl   uint32
+		Plen    uint16
+		Nexthdr uint8
+		Hlim    uint8
+		Saddr   overlayAddr128
+		Daddr   overlayAddr128
+		Type    uint8
+		Code    uint8
+		Csum    uint16
+		Unused  uint32
+	}
+	Ps struct {
+		_       structs.HostLayout
+		Saddr   overlayAddr128
+		Daddr   overlayAddr128
+		Len     uint32
+		Nexthdr uint32
+	}
+}
+
 type overlayLbScratch struct {
 	_       structs.HostLayout
 	Fk      overlaySvcFwdKey
@@ -432,6 +488,8 @@ const (
 	overlayMapHfSelf                = "hf_self"
 	overlayMapInternal              = "internal"
 	overlayMapLbProg                = "lb_prog"
+	overlayMapLbRejRl               = "lb_rej_rl"
+	overlayMapLbRejScratch          = "lb_rej_scratch"
 	overlayMapLbScratch             = "lb_scratch"
 	overlayMapLbSrc                 = "lb_src"
 	overlayMapLocals                = "locals"
@@ -482,7 +540,9 @@ const (
 	overlayProgCozyplaneHfEgress    = "cozyplane_hf_egress"
 	overlayProgCozyplaneHfIngress   = "cozyplane_hf_ingress"
 	overlayProgCozyplaneLbDsr       = "cozyplane_lb_dsr"
+	overlayProgCozyplaneLbIcmpErr   = "cozyplane_lb_icmp_err"
 	overlayProgCozyplaneLbIngress   = "cozyplane_lb_ingress"
+	overlayProgCozyplaneLbReject    = "cozyplane_lb_reject"
 	overlayProgCozyplaneNatReverse  = "cozyplane_nat_reverse"
 	overlayProgCozyplaneToPod       = "cozyplane_to_pod"
 	overlayProgCozyplaneVpcEgress   = "cozyplane_vpc_egress"
@@ -536,7 +596,9 @@ type overlayProgramSpecs struct {
 	CozyplaneHfEgress    *ebpf.ProgramSpec `ebpf:"cozyplane_hf_egress"`
 	CozyplaneHfIngress   *ebpf.ProgramSpec `ebpf:"cozyplane_hf_ingress"`
 	CozyplaneLbDsr       *ebpf.ProgramSpec `ebpf:"cozyplane_lb_dsr"`
+	CozyplaneLbIcmpErr   *ebpf.ProgramSpec `ebpf:"cozyplane_lb_icmp_err"`
 	CozyplaneLbIngress   *ebpf.ProgramSpec `ebpf:"cozyplane_lb_ingress"`
+	CozyplaneLbReject    *ebpf.ProgramSpec `ebpf:"cozyplane_lb_reject"`
 	CozyplaneNatReverse  *ebpf.ProgramSpec `ebpf:"cozyplane_nat_reverse"`
 	CozyplaneToPod       *ebpf.ProgramSpec `ebpf:"cozyplane_to_pod"`
 	CozyplaneVpcEgress   *ebpf.ProgramSpec `ebpf:"cozyplane_vpc_egress"`
@@ -565,6 +627,8 @@ type overlayMapSpecs struct {
 	HfSelf         *ebpf.MapSpec `ebpf:"hf_self"`
 	Internal       *ebpf.MapSpec `ebpf:"internal"`
 	LbProg         *ebpf.MapSpec `ebpf:"lb_prog"`
+	LbRejRl        *ebpf.MapSpec `ebpf:"lb_rej_rl"`
+	LbRejScratch   *ebpf.MapSpec `ebpf:"lb_rej_scratch"`
 	LbScratch      *ebpf.MapSpec `ebpf:"lb_scratch"`
 	LbSrc          *ebpf.MapSpec `ebpf:"lb_src"`
 	Locals         *ebpf.MapSpec `ebpf:"locals"`
@@ -656,6 +720,8 @@ type overlayMaps struct {
 	HfSelf         *ebpf.Map `ebpf:"hf_self"`
 	Internal       *ebpf.Map `ebpf:"internal"`
 	LbProg         *ebpf.Map `ebpf:"lb_prog"`
+	LbRejRl        *ebpf.Map `ebpf:"lb_rej_rl"`
+	LbRejScratch   *ebpf.Map `ebpf:"lb_rej_scratch"`
 	LbScratch      *ebpf.Map `ebpf:"lb_scratch"`
 	LbSrc          *ebpf.Map `ebpf:"lb_src"`
 	Locals         *ebpf.Map `ebpf:"locals"`
@@ -723,6 +789,8 @@ func (m *overlayMaps) Close() error {
 		m.HfSelf,
 		m.Internal,
 		m.LbProg,
+		m.LbRejRl,
+		m.LbRejScratch,
 		m.LbScratch,
 		m.LbSrc,
 		m.Locals,
@@ -786,7 +854,9 @@ type overlayPrograms struct {
 	CozyplaneHfEgress    *ebpf.Program `ebpf:"cozyplane_hf_egress"`
 	CozyplaneHfIngress   *ebpf.Program `ebpf:"cozyplane_hf_ingress"`
 	CozyplaneLbDsr       *ebpf.Program `ebpf:"cozyplane_lb_dsr"`
+	CozyplaneLbIcmpErr   *ebpf.Program `ebpf:"cozyplane_lb_icmp_err"`
 	CozyplaneLbIngress   *ebpf.Program `ebpf:"cozyplane_lb_ingress"`
+	CozyplaneLbReject    *ebpf.Program `ebpf:"cozyplane_lb_reject"`
 	CozyplaneNatReverse  *ebpf.Program `ebpf:"cozyplane_nat_reverse"`
 	CozyplaneToPod       *ebpf.Program `ebpf:"cozyplane_to_pod"`
 	CozyplaneVpcEgress   *ebpf.Program `ebpf:"cozyplane_vpc_egress"`
@@ -800,7 +870,9 @@ func (p *overlayPrograms) Close() error {
 		p.CozyplaneHfEgress,
 		p.CozyplaneHfIngress,
 		p.CozyplaneLbDsr,
+		p.CozyplaneLbIcmpErr,
 		p.CozyplaneLbIngress,
+		p.CozyplaneLbReject,
 		p.CozyplaneNatReverse,
 		p.CozyplaneToPod,
 		p.CozyplaneVpcEgress,
