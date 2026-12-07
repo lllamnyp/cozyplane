@@ -44,39 +44,82 @@ import (
 // event — and never a full rebuild, which at net-0 pod density would be a
 // cluster-wide storm on every pod launch.
 
+// fabricEffects are the datapath writes a FabricIP event makes on this node.
+type fabricEffects struct {
+	setRemote   func(addr string, node net.IP) error
+	delRemote   func(addr string) error
+	ensureLocal func(ip net.IP) (bool, error)
+	dropLocal   func(ip net.IP) (bool, error)
+}
+
+// managerEffects writes FabricIP events to mgr's remotes and the host's local delivery.
+func managerEffects(mgr *datapath.Manager) fabricEffects {
+	return fabricEffects{
+		setRemote:   func(addr string, node net.IP) error { return mgr.SetRemote(0, hostCIDR(addr), node) },
+		delRemote:   func(addr string) error { return mgr.DelRemote(0, hostCIDR(addr)) },
+		ensureLocal: datapath.EnsureDefaultLocalFromVeth,
+		dropLocal:   datapath.DropDefaultLocal,
+	}
+}
+
+// applyFabricIP routes a FabricIP's address to the node it names; a PortClaim's address is also delivered locally only on that node.
+func applyFabricIP(fip *localv1alpha1.FabricIP, selfName string, nodeIPOf func(string) net.IP, fx fabricEffects, log *slog.Logger) {
+	ip := net.ParseIP(fip.Spec.Address)
+	if ip == nil {
+		return
+	}
+	claimed := fip.Labels[localv1alpha1.LabelFabricClaimUID] != ""
+	switch {
+	case fip.Spec.Node == selfName:
+		// A local pod is delivered by its host route and `locals`; a remotes entry would send it out the overlay and back.
+		if err := fx.delRemote(fip.Spec.Address); err != nil {
+			log.Debug("del remote (now local)", "addr", fip.Spec.Address, "err", err)
+		}
+		if claimed {
+			if found, err := fx.ensureLocal(ip); err != nil {
+				log.Error("deliver claimed fabric IP locally", "addr", fip.Spec.Address, "err", err)
+			} else if found {
+				log.Info("claimed fabric IP delivered on this node", "addr", fip.Spec.Address, "pod", fip.Spec.PodName)
+			}
+		}
+		return
+	case claimed:
+		// A staged migration target, or a former source, must not answer for the address.
+		if found, err := fx.dropLocal(ip); err != nil {
+			log.Error("stop local delivery of claimed fabric IP", "addr", fip.Spec.Address, "err", err)
+		} else if found {
+			log.Info("claimed fabric IP not delivered on this node", "addr", fip.Spec.Address, "node", fip.Spec.Node)
+		}
+	}
+	if fip.Spec.Node == "" {
+		// A detached PortClaim address has no location to route to.
+		if err := fx.delRemote(fip.Spec.Address); err != nil {
+			log.Error("del remote (detached)", "addr", fip.Spec.Address, "err", err)
+		}
+		return
+	}
+	node := nodeIPOf(fip.Spec.Node)
+	if node == nil {
+		// The Node object has not arrived yet. The node watch re-applies on
+		// every node event, so this resolves itself.
+		return
+	}
+	if err := fx.setRemote(fip.Spec.Address, node); err != nil {
+		log.Error("set remote", "addr", fip.Spec.Address, "node", fip.Spec.Node, "err", err)
+	}
+}
+
 // watchFabricIPs mirrors every pod's underlay address into `remotes`, keyed by
 // address. It blocks until the cache is synced: the datapath must know how to
 // reach existing pods before this agent starts forwarding for new ones.
 func watchFabricIPs(ctx context.Context, factory localinformers.SharedInformerFactory,
 	mgr *datapath.Manager, nodeIPOf func(string) net.IP, selfName string, log *slog.Logger) error {
 	inf := factory.Local().V1alpha1().FabricIPs().Informer()
+	fx := managerEffects(mgr)
 
 	apply := func(obj any) {
-		fip, ok := obj.(*localv1alpha1.FabricIP)
-		if !ok {
-			return
-		}
-		ip := net.ParseIP(fip.Spec.Address)
-		if ip == nil || fip.Spec.Node == "" {
-			return
-		}
-		// A local pod is delivered by the `locals` map (the CNI wrote it at ADD);
-		// a remotes entry for it would send our own pods' traffic out the overlay
-		// and back. Only remote pods belong here.
-		if fip.Spec.Node == selfName {
-			if err := mgr.DelRemote(0, hostCIDR(fip.Spec.Address)); err != nil {
-				log.Debug("del remote (now local)", "addr", fip.Spec.Address, "err", err)
-			}
-			return
-		}
-		node := nodeIPOf(fip.Spec.Node)
-		if node == nil {
-			// The Node object has not arrived yet. The node watch re-applies on
-			// every node event, so this resolves itself.
-			return
-		}
-		if err := mgr.SetRemote(0, hostCIDR(fip.Spec.Address), node); err != nil {
-			log.Error("set remote", "addr", fip.Spec.Address, "node", fip.Spec.Node, "err", err)
+		if fip, ok := obj.(*localv1alpha1.FabricIP); ok {
+			applyFabricIP(fip, selfName, nodeIPOf, fx, log)
 		}
 	}
 
@@ -93,7 +136,7 @@ func watchFabricIPs(ctx context.Context, factory localinformers.SharedInformerFa
 					return
 				}
 			}
-			if err := mgr.DelRemote(0, hostCIDR(fip.Spec.Address)); err != nil {
+			if err := fx.delRemote(fip.Spec.Address); err != nil {
 				log.Error("del remote", "addr", fip.Spec.Address, "err", err)
 			}
 		},

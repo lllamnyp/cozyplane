@@ -109,7 +109,11 @@ and waits for a frame whose sender is the pinned `{VPC IP, MAC}`. `from_pod`
 passes ARP/NDP straight to the kernel, so the announcement reaches the tap. On
 a match the agent patches the Port's `spec.node`/`spec.nodeIP` to itself,
 driving the fleet-wide cutover. This is the analog of OVN's
-`activation-strategy=rarp`. The listener runs only while the target is staged.
+`activation-strategy=rarp`. The agent re-derives its listeners every two seconds
+from the local veths whose address is active on another node, not from Port
+events, because staging a target emits none. That set is a staged target or a
+former source that takes the VM back if the migration rolls back; the guest
+resumes on one node, so one listener fires.
 
 **The PortClaim controller** keeps `spec.node` consistent with the pods that
 bind the claim (found by the annotation, via a pod index):

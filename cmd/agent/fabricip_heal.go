@@ -29,6 +29,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	localv1alpha1 "github.com/lllamnyp/cozyplane/api/localsdn/v1alpha1"
+	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 	localclientset "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/clientset/versioned"
 )
 
@@ -108,7 +109,7 @@ func healFabricIPsOnce(ctx context.Context, client kubernetes.Interface, lc loca
 				// Held by a different pod: a genuine double allocation. Say so
 				// and leave both alone — deleting either would strand a running
 				// pod, and this agent cannot tell which claim is the honest one.
-				if existing.Spec.PodUID != "" && existing.Spec.PodUID != string(pod.UID) {
+				if existing.Spec.PodUID != "" && existing.Spec.PodUID != string(pod.UID) && !sharesClaim(existing, pod) {
 					conflicts++
 					log.Warn("fabric IP claimed by a different pod",
 						"address", ip, "claim", name,
@@ -133,6 +134,14 @@ func healFabricIPsOnce(ctx context.Context, client kubernetes.Interface, lc loca
 	fabricMissing.Store(missing)
 	fabricConflict.Store(conflicts)
 	return nil
+}
+
+// sharesClaim reports whether a FabricIP belongs to the PortClaim the pod names, so a migration's two pods hold one address.
+func sharesClaim(f *localv1alpha1.FabricIP, pod *corev1.Pod) bool {
+	name := pod.Annotations[sdnv1alpha1.AnnotationPortClaim]
+	return name != "" && f.Labels[localv1alpha1.LabelFabricClaimUID] != "" &&
+		f.Labels[localv1alpha1.LabelFabricClaimNamespace] == pod.Namespace &&
+		f.Labels[localv1alpha1.LabelFabricClaimName] == name
 }
 
 // podFabricAddrs returns the underlay addresses a pod should hold claims for:
