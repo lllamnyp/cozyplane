@@ -60,6 +60,10 @@ func (r *FabricIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if fip.DeletionTimestamp != nil {
 		return ctrl.Result{}, nil
 	}
+	// A PortClaim's address outlives its pods; the PortClaim controller releases it.
+	if fip.Labels[localv1alpha1.LabelFabricClaimUID] != "" {
+		return ctrl.Result{}, nil
+	}
 	// A claim with no pod recorded is not ours to judge (hand-made, or a future
 	// claimant like a node's own address). Leave it alone.
 	if fip.Spec.PodNamespace == "" || fip.Spec.PodName == "" {
