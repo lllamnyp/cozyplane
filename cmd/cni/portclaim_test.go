@@ -36,7 +36,7 @@ func newClaim(name string, mac, ip string) *sdnv1alpha1.PortClaim {
 	return &sdnv1alpha1.PortClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "team-a", UID: types.UID("claim-" + name)},
 		Spec: sdnv1alpha1.PortClaimSpec{
-			VPCRef: sdnv1alpha1.VPCRef{Namespace: "team-a", Name: "tenant-a"},
+			VPCRef: &sdnv1alpha1.VPCRef{Namespace: "team-a", Name: "tenant-a"},
 			MAC:    mac,
 			IP:     ip,
 		},

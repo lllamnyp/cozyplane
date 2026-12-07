@@ -57,6 +57,7 @@ import (
 	"github.com/lllamnyp/cozyplane/api/sdn"
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 	"github.com/lllamnyp/cozyplane/datapath"
+	localclientset "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/clientset/versioned"
 	sdnclientset "github.com/lllamnyp/cozyplane/pkg/generated/sdn/clientset/versioned"
 )
 
@@ -253,6 +254,17 @@ func cmdAdd(args *skel.CmdArgs) error {
 				return err
 			}
 			ref := claim.Spec.VPCRef
+			if ref == nil {
+				if vpcAnno != "" {
+					return fmt.Errorf("PortClaim %s/%s is for the default network, but the pod attaches to %s/%s",
+						podNS, claimName, vpcNS, vpcName)
+				}
+				result, err := addDefault(ctx, args, conf, claim)
+				if err != nil {
+					return err
+				}
+				return types.PrintResult(result, conf.CNIVersion)
+			}
 			if vpcAnno == "" {
 				vpcNS, vpcName = ref.Namespace, ref.Name
 			} else if ref.Namespace != vpcNS || ref.Name != vpcName {
@@ -262,7 +274,7 @@ func cmdAdd(args *skel.CmdArgs) error {
 		}
 		return addVPC(ctx, args, conf, vpcNS, vpcName, podNS, podName, podUID, claim, podLabels, routeTable)
 	}
-	result, err := addDefault(ctx, args, conf)
+	result, err := addDefault(ctx, args, conf, nil)
 	if err != nil {
 		return err
 	}
@@ -286,10 +298,8 @@ func parseVPCRef(anno, podNS string) (ns, name string) {
 	return podNS, anno
 }
 
-// addDefault attaches the pod to the default/system network with host-local
-// IPAM and returns the CNI result (the caller prints it — a gateway pod adds
-// its VPC leg first).
-func addDefault(ctx context.Context, args *skel.CmdArgs, conf *NetConf) (result *current.Result, err error) {
+// addDefault attaches the pod to the default network, with claim's address and MAC when it names a PortClaim, and returns the CNI result unprinted.
+func addDefault(ctx context.Context, args *skel.CmdArgs, conf *NetConf, claim *sdnv1alpha1.PortClaim) (result *current.Result, err error) {
 	state, err := datapath.LoadAgentState()
 	if err != nil {
 		return nil, err
@@ -306,6 +316,10 @@ func addDefault(ctx context.Context, args *skel.CmdArgs, conf *NetConf) (result 
 	lc, err := localClient()
 	if err != nil {
 		return nil, err
+	}
+
+	if claim != nil {
+		return addClaimedDefault(ctx, args, conf, lc, state, mtu, podNS, podName, podUID, claim)
 	}
 
 	// Dual-stack: one address per pool (a v4 and, dual-stack, a v6), drawn from
@@ -334,6 +348,38 @@ func addDefault(ctx context.Context, args *skel.CmdArgs, conf *NetConf) (result 
 	if err != nil {
 		return nil, err
 	}
+	return withPodIPs(result, podIPs), nil
+}
+
+// addClaimedDefault attaches the pod with its default-network PortClaim's addresses and MAC, staged without local delivery while another pod holds them.
+func addClaimedDefault(ctx context.Context, args *skel.CmdArgs, conf *NetConf, lc localclientset.Interface, state *datapath.AgentState, mtu int, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim) (*current.Result, error) {
+	podIPs, mac, staged, err := bindClaimFabricIPs(ctx, lc, poolFor(state), state.NodeName, podNS, podName, podUID, claim)
+	if err != nil {
+		return nil, err
+	}
+	result, _, err := setupVeth(args, conf.CNIVersion, podIPs, mac, mtu, 0)
+	if err != nil {
+		return nil, err
+	}
+	if staged {
+		hv, err := netlink.LinkByName(hostVethNameFor(args.ContainerID))
+		if err != nil {
+			return nil, err
+		}
+		for _, ip := range podIPs {
+			if err := datapath.DelHostRoute(hv.Attrs().Index, ip); err != nil {
+				return nil, err
+			}
+			if err := datapath.DelLocal(0, ip); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return withPodIPs(result, podIPs), nil
+}
+
+// withPodIPs reports podIPs as the pod's addresses.
+func withPodIPs(result *current.Result, podIPs []net.IP) *current.Result {
 	result.IPs = make([]*current.IPConfig, 0, len(podIPs))
 	for _, ip := range podIPs {
 		result.IPs = append(result.IPs, &current.IPConfig{
@@ -341,7 +387,7 @@ func addDefault(ctx context.Context, args *skel.CmdArgs, conf *NetConf) (result 
 			Interface: current.Int(0),
 		})
 	}
-	return result, nil
+	return result
 }
 
 // hostIPNet is the /32 (or /128) form of an address — a pod's fabric address is
@@ -1133,12 +1179,8 @@ func configureHostVeth(name string, podIPs []net.IP, netID uint32, podMAC net.Ha
 	// collide under overlapping CIDRs. So install the route only for net 0.
 	if netID == 0 {
 		for _, podIP := range podIPs {
-			if err := netlink.RouteAdd(&netlink.Route{
-				LinkIndex: idx,
-				Scope:     netlink.SCOPE_LINK,
-				Dst:       &net.IPNet{IP: podIP, Mask: hostMask(podIP)},
-			}); err != nil && !isExist(err) {
-				return fmt.Errorf("add pod host route: %w", err)
+			if err := datapath.SetHostRoute(idx, podIP); err != nil {
+				return err
 			}
 		}
 	}
@@ -1191,10 +1233,11 @@ func cmdDel(args *skel.CmdArgs) error {
 	// local delivery entry can be cleaned by (net, VPC IP) below even when this
 	// pod's Port cannot be consulted — a migration source whose claimed Port
 	// has been re-pointed to the target pod, so a Port lookup by this pod misses.
-	vpcNet, haveVPCNet := uint32(0), false
+	vpcNet, haveVPCNet, hostIdx := uint32(0), false, 0
 	for _, name := range []string{hostVethNameFor(args.ContainerID), gwHostVethNameFor(args.ContainerID)} {
 		if hv, e := netlink.LinkByName(name); e == nil {
 			if name == hostVethNameFor(args.ContainerID) {
+				hostIdx = hv.Attrs().Index
 				if n, ok, e := datapath.GetPortNet(hv.Attrs().Index); e == nil && ok {
 					vpcNet, haveVPCNet = n, true
 				}
@@ -1276,7 +1319,12 @@ func cmdDel(args *skel.CmdArgs) error {
 		// its claimed Port now points at the target pod.
 		for _, a := range addrs {
 			if a.IP != nil {
-				_ = datapath.DelLocal(0, a.IP)
+				// A default-network PortClaim's address may already be delivered to a newer pod on this node.
+				if hostIdx != 0 {
+					_ = datapath.DelLocalOn(0, a.IP, hostIdx)
+				} else {
+					_ = datapath.DelLocal(0, a.IP)
+				}
 				if haveVPCNet && vpcNet != 0 {
 					_ = datapath.DelLocal(vpcNet, a.IP)
 				}
