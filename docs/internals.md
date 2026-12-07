@@ -764,6 +764,12 @@ one informer factory):
 
 - **Nodes** → `remotes[node.podCIDR] = node.InternalIP` (skip self). Default
   network reachability.
+- **FabricIPs** → `remotes[0, address] = the node's address` for addresses on
+  other nodes. A FabricIP of a default-network `PortClaim` also moves the local
+  delivery: the node its `spec.node` names routes the address to the pod's veth
+  (host route and `locals`, from the veth's alias record), and every other node
+  drops any local route for it, so a staged migration target receives nothing
+  until cutover ([live-migration.md](live-migration.md) § "The default network").
 - **VPCs** → `networks[vpc.cidr] = vpc.vni` when the VNI is assigned.
 - **Ports** → `remotes[port.ip/32] = port.nodeIP` for ports on other nodes. VPC
   pod reachability. (`Port.spec.nodeIP` is filled by the plugin from the agent

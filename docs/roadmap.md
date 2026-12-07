@@ -278,6 +278,8 @@ split-horizon resolver already gives).
 - [x] Cutover controller re-points `spec.node` to the claim's active pod; detaches the Port when no pod holds it
 - [x] Deleting the PortClaim deletes the Port (sever finalizer drains first); legacy `vm-name` Ports are adopted by a claim of the same name
 - [ ] Real-cluster validation of stop/start and VMI deletion keeping IP + MAC through a PortClaim (needs the Cozystack `vm-instance` chart to render the claim)
+- [x] Default-network PortClaims: a claim without `vpcRef` pins the pod's fabric address and MAC through claimed FabricIPs; a migration target stages without a host route, and every node's route follows the FabricIPs' `spec.node` ([live-migration.md](live-migration.md) § "The default network")
+- [ ] Real-cluster validation of a default-network VM keeping its address and MAC across stop/start and `virtctl migrate` (needs the Cozystack `vm-instance` chart to render a claim without a VPC)
 - [x] IP + MAC preservation validated end-to-end on the dev cluster (both directions)
 - [x] IPv6 VM live migration demonstrated on a v4-only cluster (IP+MAC preserved, sub-second cutover)
 - [x] Staged locals: same-node delivery flips at cutover on both ends (target's entry gated on `spec.node`, programmed from the veth alias at cutover; source's removed symmetrically) — validated on the dev cluster with a bandwidth-throttled migration: target locals observed ABSENT mid-window, flip at cutover, gap patterns identical across observers (no path-asymmetric loss), IP+MAC preserved through two consecutive migrations

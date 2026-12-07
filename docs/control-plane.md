@@ -243,11 +243,12 @@ Two tiers: **declarative** (authored by tenants/operators, desired state) and
   exactly one boundary (the oldest gateway wins). See [north-south.md](north-south.md).
   (`ExternalPool`, the old admin-defined CIDR list both this and FloatingIP drew
   from, is **deleted** — external-addresses.md §9.)
-- **`PortClaim`** — `{ vpcRef, mac?, ip? }`, status `{ ip, mac, Bound }`. A
-  namespaced claim on one VPC interface identity, the PersistentVolumeClaim to the
+- **`PortClaim`** — `{ vpcRef?, mac?, ip? }`, status `{ ip, ips, mac, Bound }`.
+  A namespaced claim on one interface identity, the PersistentVolumeClaim to the
   Port's PersistentVolume: a pod names it with `sdn.cozystack.io/port-claim`, its
   Port lives as long as the claim, and its status publishes the pinned IP and MAC
-  while no pod exists ([live-migration.md](live-migration.md)).
+  while no pod exists. Without `vpcRef` it keeps a default-network address, and
+  the claim's FabricIPs play the Port's part ([live-migration.md](live-migration.md)).
 - **`HostFirewall`** (cluster-scoped, operator-only) — `{ nodeSelector,
   ingress[] (cidr/except → proto/port) }`. Ingress policy for the nodes
   themselves — the node-scoped sibling of NetworkPolicy (net-0 pods) and
@@ -343,8 +344,9 @@ prove it on the target runtime first.
   - *Port/IPAM* — mostly server-side at CREATE; the controller handles GC, DNS
     reconciliation, and identity assignment.
   - *Migration controller* — drives `/migrate` cutovers (§5).
-  - *PortClaim controller* (as built) — ties a claimed Port to its claim and to
-    the claim's active pod; cozyplane watches no `VirtualMachine`s.
+  - *PortClaim controller* (as built) — ties a claimed Port, or a default-network
+    claim's FabricIPs, to its claim and to the claim's active pod; cozyplane
+    watches no `VirtualMachine`s.
 
 Because allocation is transactional in the apiserver, controllers stay
 level-triggered reconcilers over already-consistent state — they never arbitrate

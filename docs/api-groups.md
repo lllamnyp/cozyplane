@@ -85,6 +85,10 @@ whose claiming pod is gone. The fabric side simply never had an object to reap.
 - The controller GCs an object whose pod is gone (pod UID, not name — the
   stale-DEL-vs-reused-name lesson from `Port` applies unchanged), so a leaked
   address is visible (`kubectl get fabricips`) and reclaimable.
+- A `PortClaim` without a VPC owns its FabricIPs instead of a pod: they carry the
+  claim's labels, the pinned MAC in `spec.mac`, and no `pod-uid` label, so
+  neither the CNI DEL nor the GC releases them; the PortClaim controller does
+  ([live-migration.md](live-migration.md) § "The default network").
 - The CNI stops shelling out to `host-local` for the default network and claims
   through the API — which it already talks to on every ADD anyway, to read the
   pod.
