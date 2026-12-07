@@ -49,7 +49,7 @@ func newPortClaim(name, uid string) *sdnv1alpha1.PortClaim {
 	return &sdnv1alpha1.PortClaim{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: name, UID: types.UID(uid),
 			Finalizers: []string{sdnv1alpha1.FinalizerPortClaim}},
-		Spec: sdnv1alpha1.PortClaimSpec{VPCRef: sdnv1alpha1.VPCRef{Namespace: "tenant", Name: "vpc"}},
+		Spec: sdnv1alpha1.PortClaimSpec{VPCRef: &sdnv1alpha1.VPCRef{Namespace: "tenant", Name: "vpc"}},
 	}
 }
 

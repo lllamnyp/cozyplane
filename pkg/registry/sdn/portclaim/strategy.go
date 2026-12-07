@@ -78,7 +78,7 @@ func (portClaimStrategy) PrepareForCreate(ctx context.Context, obj runtime.Objec
 	pc := obj.(*sdn.PortClaim)
 	pc.Status = sdn.PortClaimStatus{}
 	pc.Generation = 1
-	if pc.Spec.VPCRef.Namespace == "" {
+	if pc.Spec.VPCRef != nil && pc.Spec.VPCRef.Namespace == "" {
 		pc.Spec.VPCRef.Namespace = pc.Namespace
 		if pc.Spec.VPCRef.Namespace == "" {
 			pc.Spec.VPCRef.Namespace, _ = genericapirequest.NamespaceFrom(ctx)
@@ -106,8 +106,11 @@ func (portClaimStrategy) Validate(ctx context.Context, obj runtime.Object) field
 func validateSpec(spec *sdn.PortClaimSpec) field.ErrorList {
 	var errs field.ErrorList
 	p := field.NewPath("spec")
-	if spec.VPCRef.Name == "" {
+	if spec.VPCRef != nil && spec.VPCRef.Name == "" {
 		errs = append(errs, field.Required(p.Child("vpcRef", "name"), "the VPC name is required"))
+	}
+	if spec.VPCRef == nil && spec.IP != "" {
+		errs = append(errs, field.Forbidden(p.Child("ip"), "a default-network claim takes its address from the cluster pool"))
 	}
 	if spec.MAC != "" {
 		if msg := ValidateMAC(spec.MAC); msg != "" {
@@ -158,7 +161,7 @@ func (portClaimStrategy) Canonicalize(obj runtime.Object) {
 func (portClaimStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
 	newPC := obj.(*sdn.PortClaim)
 	oldPC := old.(*sdn.PortClaim)
-	if newPC.Spec != oldPC.Spec {
+	if !apiequality.Semantic.DeepEqual(newPC.Spec, oldPC.Spec) {
 		return field.ErrorList{field.Forbidden(field.NewPath("spec"), "immutable")}
 	}
 	return nil
@@ -185,7 +188,7 @@ func (portClaimStatusStrategy) PrepareForUpdate(ctx context.Context, obj, old ru
 	newPC.Spec = oldPC.Spec
 }
 
-// ValidateUpdate keeps a pinned status IP and MAC from changing.
+// ValidateUpdate keeps a pinned status IP, IPs and MAC from changing.
 func (portClaimStatusStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
 	newPC := obj.(*sdn.PortClaim)
 	oldPC := old.(*sdn.PortClaim)
@@ -193,6 +196,12 @@ func (portClaimStatusStrategy) ValidateUpdate(ctx context.Context, obj, old runt
 	p := field.NewPath("status")
 	if oldPC.Status.IP != "" && newPC.Status.IP != oldPC.Status.IP {
 		errs = append(errs, field.Forbidden(p.Child("ip"), "immutable once pinned"))
+	}
+	if len(oldPC.Status.IPs) > 0 && !slices.Equal(newPC.Status.IPs, oldPC.Status.IPs) {
+		errs = append(errs, field.Forbidden(p.Child("ips"), "immutable once pinned"))
+	}
+	if len(newPC.Status.IPs) > 0 && newPC.Status.IP != newPC.Status.IPs[0] {
+		errs = append(errs, field.Invalid(p.Child("ip"), newPC.Status.IP, "must be the first of status.ips"))
 	}
 	if oldPC.Status.MAC != "" && newPC.Status.MAC != oldPC.Status.MAC {
 		errs = append(errs, field.Forbidden(p.Child("mac"), "immutable once pinned"))

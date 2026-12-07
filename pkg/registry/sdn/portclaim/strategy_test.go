@@ -39,7 +39,7 @@ func newStrategyForTest(t *testing.T) portClaimStrategy {
 func claimWith(mac, ip string) *sdn.PortClaim {
 	return &sdn.PortClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "vm1", Namespace: "team-a"},
-		Spec:       sdn.PortClaimSpec{VPCRef: sdn.VPCRef{Name: "vpc"}, MAC: mac, IP: ip},
+		Spec:       sdn.PortClaimSpec{VPCRef: &sdn.VPCRef{Name: "vpc"}, MAC: mac, IP: ip},
 	}
 }
 
@@ -79,7 +79,13 @@ func TestValidate(t *testing.T) {
 		{"eui-64", claimWith("02:00:00:00:00:00:00:01", ""), true},
 		{"non-canonical ip", claimWith("", "fd00:0::9"), true},
 		{"not an ip", claimWith("", "vm1"), true},
-		{"no vpc", &sdn.PortClaim{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "a"}}, true},
+		{"default network", &sdn.PortClaim{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "a"}}, false},
+		{"default network with mac", &sdn.PortClaim{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "a"},
+			Spec: sdn.PortClaimSpec{MAC: "02:00:00:00:00:01"}}, false},
+		{"default network with ip", &sdn.PortClaim{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "a"},
+			Spec: sdn.PortClaimSpec{IP: "10.244.0.9"}}, true},
+		{"vpc without name", &sdn.PortClaim{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "a"},
+			Spec: sdn.PortClaimSpec{VPCRef: &sdn.VPCRef{}}}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -101,6 +107,20 @@ func TestSpecImmutable(t *testing.T) {
 	if errs := s.ValidateUpdate(context.Background(), claimWith("02:00:00:00:00:01", ""), old); len(errs) != 0 {
 		t.Errorf("unchanged spec refused: %v", errs)
 	}
+	dropped := claimWith("02:00:00:00:00:01", "")
+	dropped.Spec.VPCRef = nil
+	if errs := s.ValidateUpdate(context.Background(), dropped, old); len(errs) == 0 {
+		t.Error("moving the claim to the default network accepted")
+	}
+}
+
+func TestPrepareForCreateDefaultNetwork(t *testing.T) {
+	s := newStrategyForTest(t)
+	pc := &sdn.PortClaim{ObjectMeta: metav1.ObjectMeta{Name: "vm1", Namespace: "team-a"}}
+	s.PrepareForCreate(context.Background(), pc)
+	if pc.Spec.VPCRef != nil {
+		t.Errorf("vpcRef = %+v, want none on a default-network claim", pc.Spec.VPCRef)
+	}
 }
 
 func TestPinnedStatusImmutable(t *testing.T) {
@@ -115,5 +135,26 @@ func TestPinnedStatusImmutable(t *testing.T) {
 	moved.Status = sdn.PortClaimStatus{IP: "10.0.0.10", MAC: "02:00:00:00:00:02"}
 	if errs := ss.ValidateUpdate(context.Background(), moved, pinned); len(errs) != 2 {
 		t.Errorf("errs = %v, want ip and mac refused", errs)
+	}
+}
+
+func TestPinnedStatusIPs(t *testing.T) {
+	ss := NewStatusStrategy(newStrategyForTest(t))
+	legacy := claimWith("", "")
+	legacy.Status = sdn.PortClaimStatus{IP: "10.0.0.9", MAC: "02:00:00:00:00:01"}
+	pinned := claimWith("", "")
+	pinned.Status = sdn.PortClaimStatus{IP: "10.0.0.9", IPs: []string{"10.0.0.9"}, MAC: "02:00:00:00:00:01"}
+	if errs := ss.ValidateUpdate(context.Background(), pinned, legacy); len(errs) != 0 {
+		t.Errorf("filling ips on a claim pinned before them refused: %v", errs)
+	}
+	grown := claimWith("", "")
+	grown.Status = sdn.PortClaimStatus{IP: "10.0.0.9", IPs: []string{"10.0.0.9", "fd00::9"}, MAC: "02:00:00:00:00:01"}
+	if errs := ss.ValidateUpdate(context.Background(), grown, pinned); len(errs) != 1 {
+		t.Errorf("errs = %v, want changed ips refused", errs)
+	}
+	mismatched := claimWith("", "")
+	mismatched.Status = sdn.PortClaimStatus{IP: "fd00::9", IPs: []string{"10.0.0.9", "fd00::9"}}
+	if errs := ss.ValidateUpdate(context.Background(), mismatched, claimWith("", "")); len(errs) != 1 {
+		t.Errorf("errs = %v, want ip that is not the first of ips refused", errs)
 	}
 }
