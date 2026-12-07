@@ -489,6 +489,9 @@ struct {
 // from_pod clears it on entry; a pod cannot forge it, because the kernel clears
 // a packet's mark when it leaves the pod's network namespace (§5.2).
 #define RT_DONE 0x040000 // bit 18
+// LB_ICMP_DONE marks a pod's ICMP that lb_icmp_err handed back to from_pod; the
+// same unforgeability argument holds.
+#define LB_ICMP_DONE 0x080000 // bit 19
 
 // vpc_routes entry kinds (§5.1).
 #define RT_LOCAL      1
@@ -1983,6 +1986,9 @@ struct lb_geneve_opt {
 // client only on an lb_src LPM hit (checked at the DNAT point in lb_ingress,
 // before any flow state exists). LB rows only.
 #define SVC_F_SRC_RANGES 2
+// SVC_F_REJECT: n == 0 and the Service has no ready backend anywhere; lb_ingress
+// answers port-unreachable (lb_reject). LB-ingress and externalIP rows only.
+#define SVC_F_REJECT 4
 
 struct svc_val {
 	__u32 n;
@@ -2383,6 +2389,15 @@ static __always_inline int addr128_eq(const struct addr128 *a, const struct addr
 	__builtin_memcpy(&b0, b->b, 8);
 	__builtin_memcpy(&b1, b->b + 8, 8);
 	return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+}
+
+// One branch, not sixteen -- see addr128_eq.
+static __always_inline int addr128_zero(const struct addr128 *a)
+{
+	__u64 a0, a1;
+	__builtin_memcpy(&a0, a->b, 8);
+	__builtin_memcpy(&a1, a->b + 8, 8);
+	return (a0 | a1) == 0;
 }
 
 // l4_ports6 reads the TCP/UDP ports of an IPv6 frame (fixed 40-byte header).
@@ -3924,6 +3939,28 @@ static __always_inline int svc_hairpin_reverse(struct __sk_buff *skb, struct pkt
 	return deliver_local(skb, l);
 }
 
+// lb_prog holds the LB-ingress program for the tail call out of from_uplink.
+// A tail-callee gets a FRESH 512-byte stack and its own 1M-insn verification
+// budget — the structural end of the combined-stack fights (from_pod is 496
+// bytes, from_uplink 352; any BPF-to-BPF callee of theirs re-fights the
+// limit). The agent re-populates slot 0 on every load; an unpopulated slot
+// makes the tail call fall through to TC_ACT_OK (LB delivery off, nothing
+// else affected).
+struct {
+	__uint(type, BPF_MAP_TYPE_PROG_ARRAY);
+	__uint(max_entries, 9); // 0: lb_ingress (from_uplink), 1: lb_dsr
+	                        // (from_overlay), 2: hf_ingress (host firewall,
+	                        // every host-stack fall-through), 3: hf_egress
+	                        // (node -> remote pod, from_pod's remotes hit),
+	                        // 4: vpc_egress (from_pod's route decision),
+	                        // 5: from_pod (vpc_egress and lb_icmp_err hand a
+	                        // packet back), 6: nat_reverse (from_uplink,
+	                        // from_overlay), 7: lb_reject (lb_ingress),
+	                        // 8: lb_icmp_err (from_pod)
+	__type(key, __u32);
+	__type(value, __u32);
+} lb_prog SEC(".maps");
+
 // lb_return: the reply half of LoadBalancer/NodePort ingress
 // (docs/lb-ingress.md), at the BACKEND's from_pod — the client is external,
 // so the reply cannot ride a client-node to_pod the way ClusterIP/ServiceVIP
@@ -3939,8 +3976,51 @@ static __always_inline int svc_hairpin_reverse(struct __sk_buff *skb, struct pkt
 // path.
 #define LB_MISS -1
 
+// lb_uplink picks the link an LB flow's reply leaves by, and the router to name
+// on it (*xnh, 0 for none): see lb_return. 0 means no link is known.
+static __always_inline __u32 lb_uplink(const struct svc_rev_val *rv,
+				       __be32 *xnh, __be32 *xbase, __be32 *xmask)
+{
+	// The flow's own arrival link is the most exact answer: it is right even for
+	// an address no link's subnet covers. A DSR flow arrived over the overlay
+	// and has none, so it falls back to the frontend address's own link — which
+	// is the first correct answer those flows have had.
+	__u32 uplink = rv->ifindex;
+	struct ext_egress *xl = ext_link_of(&rv->vip);
+	if (xl) {
+		if (!uplink)
+			uplink = xl->ifindex;
+		// The router belongs to that link; name it only if we leave by it.
+		if (uplink == xl->ifindex) {
+			*xnh = xl->nh;
+			*xbase = xl->base;
+			*xmask = xl->mask; // copied: a packet store invalidates the value
+		}
+	}
+	// The node-wide cell before the default uplink, matching the v6 egress
+	// sites: lb_return serves both families, ext_links has no v6 entries, and a
+	// v6 DSR reply has no arrival link either — dropping straight to the default
+	// uplink would move it off a secondary link that currently carries it.
+	if (!uplink)
+		uplink = cfg(CFG_FLOAT_IFINDEX);
+	if (!uplink)
+		uplink = cfg(CFG_UPLINK_IFINDEX);
+	return uplink;
+}
+
 static __always_inline int lb_return(struct __sk_buff *skb, struct pkt *p, __u32 srcnet)
 {
+	// A backend's ICMP error about an LB flow goes to lb_icmp_err, which hands
+	// everything else back marked LB_ICMP_DONE. A packet vpc_egress handed back
+	// (RT_DONE) already went this way on its first pass.
+	if (p->proto == IPPROTO_ICMP || p->proto == IPPROTO_ICMPV6) {
+		__u32 m = skb->mark;
+		if (m & LB_ICMP_DONE)
+			skb->mark = m & ~LB_ICMP_DONE;
+		else if (!(m & RT_DONE))
+			bpf_tail_call(skb, &lb_prog, 8);
+		return LB_MISS;
+	}
 	if (p->proto != IPPROTO_TCP && p->proto != IPPROTO_UDP)
 		return LB_MISS;
 	if (!p->is_v6) {
@@ -3964,31 +4044,8 @@ static __always_inline int lb_return(struct __sk_buff *skb, struct pkt *p, __u32
 	// (docs/north-south.md).
 	count_ns(srcnet, skb->len, NS_LB, 0);
 
-	// The flow's own arrival link is the most exact answer: it is right even for
-	// an address no link's subnet covers. A DSR flow arrived over the overlay
-	// and has none, so it falls back to the frontend address's own link — which
-	// is the first correct answer those flows have had.
-	__u32 uplink = rv->ifindex;
 	__be32 xnh = 0, xbase = 0, xmask = 0;
-	struct ext_egress *xl = ext_link_of(&rv->vip);
-	if (xl) {
-		if (!uplink)
-			uplink = xl->ifindex;
-		// The router belongs to that link; name it only if we leave by it.
-		if (uplink == xl->ifindex) {
-			xnh = xl->nh;
-			xbase = xl->base;
-			xmask = xl->mask; // copied: a packet store invalidates the value
-		}
-	}
-	// The node-wide cell before the default uplink, matching the v6 egress
-	// sites: lb_return serves both families, ext_links has no v6 entries, and a
-	// v6 DSR reply has no arrival link either — dropping straight to the default
-	// uplink would move it off a secondary link that currently carries it.
-	if (!uplink)
-		uplink = cfg(CFG_FLOAT_IFINDEX);
-	if (!uplink)
-		uplink = cfg(CFG_UPLINK_IFINDEX);
+	__u32 uplink = lb_uplink(rv, &xnh, &xbase, &xmask);
 	if (!uplink)
 		return TC_ACT_OK;
 
@@ -4028,26 +4085,6 @@ struct {
 	__type(value, struct lb_scratch);
 	__uint(max_entries, 1);
 } lb_scratch SEC(".maps");
-
-// lb_prog holds the LB-ingress program for the tail call out of from_uplink.
-// A tail-callee gets a FRESH 512-byte stack and its own 1M-insn verification
-// budget — the structural end of the combined-stack fights (from_pod is 496
-// bytes, from_uplink 352; any BPF-to-BPF callee of theirs re-fights the
-// limit). The agent re-populates slot 0 on every load; an unpopulated slot
-// makes the tail call fall through to TC_ACT_OK (LB delivery off, nothing
-// else affected).
-struct {
-	__uint(type, BPF_MAP_TYPE_PROG_ARRAY);
-	__uint(max_entries, 7); // 0: lb_ingress (from_uplink), 1: lb_dsr
-	                        // (from_overlay), 2: hf_ingress (host firewall,
-	                        // every host-stack fall-through), 3: hf_egress
-	                        // (node -> remote pod, from_pod's remotes hit),
-	                        // 4: vpc_egress (from_pod's route decision),
-	                        // 5: from_pod (vpc_egress hands a packet back),
-	                        // 6: nat_reverse (from_uplink, from_overlay)
-	__type(key, __u32);
-	__type(value, __u32);
-} lb_prog SEC(".maps");
 
 // lb_ingress: the inbound half at from_uplink (docs/lb-ingress.md) — dst may
 // be a Service LB IP or this node's own address on a NodePort. kpr filled
@@ -4113,7 +4150,7 @@ int cozyplane_lb_ingress(struct __sk_buff *skb)
 	s->sk.vip = p.dst;
 	asm volatile("" ::: "memory");
 	struct svc_val *sv = bpf_map_lookup_elem(&svc_vips, &s->sk);
-	if (!sv || !sv->n)
+	if (!sv)
 		goto miss;
 
 	if (sv->flags & SVC_F_SRC_RANGES) {
@@ -4123,6 +4160,12 @@ int cozyplane_lb_ingress(struct __sk_buff *skb)
 		asm volatile("" ::: "memory");
 		if (!bpf_map_lookup_elem(&lb_src, &s->lk))
 			return TC_ACT_SHOT; // declared ranges, no match: firewall drop
+	}
+
+	if (!sv->n) {
+		if (sv->flags & SVC_F_REJECT)
+			bpf_tail_call(skb, &lb_prog, 7);
+		goto miss;
 	}
 
 	__u16 tport;
@@ -4253,6 +4296,313 @@ miss:
 	// (docs/host-firewall.md).
 	if (HF_ARMED())
 		bpf_tail_call(skb, &lb_prog, 2);
+	return TC_ACT_OK;
+}
+
+// ---- Rejecting a frontend with no backend --------------------------------
+// kpr flags a frontend whose Service has no ready backend anywhere
+// (SVC_F_REJECT); lb_reject turns the client's packet into an ICMP
+// port-unreachable from the frontend and reflects it out the arrival link,
+// as kube-proxy's REJECT and Cilium's service-no-backend-response do.
+
+#define LB_REJ_QUOTE4 64  // bytes of the client's datagram an ICMPv4 reject quotes
+#define LB_REJ_QUOTE6 128 // the same for ICMPv6
+#define LB_REJ_BURST 50   // per-CPU token bucket: burst ...
+#define LB_REJ_SHIFT 20   // ... refilled one token per 2^20 ns (~1000/s)
+
+struct lb_rej_rl_val {
+	__u64 last;   // ktime of the last refill
+	__u64 tokens;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__type(key, __u32);
+	__type(value, struct lb_rej_rl_val);
+	__uint(max_entries, 1);
+} lb_rej_rl SEC(".maps");
+
+// The reply headers, laid out as on the wire after a 2-byte pad that puts the
+// IP header on a 4-byte boundary.
+struct lb_rej4_hdr {
+	__u16 pad;
+	__u8 dst[6];
+	__u8 src[6];
+	__be16 proto;
+	__u8 vihl;
+	__u8 tos;
+	__be16 tot_len;
+	__be16 id;
+	__be16 frag;
+	__u8 ttl;
+	__u8 protocol;
+	__u16 check;
+	__be32 saddr;
+	__be32 daddr;
+	__u8 type;
+	__u8 code;
+	__u16 csum;
+	__be32 unused;
+};
+
+struct lb_rej6_hdr {
+	__u16 pad;
+	__u8 dst[6];
+	__u8 src[6];
+	__be16 proto;
+	__be32 vtcfl;
+	__be16 plen;
+	__u8 nexthdr;
+	__u8 hlim;
+	struct addr128 saddr;
+	struct addr128 daddr;
+	__u8 type;
+	__u8 code;
+	__u16 csum;
+	__be32 unused;
+};
+
+struct lb_rej_scratch {
+	__u8 quote[LB_REJ_QUOTE6]; // zero-padded: the padding adds nothing to a checksum
+	struct lb_rej4_hdr h4;
+	struct lb_rej6_hdr h6;
+	struct {
+		struct addr128 saddr;
+		struct addr128 daddr;
+		__be32 len;
+		__be32 nexthdr;
+	} ps; // the ICMPv6 pseudo-header
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__type(key, __u32);
+	__type(value, struct lb_rej_scratch);
+	__uint(max_entries, 1);
+} lb_rej_scratch SEC(".maps");
+
+static __always_inline __u16 csum_fold(__s64 sum)
+{
+	__u32 c = (__u32)sum;
+	c = (c & 0xffff) + (c >> 16);
+	c = (c & 0xffff) + (c >> 16);
+	return (__u16)~c;
+}
+
+// lb_rej_admit takes a token from this CPU's bucket.
+static __always_inline int lb_rej_admit(void)
+{
+	__u32 zero = 0;
+	struct lb_rej_rl_val *r = bpf_map_lookup_elem(&lb_rej_rl, &zero);
+	if (!r)
+		return 0;
+	__u64 now = bpf_ktime_get_ns();
+	if (now > r->last) {
+		__u64 add = (now - r->last) >> LB_REJ_SHIFT;
+		if (add) {
+			__u64 t = r->tokens + add;
+			r->tokens = t > LB_REJ_BURST ? LB_REJ_BURST : t;
+			r->last = now;
+		}
+	}
+	if (!r->tokens)
+		return 0;
+	r->tokens--;
+	return 1;
+}
+
+static __always_inline int lb_reject4(struct __sk_buff *skb, struct lb_rej_scratch *s)
+{
+	void *data = (void *)(long)skb->data, *end = (void *)(long)skb->data_end;
+	struct ethhdr *eth = data;
+	struct iphdr *ip = data + ETH_HLEN;
+	if ((void *)(ip + 1) > end)
+		return TC_ACT_SHOT;
+	// RFC 1122 §3.2.2: no error about a non-initial fragment or to a
+	// non-unicast source (0/8 is never a client, 224/3 is multicast and up).
+	__u32 saddr = ip->saddr, daddr = ip->daddr;
+	__u32 hs = bpf_ntohl(saddr);
+	if ((ip->frag_off & bpf_htons(0x1fff)) || (hs >> 24) == 0 || (hs >> 29) == 7)
+		return TC_ACT_SHOT;
+
+	struct lb_rej4_hdr *h = &s->h4;
+	__builtin_memcpy(h->dst, eth->h_source, 6);
+	__builtin_memcpy(h->src, eth->h_dest, 6);
+	h->proto = bpf_htons(ETH_P_IP);
+	h->vihl = 0x45;
+	h->tos = (ip->tos & 0x1e) | 0xc0; // internetwork control, like the kernel's
+	__u32 n = bpf_ntohs(ip->tot_len);
+	if (n > LB_REJ_QUOTE4)
+		n = LB_REJ_QUOTE4;
+	if (n < 28)
+		return TC_ACT_SHOT; // the quote must reach the ports
+	h->tot_len = bpf_htons(28 + n);
+	h->id = 0;
+	h->frag = 0;
+	h->ttl = 64;
+	h->protocol = IPPROTO_ICMP;
+	h->check = 0;
+	h->saddr = daddr;
+	h->daddr = saddr;
+	h->type = ICMP_DEST_UNREACH;
+	h->code = 3; // port unreachable
+	h->csum = 0;
+	h->unused = 0;
+
+	__builtin_memset(s->quote, 0, LB_REJ_QUOTE4);
+	asm volatile("" ::: "memory");
+	if (bpf_skb_load_bytes(skb, ETH_HLEN, s->quote, n) < 0)
+		return TC_ACT_SHOT;
+	h->check = csum_fold(bpf_csum_diff(NULL, 0, (__be32 *)&h->vihl, 20, 0));
+	__s64 c = bpf_csum_diff(NULL, 0, (__be32 *)&h->type, 8, 0);
+	h->csum = csum_fold(bpf_csum_diff(NULL, 0, (__be32 *)s->quote, LB_REJ_QUOTE4, (__u32)c));
+	asm volatile("" ::: "memory");
+
+	if (bpf_skb_change_tail(skb, ETH_HLEN + 28 + n, 0) < 0 ||
+	    bpf_skb_store_bytes(skb, 0, h->dst, ETH_HLEN + 28, 0) < 0 ||
+	    bpf_skb_store_bytes(skb, ETH_HLEN + 28, s->quote, n, 0) < 0)
+		return TC_ACT_SHOT;
+	return bpf_redirect(skb->ifindex, 0);
+}
+
+static __always_inline int lb_reject6(struct __sk_buff *skb, struct lb_rej_scratch *s)
+{
+	void *data = (void *)(long)skb->data, *end = (void *)(long)skb->data_end;
+	struct ethhdr *eth = data;
+	struct ipv6hdr *ip6 = data + ETH_HLEN;
+	if ((void *)(ip6 + 1) > end)
+		return TC_ACT_SHOT;
+	// RFC 4443 §2.4(e): not to the unspecified or a multicast source.
+	struct lb_rej6_hdr *h = &s->h6;
+	__builtin_memcpy(h->daddr.b, &ip6->saddr, 16);
+	__builtin_memcpy(h->saddr.b, &ip6->daddr, 16);
+	if (addr128_zero(&h->daddr) || h->daddr.b[0] == 0xff)
+		return TC_ACT_SHOT;
+
+	__builtin_memcpy(h->dst, eth->h_source, 6);
+	__builtin_memcpy(h->src, eth->h_dest, 6);
+	h->proto = bpf_htons(ETH_P_IPV6);
+	h->vtcfl = bpf_htonl(0x60000000);
+	__u32 n = bpf_ntohs(ip6->payload_len) + 40;
+	if (n > LB_REJ_QUOTE6)
+		n = LB_REJ_QUOTE6;
+	if (n < 48)
+		return TC_ACT_SHOT; // the quote must reach the ports
+	h->plen = bpf_htons(8 + n);
+	h->nexthdr = IPPROTO_ICMPV6;
+	h->hlim = 64;
+	h->type = 1; // destination unreachable
+	h->code = 4; // port unreachable
+	h->csum = 0;
+	h->unused = 0;
+
+	s->ps.saddr = h->saddr;
+	s->ps.daddr = h->daddr;
+	s->ps.len = bpf_htonl(8 + n);
+	s->ps.nexthdr = bpf_htonl(IPPROTO_ICMPV6);
+	__builtin_memset(s->quote, 0, LB_REJ_QUOTE6);
+	asm volatile("" ::: "memory");
+	if (bpf_skb_load_bytes(skb, ETH_HLEN, s->quote, n) < 0)
+		return TC_ACT_SHOT;
+	__s64 c = bpf_csum_diff(NULL, 0, (__be32 *)&s->ps, 40, 0);
+	c = bpf_csum_diff(NULL, 0, (__be32 *)&h->type, 8, (__u32)c);
+	h->csum = csum_fold(bpf_csum_diff(NULL, 0, (__be32 *)s->quote, LB_REJ_QUOTE6, (__u32)c));
+	asm volatile("" ::: "memory");
+
+	if (bpf_skb_change_tail(skb, ETH_HLEN + 48 + n, 0) < 0 ||
+	    bpf_skb_store_bytes(skb, 0, h->dst, ETH_HLEN + 48, 0) < 0 ||
+	    bpf_skb_store_bytes(skb, ETH_HLEN + 48, s->quote, n, 0) < 0)
+		return TC_ACT_SHOT;
+	return bpf_redirect(skb->ifindex, 0);
+}
+
+// cozyplane_lb_reject (lb_prog slot 7): lb_ingress tail-calls it for a
+// frontend flagged SVC_F_REJECT. Over the rate limit the packet is dropped.
+SEC("tc")
+int cozyplane_lb_reject(struct __sk_buff *skb)
+{
+	struct pkt p;
+	if (parse_ip(skb, &p) < 0 || (p.proto != IPPROTO_TCP && p.proto != IPPROTO_UDP))
+		return TC_ACT_SHOT;
+	__u32 zero = 0;
+	struct lb_rej_scratch *s = bpf_map_lookup_elem(&lb_rej_scratch, &zero);
+	if (!s || !lb_rej_admit())
+		return TC_ACT_SHOT;
+	return p.is_v6 ? lb_reject6(skb, s) : lb_reject4(skb, s);
+}
+
+// cozyplane_lb_icmp_err (lb_prog slot 8): from_pod's lb_return tail-calls it
+// for a pod's ICMP. An error about a flow lb_ingress or lb_dsr pinned (svc_rev,
+// lb=1) leaves as the frontend, its quoted packet translated back to the one
+// the client sent, by the link lb_return would use. Anything else goes back to
+// from_pod marked LB_ICMP_DONE.
+SEC("tc")
+int cozyplane_lb_icmp_err(struct __sk_buff *skb)
+{
+	struct pkt p;
+	__u8 type;
+	__u16 id;
+	if (parse_ip(skb, &p) < 0)
+		goto back;
+	struct svc_rev_key rk = {};
+	__be32 xnh = 0, xbase = 0, xmask = 0;
+
+	if (!p.is_v6) {
+		struct iphdr *ip;
+		if (p.proto != IPPROTO_ICMP || parse_ipv4(skb, &ip) < 0 || ip->ihl != 5)
+			goto back;
+		__u32 osrc = ip->saddr, odst = ip->daddr;
+		struct emb e;
+		if (icmp_echo(skb, &type, &id) < 0 || !icmp_v4_err(type) || emb_load(skb, &e) < 0)
+			goto back;
+		if ((e.proto != IPPROTO_TCP && e.proto != IPPROTO_UDP) || e.saddr != odst)
+			goto back; // must be about the client's TCP/UDP, sent to the client
+		rk.proto = e.proto;
+		rk.cport = e.sport;
+		v4_to_128(&rk.backend, e.daddr);
+		v4_to_128(&rk.client, e.saddr);
+		rk.tport = e.dport;
+		struct svc_rev_val *rv = bpf_map_lookup_elem(&svc_rev, &rk);
+		if (!rv || !rv->lb)
+			goto back;
+		__u32 uplink = lb_uplink(rv, &xnh, &xbase, &xmask);
+		if (!uplink)
+			goto back;
+		__u32 vip = v4_of_128(&rv->vip);
+		__u16 vport = rv->vport;
+		nat_addr(skb, IPPROTO_ICMP, IP_SADDR_OFF, osrc, vip);
+		emb_rewrite(skb, &e, e.saddr, vip, EMB_DPORT_OFF, e.dport, vport);
+		return ext_redirect(skb, uplink, xnh, xbase, xmask);
+	}
+
+	if (p.proto != IPPROTO_ICMPV6)
+		goto back;
+	struct emb6 e6;
+	if (icmp6_echo(skb, &type, &id) < 0 || !icmp6_err(type) || emb6_load(skb, &e6) < 0)
+		goto back;
+	if ((e6.proto != IPPROTO_TCP && e6.proto != IPPROTO_UDP) || !addr128_eq(&e6.saddr, &p.dst))
+		goto back;
+	rk.proto = e6.proto;
+	rk.cport = e6.sport;
+	rk.backend = e6.daddr;
+	rk.client = e6.saddr;
+	rk.tport = e6.dport;
+	struct svc_rev_val *rv6 = bpf_map_lookup_elem(&svc_rev, &rk);
+	if (!rv6 || !rv6->lb)
+		goto back;
+	__u32 uplink6 = lb_uplink(rv6, &xnh, &xbase, &xmask);
+	if (!uplink6)
+		goto back;
+	struct addr128 vip6 = rv6->vip;
+	__u16 vport6 = rv6->vport;
+	nat_addr6(skb, IPPROTO_ICMPV6, IP6_SADDR_OFF, &p.src, &vip6);
+	emb6_rewrite(skb, &e6, &e6.saddr, &vip6, EMB6_DPORT_OFF, e6.dport, vport6);
+	return bpf_redirect_neigh(uplink6, NULL, 0, 0);
+
+back:
+	skb->mark |= LB_ICMP_DONE;
+	bpf_tail_call(skb, &lb_prog, 5);
+	skb->mark &= ~LB_ICMP_DONE;
 	return TC_ACT_OK;
 }
 
@@ -4517,15 +4867,6 @@ int cozyplane_lb_dsr(struct __sk_buff *skb)
 // handle the resolver keys the tenant view on.
 
 #define DNS_MISS -1
-
-// One branch, not sixteen -- see addr128_eq.
-static __always_inline int addr128_zero(const struct addr128 *a)
-{
-	__u64 a0, a1;
-	__builtin_memcpy(&a0, a->b, 8);
-	__builtin_memcpy(&a1, a->b + 8, 8);
-	return (a0 | a1) == 0;
-}
 
 // dns_steer: from_pod's forward half. Called only for a non-gateway VPC pod
 // whose destination resolved off-VPC (dstnet == 0) — so a tenant whose own
@@ -6031,10 +6372,10 @@ int cozyplane_from_uplink(struct __sk_buff *skb)
 					return encap(skb, fe6->net, *n6, 0);
 			}
 		}
-		// v6 exits here without the v4 path's LB tail call below — but
-		// host-destined v6 (external clients; pod→node v6 rides the
-		// overlay now that node_remotes is dual-family) still owes the
-		// host firewall a look (docs/host-firewall.md).
+		// LoadBalancer/NodePort ingress, as for v4 below; a miss chains
+		// into the host firewall from inside lb_ingress, and an unpopulated
+		// slot runs it from here (docs/host-firewall.md).
+		bpf_tail_call(skb, &lb_prog, 0);
 		if (HF_ARMED())
 			bpf_tail_call(skb, &lb_prog, 2);
 		return TC_ACT_OK;

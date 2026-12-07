@@ -137,6 +137,14 @@ func (m *Manager) Load(vni uint32) error {
 			return fmt.Errorf("populate vpc egress tail-call slot %d: %w", slot, err)
 		}
 	}
+	// Slots 7-8 refuse a frontend with no backend and carry a backend's ICMP
+	// error back to an LB client (docs/lb-ingress.md).
+	if err := m.objs.LbProg.Put(uint32(7), uint32(m.objs.CozyplaneLbReject.FD())); err != nil {
+		return fmt.Errorf("populate lb reject tail-call slot 7: %w", err)
+	}
+	if err := m.objs.LbProg.Put(uint32(8), uint32(m.objs.CozyplaneLbIcmpErr.FD())); err != nil {
+		return fmt.Errorf("populate lb icmp tail-call slot 8: %w", err)
+	}
 
 	return nil
 }

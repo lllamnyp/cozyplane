@@ -31,6 +31,13 @@ jobs:
       - name: go test
         run: go test ./...
 
+      # The datapath tests that load the compiled object and run its programs
+      # (BPF_PROG_TEST_RUN) need root; the run above skips them.
+      - name: go test ./datapath (root)
+        run: |
+          go test -c -o "$RUNNER_TEMP/datapath.test" ./datapath
+          sudo "$RUNNER_TEMP/datapath.test" -test.v -test.count=1
+
       - name: codegen drift
         run: |
           make generate

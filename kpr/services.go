@@ -63,6 +63,7 @@ import (
 const svcMaxBackends = 16
 const svcFAffinity uint32 = 1
 const svcFSrcRanges uint32 = 2
+const svcFReject uint32 = 4
 
 // lbSrcKey replicates bpf/overlay.c's lb_src LPM key: loadBalancerSourceRanges
 // admission, the frontend fully specified ahead of the client prefix.
@@ -498,7 +499,8 @@ type bucketKey struct {
 // clients socket-LB can't rewrite); for a LoadBalancer Service, LB-ingress rows
 // keyed by the Service's status ingress IPs whose backend set is THIS node's
 // ready endpoints only; and rows for any spec.externalIPs the Service carries
-// (docs/lb-ingress.md).
+// (docs/lb-ingress.md). An LB-ingress or externalIP frontend whose Service has
+// no ready backend anywhere gets a reject row.
 //
 // Single pass over the EndpointSlices: ready endpoints are bucketed by
 // {address family, port name}, cluster-wide and node-local in parallel, then
@@ -614,6 +616,17 @@ func computeRows(svc *corev1.Service, slices []*discoveryv1.EndpointSlice, nodeN
 		}
 		return buckets[bk]
 	}
+	// external is pick() as a row, or a reject row when no node has a ready
+	// backend; no row when only this one lacks one.
+	external := func(bk bucketKey) (svcVal, bool) {
+		if be := pick(bk); len(be) > 0 {
+			return mkVal(be), true
+		}
+		if nodeName == "" || len(buckets[bk]) > 0 {
+			return svcVal{}, false
+		}
+		return svcVal{Flags: svcFReject}, true
+	}
 	if svc.Spec.Type == corev1.ServiceTypeLoadBalancer {
 		// loadBalancerSourceRanges: parsed once; applied to every VIP-mode
 		// ingress IP as lb_src LPM entries + the flag on the rows. LB rows
@@ -661,11 +674,10 @@ func computeRows(svc *corev1.Service, slices []*discoveryv1.EndpointSlice, nodeN
 				if !ok {
 					continue
 				}
-				be := pick(bucketKey{v4: lbIP.To4() != nil, portName: sp.Name})
-				if len(be) == 0 {
-					continue // Local: no local ready backend -> no row (the contract); Cluster: no backends at all
+				v, ok := external(bucketKey{v4: lbIP.To4() != nil, portName: sp.Name})
+				if !ok {
+					continue
 				}
-				v := mkVal(be)
 				v.Flags |= flags
 				desired[svcKey{Net: 0, Vip: lb128, Proto: proto, Port: htons(uint16(sp.Port))}] = v
 				wrote = true
@@ -707,11 +719,11 @@ func computeRows(svc *corev1.Service, slices []*discoveryv1.EndpointSlice, nodeN
 			if !ok {
 				continue
 			}
-			be := pick(bucketKey{v4: extIP.To4() != nil, portName: sp.Name})
-			if len(be) == 0 {
-				continue // Local: no local ready backend -> no row (the contract)
+			v, ok := external(bucketKey{v4: extIP.To4() != nil, portName: sp.Name})
+			if !ok {
+				continue
 			}
-			desired[svcKey{Net: 0, Vip: ext128, Proto: proto, Port: htons(uint16(sp.Port))}] = mkVal(be)
+			desired[svcKey{Net: 0, Vip: ext128, Proto: proto, Port: htons(uint16(sp.Port))}] = v
 		}
 	}
 

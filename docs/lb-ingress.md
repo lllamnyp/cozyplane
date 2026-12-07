@@ -73,7 +73,9 @@ Each node's kpr derives its rows from objects as written:
   `nodeName` + readiness). `externalTrafficPolicy: Local` is thereby a
   per-node table filter, not a datapath mode — and a node with no local
   ready backend has **no row**, so traffic mis-attracted to it falls
-  through and is not served, which is `Local`'s contract.
+  through and is not served, which is `Local`'s contract. A Service with
+  no ready backend on **any** node gets a reject row instead
+  ([below](#a-frontend-with-no-backend-is-refused)).
 - No allocator, no announcer, no election, no leader: kpr's existing
   event-scoped reconciler gains one more input field. Multiple ingress IPs,
   IP changes, and Service deletion are ordinary row diffs.
@@ -103,6 +105,9 @@ Each node's kpr derives its rows from objects as written:
   enough to reach it: the tenant must have opened its own door
   ([north-south.md](north-south.md) tenet 7).
 - **v6**: same composition; both families in scope (increment 2).
+  `from_uplink`'s v6 branch tail-calls `lb_ingress` like the v4 one; until
+  it did, v6 LB, NodePort and externalIP frames went straight to the host
+  stack, which served them only where kube-proxy ran.
 
 ### `externalTrafficPolicy: Cluster` — DSR, still source-preserving
 
@@ -282,6 +287,49 @@ construction, so `masq_reverse` (checked first) never shadows a NodePort row.
 `healthCheckNodePort` is not served — it is kube-proxy's healthz; providers
 that health-check (MetalLB, CCMs) derive readiness from the API as MetalLB
 already does.
+
+### A frontend with no backend is refused
+
+A LoadBalancer ingress address or an externalIP whose Service has no ready
+backend on any node is **refused**: a TCP or UDP client gets ICMP
+port-unreachable (ICMPv6 port-unreachable for v6) at once, instead of waiting
+out its own timeout. This is kube-proxy's `REJECT` and Cilium's
+`service-no-backend-response=reject`. It covers a Service whose selector
+matches nothing, a selectorless Service with no EndpointSlice, and one whose
+endpoints all fail readiness.
+
+- **kpr** writes a reject row (`n = 0`, `SVC_F_REJECT`) for each such
+  frontend × port, per address family. A node without a local ready backend
+  while another node has one still gets **no row**: that stays `Local`'s
+  contract (and `Cluster`'s without DSR), so a health-checking load balancer
+  steers away rather than seeing refusals. `loadBalancerSourceRanges` keeps
+  applying: a reject row carries the range flag and its `lb_src` entries.
+- **`lb_ingress`** checks the source ranges first (a client outside them is
+  dropped, not told the port is closed), then tail-calls
+  `cozyplane_lb_reject` (`lb_prog` slot 7). That program rewrites the frame in
+  place into the ICMP error: source the frontend, destination the client, the
+  first 64 (v4) or 128 (v6) bytes of the client's datagram quoted, MACs
+  swapped, and reflects it out the arrival link. A per-CPU token bucket (burst
+  50, about 1000/s) bounds the replies; over it, the frame is dropped. No error
+  is sent about a non-initial fragment or to a non-unicast source.
+- **ClusterIP and NodePort already refuse.** An in-cluster client's connect()
+  to any frontend fails in socket-LB with `EHOSTUNREACH`; an external client's
+  NodePort frame with no row reaches the host stack on a node address, which
+  answers TCP with a RST and UDP with port-unreachable.
+
+When the Service gains a ready backend the row turns into an ordinary one at
+the next reconcile, and back when it loses the last one.
+
+**A backend's own ICMP error reaches the client too.** Behind a mirrored
+Service the backend may be a VM that answers port-unreachable itself (the
+tenant cluster has no ready pod behind its NodePort). The error leaves the
+backend's pod addressed to the client, quoting `client → backend:targetPort`,
+which the client cannot match to its socket to `lbIP:port`. `lb_return`
+tail-calls `cozyplane_lb_icmp_err` (slot 8) for a pod's ICMP: an error whose
+quoted TCP/UDP packet hits an `lb=1` `svc_rev` pin leaves as the frontend with
+the quote translated back to `client → lbIP:port`, by the link `lb_return`
+would use. Anything else returns to `from_pod` marked `LB_ICMP_DONE` and
+continues unchanged.
 
 ## Resolved questions
 
