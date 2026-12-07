@@ -1979,6 +1979,49 @@ $K -n team-a delete pod pcB pcR --wait=true >/dev/null
 $K -n team-a delete portclaim pc1 pc2 --wait=true --timeout=60s >/dev/null
 check "deleting the PortClaim frees its Port" "" claimport team-a pc1 metadata.name
 
+phase "PortClaim on the default network: address and MAC outlive the pod"
+$K create ns pcdef >/dev/null 2>&1
+$K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: vm1, namespace: pcdef}
+spec: {}
+EOF
+podips() { $K -n "$1" get pod "$2" -o jsonpath='{range .status.podIPs[*]}{.ip}{","}{end}'; }
+podmac() { $K -n "$1" exec "$2" -- cat /sys/class/net/eth0/address; }
+cliget() { $K exec cli -- wget -qO- -T4 "http://$1/" 2>/dev/null; }
+claimpod pcdef dA "$W" vm1
+$K -n pcdef wait --for=condition=Ready pod/dA --timeout=120s >/dev/null
+D_IPS=$(podips pcdef dA); D_IP=${D_IPS%%,*}; D_MAC=$(podmac pcdef dA)
+check "the PortClaim's status pins dA's addresses and MAC" "$D_IPS/$D_MAC" \
+  bash -c "$K -n pcdef get portclaim vm1 -o jsonpath='{range .status.ips[*]}{@}{\",\"}{end}/{.status.mac}'"
+check "cli -> $D_IP reaches dA" "dA" cliget "$D_IP"
+
+# A second pod while dA runs is a migration target: same identity, and dA keeps the traffic.
+claimpod pcdef dB "$W2" vm1
+$K -n pcdef wait --for=condition=Ready pod/dB --timeout=120s >/dev/null
+check "a staged target gets the same addresses and MAC" "$D_IPS/$D_MAC" \
+  bash -c "echo $(podips pcdef dB)/$(podmac pcdef dB)"
+check "while both run, $D_IP still reaches dA (cli shares dB's node)" "dA" cliget "$D_IP"
+
+$K -n pcdef delete pod dA --wait=true >/dev/null
+for _ in $(seq 1 20); do [ "$(cliget "$D_IP")" = "dB" ] && break; sleep 1; done
+check "after the source exits, $D_IP reaches dB" "dB" cliget "$D_IP"
+
+$K -n pcdef delete pod dB --wait=true >/dev/null
+claimpod pcdef dC "$W" vm1
+$K -n pcdef wait --for=condition=Ready pod/dC --timeout=120s >/dev/null
+check "a restarted pod gets the same addresses and MAC" "$D_IPS/$D_MAC" \
+  bash -c "echo $(podips pcdef dC)/$(podmac pcdef dC)"
+for _ in $(seq 1 20); do [ "$(cliget "$D_IP")" = "dC" ] && break; sleep 1; done
+check "cli -> $D_IP reaches dC" "dC" cliget "$D_IP"
+
+$K -n pcdef delete pod dC --wait=true >/dev/null
+$K -n pcdef delete portclaim vm1 --wait=true --timeout=60s >/dev/null
+check "deleting the PortClaim frees its addresses" "" \
+  $K get fabricips -l local.sdn.cozystack.io/claim-namespace=pcdef -o name
+$K delete ns pcdef --wait=false >/dev/null 2>&1
+
 phase "revocation"
 $K -n team-a delete vpcbinding vpc-a >/dev/null
 sleep 6
