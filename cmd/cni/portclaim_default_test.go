@@ -228,3 +228,79 @@ func TestOrderByPools(t *testing.T) {
 		t.Errorf("v6-first pools: %v", got)
 	}
 }
+
+func TestDefaultClaimFirstBindSetsClaimRef(t *testing.T) {
+	client := localfake.NewSimpleClientset()
+	claim := newDefaultClaim("vm1")
+	if _, _, _, err := bindClaimFabricIPs(t.Context(), client, dualPools[:1], "node1", "team-a", "launcher-a", "uid-a", claim); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	ref := claimFIPs(t, client, claim)[0].Spec.ClaimRef
+	if ref == nil || ref.Namespace != "team-a" || ref.Name != "vm1" || ref.UID != string(claim.UID) {
+		t.Errorf("claimRef = %+v", ref)
+	}
+}
+
+// A second pod on the holder's own node takes the address, as a VPC Port's does; staging it would leave the address delivered nowhere.
+func TestDefaultClaimSameNodeSecondPodTakesOver(t *testing.T) {
+	client := localfake.NewSimpleClientset()
+	claim := newDefaultClaim("vm1")
+	if _, _, _, err := bindClaimFabricIPs(t.Context(), client, dualPools[:1], "node1", "team-a", "launcher-a", "uid-a", claim); err != nil {
+		t.Fatalf("first bind: %v", err)
+	}
+	withPods(t, runningPod("launcher-a", "uid-a"))
+	_, _, staged, err := bindClaimFabricIPs(t.Context(), client, dualPools[:1], "node1", "team-a", "launcher-b", "uid-b", claim)
+	if err != nil {
+		t.Fatalf("second bind: %v", err)
+	}
+	if staged {
+		t.Error("a second pod on the holder's node staged")
+	}
+	if f := claimFIPs(t, client, claim)[0]; f.Spec.PodUID != "uid-b" {
+		t.Errorf("FabricIP not handed to the new pod: %+v", f.Spec)
+	}
+}
+
+// A family the claim lost (or never recorded) comes back at the next bind, at its pinned address when the claim has one.
+func TestDefaultClaimCompletesMissingFamily(t *testing.T) {
+	claim := newDefaultClaim("vm1")
+	claim.Status = sdnv1alpha1.PortClaimStatus{IP: "10.244.7.7", IPs: []string{"10.244.7.7", "fd00:10:244::7"}, MAC: "02:00:00:00:00:07"}
+	mac, _ := net.ParseMAC("02:00:00:00:00:07")
+	client := localfake.NewSimpleClientset(claimFabricIP(net.ParseIP("10.244.7.7"), mac, claim, "", "team-a", "launcher-a", "uid-a"))
+
+	ips, _, _, err := bindClaimFabricIPs(t.Context(), client, dualPools, "node2", "team-a", "launcher-b", "uid-b", claim)
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if len(ips) != 2 || ips[0].String() != "10.244.7.7" || ips[1].String() != "fd00:10:244::7" {
+		t.Fatalf("ips = %v, want both pinned addresses", ips)
+	}
+	if n := len(claimFIPs(t, client, claim)); n != 2 {
+		t.Errorf("%d claimed FabricIPs, want 2", n)
+	}
+
+	// No pinned v6 address: one is allocated.
+	unpinned := newDefaultClaim("vm2")
+	client = localfake.NewSimpleClientset(claimFabricIP(net.ParseIP("10.244.8.8"), mac, unpinned, "", "team-a", "launcher-a", "uid-a"))
+	ips, _, _, err = bindClaimFabricIPs(t.Context(), client, dualPools, "node2", "team-a", "launcher-b", "uid-b", unpinned)
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if len(ips) != 2 || ips[0].String() != "10.244.8.8" || !isV6(ips[1]) {
+		t.Errorf("ips = %v, want the kept v4 and a new v6", ips)
+	}
+}
+
+func TestDefaultClaimIgnoresUnownedLabelledFabricIP(t *testing.T) {
+	claim := newDefaultClaim("vm1")
+	stray := claimFabricIP(net.ParseIP("10.244.9.9"), net.HardwareAddr{2, 0, 0, 0, 0, 9}, claim, "node3", "team-b", "other", "uid-other")
+	stray.Spec.ClaimRef = nil
+	client := localfake.NewSimpleClientset(stray)
+	ips, _, _, err := bindClaimFabricIPs(t.Context(), client, dualPools[:1], "node1", "team-a", "launcher-a", "uid-a", claim)
+	if err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if ips[0].String() == "10.244.9.9" {
+		t.Error("bound an address the claim does not own")
+	}
+}

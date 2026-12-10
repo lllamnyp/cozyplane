@@ -263,24 +263,31 @@ func claimFabricIP(addr net.IP, mac net.HardwareAddr, claim *sdnv1alpha1.PortCla
 			PodName:      podName,
 			PodUID:       podUID,
 			MAC:          mac.String(),
+			ClaimRef:     &localv1alpha1.PortClaimRef{Namespace: claim.Namespace, Name: claim.Name, UID: string(claim.UID)},
 		},
 	}
 }
 
-// bindClaimFabricIPs returns a default-network PortClaim's addresses and MAC for the pod, creating them at first bind, and whether the pod stages as a migration target.
+// bindClaimFabricIPs returns a default-network PortClaim's addresses and MAC for the pod, creating any it lacks, and whether the pod stages as a migration target.
 func bindClaimFabricIPs(ctx context.Context, client localclientset.Interface, pools []string, node, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim) ([]net.IP, net.HardwareAddr, bool, error) {
-	list, err := client.LocalV1alpha1().FabricIPs().List(ctx, metav1.ListOptions{
-		LabelSelector: localv1alpha1.LabelFabricClaimUID + "=" + string(claim.UID),
-	})
+	fips, err := ownedFabricIPs(ctx, client, claim)
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("list FabricIPs of PortClaim %s/%s: %w", claim.Namespace, claim.Name, err)
+		return nil, nil, false, err
 	}
-	if len(list.Items) == 0 {
-		ips, mac, err := createClaimFabricIPs(ctx, client, pools, node, podNS, podName, podUID, claim)
+	if len(fips) == 0 {
+		mac := genMAC()
+		if s := cmp.Or(claim.Status.MAC, claim.Spec.MAC); s != "" {
+			if mac, err = net.ParseMAC(s); err != nil {
+				return nil, nil, false, fmt.Errorf("PortClaim %s/%s: MAC %q: %w", claim.Namespace, claim.Name, s, err)
+			}
+		}
+		ips, err := completeClaimFabricIPs(ctx, client, pools, nil, mac, node, podNS, podName, podUID, claim)
+		if err == nil && len(ips) == 0 {
+			err = fmt.Errorf("no pod CIDR to allocate from")
+		}
 		return ips, mac, false, err
 	}
 
-	fips := list.Items
 	mac, err := net.ParseMAC(fips[0].Spec.MAC)
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("FabricIP %s of PortClaim %s/%s has invalid MAC %q: %w", fips[0].Name, claim.Namespace, claim.Name, fips[0].Spec.MAC, err)
@@ -293,11 +300,10 @@ func bindClaimFabricIPs(ctx context.Context, client localclientset.Interface, po
 		}
 		ips = append(ips, ip)
 	}
-	ips = orderByPools(ips, pools)
 
-	// A live holder makes this pod a migration target; the PortClaim controller re-points the FabricIPs at cutover.
-	if fips[0].Spec.Node != "" && fabricHolderLive(ctx, &fips[0], podUID) {
-		return ips, mac, true, nil
+	// A live holder on another node makes this pod a migration target; one on this node hands the address over, as for a VPC Port.
+	if h := &fips[0]; h.Spec.Node != "" && h.Spec.Node != node && fabricHolderLive(ctx, h, podUID) {
+		return orderByPools(ips, pools), mac, true, nil
 	}
 	for i := range fips {
 		f := &fips[i]
@@ -309,26 +315,34 @@ func bindClaimFabricIPs(ctx context.Context, client localclientset.Interface, po
 			return nil, nil, false, fmt.Errorf("take over FabricIP %s of PortClaim %s/%s: %w", f.Name, claim.Namespace, claim.Name, err)
 		}
 	}
-	return ips, mac, false, nil
+	ips, err = completeClaimFabricIPs(ctx, client, pools, ips, mac, node, podNS, podName, podUID, claim)
+	return ips, mac, false, err
 }
 
-// createClaimFabricIPs creates a default-network PortClaim's FabricIPs at its first bind, from the claim's pinned status when it has one.
-func createClaimFabricIPs(ctx context.Context, client localclientset.Interface, pools []string, node, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim) (ips []net.IP, mac net.HardwareAddr, err error) {
-	if s := cmp.Or(claim.Status.MAC, claim.Spec.MAC); s != "" {
-		if mac, err = net.ParseMAC(s); err != nil {
-			return nil, nil, fmt.Errorf("PortClaim %s/%s: MAC %q: %w", claim.Namespace, claim.Name, s, err)
-		}
-	} else {
-		mac = genMAC()
+// ownedFabricIPs lists the FabricIPs whose claimRef is the claim.
+func ownedFabricIPs(ctx context.Context, client localclientset.Interface, claim *sdnv1alpha1.PortClaim) ([]localv1alpha1.FabricIP, error) {
+	list, err := client.LocalV1alpha1().FabricIPs().List(ctx, metav1.ListOptions{
+		LabelSelector: localv1alpha1.LabelFabricClaimUID + "=" + string(claim.UID),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list FabricIPs of PortClaim %s/%s: %w", claim.Namespace, claim.Name, err)
 	}
+	return slices.DeleteFunc(list.Items, func(f localv1alpha1.FabricIP) bool {
+		return f.Spec.ClaimRef == nil || f.Spec.ClaimRef.UID != string(claim.UID)
+	}), nil
+}
+
+// completeClaimFabricIPs creates the claim's FabricIP for each pool family it lacks, taking the claim's pinned address of that family when it has one.
+func completeClaimFabricIPs(ctx context.Context, client localclientset.Interface, pools []string, have []net.IP, mac net.HardwareAddr, node, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim) (ips []net.IP, err error) {
 	newFIP := func(addr net.IP) *localv1alpha1.FabricIP {
 		return claimFabricIP(addr, mac, claim, node, podNS, podName, podUID)
 	}
+	var created []net.IP
 	defer func() {
 		if err != nil {
 			cctx, ccancel := cleanupContext(ctx)
 			defer ccancel()
-			for _, ip := range ips {
+			for _, ip := range created {
 				_ = client.LocalV1alpha1().FabricIPs().Delete(cctx, localv1alpha1.FabricIPName(ip.String()), metav1.DeleteOptions{})
 			}
 		}
@@ -338,45 +352,55 @@ func createClaimFabricIPs(ctx context.Context, client localclientset.Interface, 
 	if len(pinned) == 0 && claim.Status.IP != "" {
 		pinned = []string{claim.Status.IP}
 	}
+	pinnedOf := map[bool]net.IP{}
 	for _, s := range pinned {
 		ip := net.ParseIP(s)
 		if ip == nil {
-			return ips, nil, fmt.Errorf("PortClaim %s/%s: pinned address %q is not an IP", claim.Namespace, claim.Name, s)
+			return nil, fmt.Errorf("PortClaim %s/%s: pinned address %q is not an IP", claim.Namespace, claim.Name, s)
 		}
-		_, err := client.LocalV1alpha1().FabricIPs().Create(ctx, newFIP(ip), metav1.CreateOptions{})
-		if apierrors.IsAlreadyExists(err) {
-			return ips, nil, fmt.Errorf("PortClaim %s/%s: address %s is held by another pod", claim.Namespace, claim.Name, s)
-		}
-		if err != nil {
-			return ips, nil, fmt.Errorf("claim fabric IP %s: %w", s, err)
-		}
-		ips = append(ips, ip)
+		pinnedOf[isV6(ip)] = ip
 	}
-	if len(pinned) > 0 {
-		return orderByPools(ips, pools), mac, nil
+	hasFamily := func(v6 bool) bool {
+		return slices.ContainsFunc(have, func(ip net.IP) bool { return isV6(ip) == v6 }) ||
+			slices.ContainsFunc(created, func(ip net.IP) bool { return isV6(ip) == v6 })
 	}
-
+	allocated := false
 	for _, cidr := range pools {
+		v6, err := cidrIsV6(cidr)
+		if err != nil {
+			return nil, err
+		}
+		if hasFamily(v6) {
+			continue
+		}
+		if ip := pinnedOf[v6]; ip != nil {
+			_, err := client.LocalV1alpha1().FabricIPs().Create(ctx, newFIP(ip), metav1.CreateOptions{})
+			if apierrors.IsAlreadyExists(err) {
+				return nil, fmt.Errorf("PortClaim %s/%s: address %s is held by another pod", claim.Namespace, claim.Name, ip)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("claim fabric IP %s: %w", ip, err)
+			}
+			created = append(created, ip)
+			continue
+		}
 		ip, err := claimOne(ctx, client, cidr, string(claim.UID), newFIP)
 		if err != nil {
-			return ips, nil, err
+			return nil, err
 		}
-		ips = append(ips, ip)
+		created, allocated = append(created, ip), true
 	}
-	if len(ips) == 0 {
-		return nil, nil, fmt.Errorf("no pod CIDR to allocate from")
+	if allocated {
+		// Two pods binding the claim at once each walk to an address; the one that finds more than its own backs off.
+		owned, err := ownedFabricIPs(ctx, client, claim)
+		if err != nil {
+			return nil, err
+		}
+		if len(owned) != len(have)+len(created) {
+			return nil, fmt.Errorf("PortClaim %s/%s: another pod bound the claim at the same time; retrying", claim.Namespace, claim.Name)
+		}
 	}
-	// Two pods binding the claim at once each walk to an address; the one that finds more than its own backs off.
-	list, err := client.LocalV1alpha1().FabricIPs().List(ctx, metav1.ListOptions{
-		LabelSelector: localv1alpha1.LabelFabricClaimUID + "=" + string(claim.UID),
-	})
-	if err != nil {
-		return ips, nil, fmt.Errorf("list FabricIPs of PortClaim %s/%s: %w", claim.Namespace, claim.Name, err)
-	}
-	if len(list.Items) != len(ips) {
-		return ips, nil, fmt.Errorf("PortClaim %s/%s: another pod bound the claim at the same time; retrying", claim.Namespace, claim.Name)
-	}
-	return ips, mac, nil
+	return orderByPools(append(slices.Clone(have), created...), pools), nil
 }
 
 // fabricHolderLive reports whether the FabricIP's recorded pod, if not selfUID, still runs; unreadable counts as running.
