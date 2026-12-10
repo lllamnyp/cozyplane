@@ -85,6 +85,7 @@ maps and one program.
 | `networks` | LPM trie | {scope net, CIDR} → dst net id | agent (VPCs + VPCPeerings) |
 | `ports` | hash | veth ifindex → network id (bit 31 = gateway leg) | plugin (per pod) |
 | `locals` | hash | {net id, pod IP} → {veth ifindex, pod MAC} | plugin (per pod) |
+| `veth_macs` | hash | host veth ifindex → that veth's own MAC (the ARP answer for `169.254.1.1`) | plugin (per pod); agent at startup |
 | `peers` | hash | {src net id, dst net id} → 1 | agent (VPCPeerings) |
 | `gateways` | hash | net id → {gateway .1 IP, node IP (0=local)} | agent (gateway Ports) |
 | `bridges` | hash | fabric IP → {net id, VPC IP} | plugin (per VPC pod) |
@@ -169,7 +170,10 @@ short-lived CNI plugin.
 
 **`cozyplane_from_pod`** — the egress hook. Attached at the **ingress of every
 pod's host-side veth** (a pod's egress) and at the **egress of the node uplink**
-(host-originated traffic). For each IPv4 packet:
+(host-originated traffic). A non-IP frame is an ARP request for the pod's
+gateway `169.254.1.1` or goes to the kernel: the request is answered in place
+with the host veth's MAC (`veth_macs`) and sent back out the veth, so no pod
+depends on the kernel's proxy ARP. For each IPv4 packet:
 
 1. exempt traffic to the link-local gateway `169.254.1.1` (replies to bridged
    node→pod traffic; the host stack/conntrack handles them);
@@ -217,7 +221,21 @@ Gateway plumbing only; everything else passes through untouched:
    (the mark itself doesn't survive encapsulation; the VNI bit does);
 2. an off-net destination arriving on a VPC's VNI is tenant→outside traffic
    for a gateway hosted on **this** node: the kernel has no route for it, so
-   redirect it into the gateway's VPC leg (through the gateway's `to_pod`).
+   redirect it into the gateway's VPC leg (through the gateway's `to_pod`);
+3. on the default VNI, a local default-network pod is delivered by redirect
+   into its veth when `params[CFG_NET0_DIRECT]` is set, i.e. when no
+   kube-proxy needs its conntrack to see the packet (see "Trick 2"). With a
+   kube-proxy present it goes to the kernel instead.
+
+**`cozyplane_to_overlay`** — attached at the **egress of the Geneve device**.
+A packet an encap redirect already keyed passes; anything else is the host
+stack's own, routed to a remote default-network pod by the agent's cluster-CIDR
+route on `cozyplane0`: it gets the overlay MAC as destination, a different
+source MAC (the Geneve receive path drops a frame sourced from its own MAC, and
+every node's is the same), and the tunnel key of the pod's node (`remotes`), or
+is dropped when there is none. With the host firewall
+armed, TCP/UDP from a node address goes through `hf_egress` first, as it does on
+the uplink.
 
 The gateway mark is set in exactly two places — `from_pod` at a gateway leg
 (same-node delivery) and `from_overlay` (cross-node) — both in-kernel, so
@@ -254,6 +272,10 @@ ACCEPT, the v6 north-south *reply* toward a default-network pod (the one leg
 `from_overlay` hands to the kernel) was dropped exactly when client and server
 sat on different nodes.
 
+Without a kube-proxy the question does not arise for local pods:
+`from_overlay` delivers default-network traffic to them by redirect, as it does
+VPC traffic.
+
 **The rule is conditional (#10):** the agent installs it per family only when
 that family's `KUBE-FORWARD` chain exists — i.e. exactly when an iptables-mode
 kube-proxy is present, which is also the only world where the drop exists. On a
@@ -271,12 +293,18 @@ an architectural commitment — cozyplane may eventually own Services.)
 ingress → `from_pod` (srcnet 0, dstnet 0, allowed) → `remotes` hit at scope 0
 (B's node) → inner MAC rewritten, tunnel key {vni=1, N2}, redirect to Geneve →
 out the uplink as Geneve/UDP 6081 → N2 receives, kernel decaps (frame addressed
-to N2's Geneve MAC), `from_overlay` sees the default VNI and passes it to the
-kernel → routes to B via B's `/32` → B. Reply retraces it.
+to N2's Geneve MAC), `from_overlay` sees the default VNI and redirects it into
+B's veth (no kube-proxy) or passes it to the kernel, which routes it to B via
+B's `/32` (kube-proxy present) → B. Reply retraces it.
 
-**Node → remote pod:** host stack routes the packet out the uplink → uplink
-egress `from_pod` (srcnet 0 because the uplink isn't in `ports`) → `remotes` hit
-→ encapsulate. This is what makes Service return paths and apiserver→pod work.
+**Node → remote pod:** the agent routes the cluster CIDR (`--cluster-cidr`, each
+family) via `cozyplane0` at the pod MTU (`--mtu`), sourced from the node's
+default-route address (v4) or its InternalIP (v6); the device is NOARP, so the next hop is its own overlay
+MAC. Host stack routes the packet out `cozyplane0` → `to_overlay` → `remotes`
+hit → tunnel key set → Geneve. This is what makes Service return paths and
+apiserver→pod work. Without `--cluster-cidr` the packet leaves by the uplink and
+the uplink egress `from_pod` encapsulates it instead (srcnet 0 because the
+uplink isn't in `ports`).
 
 **Isolation (VPC pod → default pod):** srcnet = the VPC's id; `net_of(networks,
 srcnet, dst)` misses (the default network's addresses aren't in the VPC's scope)
@@ -662,7 +690,8 @@ on-link gateway sends an NS to that gateway's solicited-node **multicast**, whic
 that traffic never leaves the pod↔host-veth link, so the kernel and the host veth
 handle it. The host veth **owns** `fe80::1` (assigned outright, not proxied):
 Linux NDP *proxy* does not answer for link-local targets, so unlike v4's
-`proxy_arp` for `169.254.1.1`, the gateway address is a real address on the veth.
+`169.254.1.1`, which `from_pod` answers ARP for, the gateway address is a real
+address on the veth.
 
 The upshot is v6 gets **intra-VPC and cross-node overlay delivery, isolation, and
 same-family peering** for free — everything that flows through the overlay path,
@@ -761,11 +790,12 @@ retry, and the default-deny check.)
 
 Both paths finish in `setupVeth` → `configurePodIface` (pod side: `/32` address,
 link-local `169.254.1.1` default route) and `configureHostVeth` (host side:
-`proxy_arp`, `/32` route to the pod, attach the classifier, write `ports`).
+`proxy_arp`, `/32` route to the pod, attach the classifier, write `ports` and
+`veth_macs`).
 
 ### CNI DEL
 
-Clear `ports[ifindex]`; delete the pod's `Port`(s) (found by the pod-identifying
+Clear `ports[ifindex]` and `veth_macs[ifindex]`; delete the pod's `Port`(s) (found by the pod-identifying
 labels); release host-local IPAM (no-op for VPC pods); delete the veth (which
 also removes the tc filter).
 
@@ -841,6 +871,36 @@ path. `--masquerade` selects the implementation ([#10](../../issues/10)):
 
 Net effect of the pair: **cozyplane touches netfilter only if the cluster's
 kube-proxy does.**
+
+**Reverse-path filtering** ([#90](../../issues/90)). Without a kube-proxy the
+datapath works under any `rp_filter` value, strict included, and the agent writes
+none. The kernel checks a packet's source against the route back through the
+device it arrived on; for a device with no IPv4 address, which every cozyplane
+device is, even loose mode fails when that route uses another device
+(`__fib_validate_source`: `no_addr` → `last_resort` → `e_rpf`). Three paths
+used to reach that check, and each is closed:
+
+- Default-network traffic from a remote pod to **this node** arrives on
+  `cozyplane0`; the cluster-CIDR route makes the route back use `cozyplane0`.
+- Traffic from a remote pod or a remote **node** to a **local pod** arrives on
+  `cozyplane0` too; `from_overlay` redirects it into the pod's veth, so it never
+  reaches the host stack.
+- A VPC pod's ARP for `169.254.1.1` carries its VPC IP, which no host route
+  reaches; `from_pod` answers it, so the kernel's proxy ARP never validates it.
+
+Every other path passes on its own: a default-network pod's source has its
+`/32` through its veth, and the north-south bridge's reply leaves `from_pod`
+already sourced from the pod's fabric IP, whose `/32` points at the same veth.
+**With an iptables kube-proxy** (its `KUBE-FORWARD` chain present when the
+agent starts, the same check that installs the FORWARD ACCEPTs) the second path
+goes through the kernel, because kube-proxy's conntrack must see replies to the
+connections it DNATed, and they can come from any source (`kubernetes.default`'s
+endpoints are node addresses). A remote pod's source still passes there via the
+cluster-CIDR route, but a remote node's routes back via the uplink, so **the host
+must keep `rp_filter=0` on both `all` and `cozyplane0`** (the kernel applies the
+larger of the two) for node-to-remote-pod traffic. cozyplane writes no `rp_filter` in either mode.
+An nftables kube-proxy is not detected, and kube-proxy must be running before the
+agent starts.
 
 ### Map-ABI upgrades — pinned-map reconcile & local-state rebuild
 

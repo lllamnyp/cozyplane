@@ -178,6 +178,8 @@ struct sg_geneve_opt {
 // kernel forwards it to the local pod. VPC frames are redirected by
 // from_overlay before the kernel routes them, so the MAC is immaterial there.
 #define OVERLAY_DMAC { 0x02, 0xcf, 0xcf, 0xcf, 0xcf, 0xcf }
+// Source MAC of host-routed overlay frames: geneve_rx drops a frame sourced from its own (shared) MAC.
+#define OVERLAY_HOST_MACS { 0x02, 0xcf, 0xcf, 0xcf, 0xcf, 0xcf, 0x02, 0xcf, 0xcf, 0xcf, 0xcf, 0xce }
 
 char __license[] SEC("license") = "GPL";
 
@@ -215,10 +217,9 @@ static __always_inline __u32 v4_of_128(const struct addr128 *a)
 // multicast (ff00::/8). Such traffic — neighbour discovery (NS/NA) to the pod's
 // on-link gateway, router solicitations, etc. — never leaves the pod<->host-veth
 // link, so it bypasses VPC overlay delivery and the isolation check: the kernel
-// and the host veth (which owns the gateway address) handle it, exactly as the
-// kernel handles v4 ARP (which, not being an IP packet, never reaches these
-// hooks at all). Without this, a pod's NS to its gateway's solicited-node
-// multicast looks like off-net VPC egress and the isolation check drops it.
+// and the host veth (which owns the gateway address) handle it. Without this,
+// a pod's NS to its gateway's solicited-node multicast looks like off-net VPC
+// egress and the isolation check drops it.
 static __always_inline int v6_link_scoped(const struct addr128 *a)
 {
 	if (a->b[0] == 0xff) // ff00::/8 multicast
@@ -832,6 +833,7 @@ struct {
                              // policyTypes: Egress — the node's OWN new flows
                              // are default-deny (node->node and node->local-pod
                              // stay exempt; docs/host-firewall.md).
+#define CFG_NET0_DIRECT   12 // 1: from_overlay redirects net-0 traffic to local pods
 
 // bpf-masquerade port range for cluster-egress SNAT (#10): disjoint from the
 // host ephemeral range (32768+) so a reverse lookup can never capture the
@@ -912,6 +914,15 @@ struct {
 	__uint(max_entries, 1);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } float_uplink_mac SEC(".maps");
+
+// veth_macs: host veth ifindex -> its own MAC, the ARP answer for 169.254.1.1.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, __u32);
+	__type(value, struct cozy_mac);
+	__uint(max_entries, 65536);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} veth_macs SEC(".maps");
 
 // float_net: the floating uplink's v4 subnet (base and mask, network order).
 // VESTIGIAL: no program reads it. ext_egress.base/mask carry the same on- vs
@@ -2250,6 +2261,35 @@ static __always_inline int deliver_local(struct __sk_buff *skb, struct endpoint 
 	if (bpf_skb_store_bytes(skb, 0, ep->mac, sizeof(ep->mac), 0) < 0)
 		return TC_ACT_SHOT;
 	return bpf_redirect(ep->ifindex, 0);
+}
+
+// arp_gateway answers a pod's ARP request for 169.254.1.1 with the host veth's MAC.
+static __always_inline int arp_gateway(struct __sk_buff *skb)
+{
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+	struct ethhdr *eth = data;
+	struct arp_eth *a = (void *)(eth + 1);
+	if ((void *)(a + 1) > data_end)
+		return TC_ACT_OK;
+	if (eth->h_proto != bpf_htons(ETH_P_ARP) || a->op != bpf_htons(ARPOP_REQUEST) ||
+	    a->htype != bpf_htons(1) || a->ptype != bpf_htons(ETH_P_IP) ||
+	    a->hlen != 6 || a->plen != 4)
+		return TC_ACT_OK;
+	if (a->tip != bpf_htonl(LINK_LOCAL_GW) || a->sip == 0)
+		return TC_ACT_OK;
+	__u32 ifindex = skb->ifindex;
+	struct cozy_mac *hm = bpf_map_lookup_elem(&veth_macs, &ifindex);
+	if (!hm)
+		return TC_ACT_OK;
+	__builtin_memcpy(eth->h_dest, a->sha, 6);
+	__builtin_memcpy(eth->h_source, hm->addr, 6);
+	__builtin_memcpy(a->tha, a->sha, 6);
+	__builtin_memcpy(a->sha, hm->addr, 6);
+	a->op = bpf_htons(ARPOP_REPLY);
+	a->tip = a->sip;
+	a->sip = bpf_htonl(LINK_LOCAL_GW);
+	return bpf_redirect(ifindex, 0);
 }
 
 // encap sets the Geneve tunnel key and redirects to the Geneve device. tunnel_id
@@ -5236,7 +5276,7 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 {
 	struct pkt p;
 	if (parse_ip(skb, &p) < 0)
-		return TC_ACT_OK;
+		return arp_gateway(skb);
 
 	__u32 ifindex = skb->ifindex;
 	__u32 srcnet = 0, is_gw = 0;
@@ -5857,12 +5897,7 @@ int cozyplane_from_overlay(struct __sk_buff *skb)
 			bpf_tail_call(skb, &lb_prog, 1);
 			return TC_ACT_SHOT; // slot unpopulated: no correct delivery exists
 		}
-		// Default network. A cross-node north-south packet to a local VPC pod's
-		// fabric IP (either family; the bridges map is 128-bit) is delivered to
-		// its veth here (to_pod does the DNAT), bypassing the kernel FORWARD
-		// chain; everything else — including the north-south *reply* toward a
-		// default-network pod — is handed to the kernel, which is why
-		// EnsureForwardRules must ACCEPT overlay traffic in both families.
+		// Default network: a local VPC pod's fabric IP goes to its veth (to_pod DNATs).
 		struct bridge_ep *be = bridge_of(p.dst);
 		if (be) {
 			struct endpoint *l = local_of(be->net, be->vpc_ip);
@@ -5870,6 +5905,12 @@ int cozyplane_from_overlay(struct __sk_buff *skb)
 				skb->mark |= NS_MARK; // pod-originated north-south -> subject to SG
 				return deliver_local(skb, l);
 			}
+		}
+		// A local default-network pod, unless a kube-proxy needs the kernel path.
+		if (cfg(CFG_NET0_DIRECT)) {
+			struct endpoint *l0 = local_of(0, p.dst);
+			if (l0)
+				return deliver_local(skb, l0);
 		}
 		// Handed to the kernel. Cross-node pod→node (the node_remotes
 		// encap) exits here — if it is addressed to this node itself, the
@@ -5977,6 +6018,36 @@ int cozyplane_from_overlay(struct __sk_buff *skb)
 	if (tgt)
 		return encap(skb, vni, *tgt, 0);
 
+	return TC_ACT_OK;
+}
+
+// cozyplane_to_overlay keys host-routed packets for remote default-network pods (Geneve egress).
+SEC("tc")
+int cozyplane_to_overlay(struct __sk_buff *skb)
+{
+	struct bpf_tunnel_key tk;
+	if (bpf_skb_get_tunnel_key(skb, &tk, sizeof(tk), 0) == 0)
+		return TC_ACT_OK; // keyed by an encap redirect already
+
+	struct pkt p;
+	if (parse_ip(skb, &p) < 0)
+		return TC_ACT_SHOT;
+	__u32 *node_ip = remote_of(0, p.dst);
+	if (!node_ip)
+		return TC_ACT_SHOT;
+	__u8 macs[12] = OVERLAY_HOST_MACS;
+	if (bpf_skb_store_bytes(skb, 0, macs, sizeof(macs), 0) < 0)
+		return TC_ACT_SHOT;
+	// The host firewall's egress program does the encap itself on admit.
+	if (HF_ARMED() && (p.proto == IPPROTO_TCP || p.proto == IPPROTO_UDP) &&
+	    bpf_map_lookup_elem(&hf_self, &p.src))
+		bpf_tail_call(skb, &lb_prog, 3);
+
+	struct bpf_tunnel_key key = {};
+	key.tunnel_id = cfg(CFG_VNI);
+	key.remote_ipv4 = *node_ip;
+	if (bpf_skb_set_tunnel_key(skb, &key, sizeof(key), BPF_F_ZERO_CSUM_TX) < 0)
+		return TC_ACT_SHOT;
 	return TC_ACT_OK;
 }
 

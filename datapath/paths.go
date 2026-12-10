@@ -80,6 +80,8 @@ const (
 	// cfgHFEgEnabled arms host-firewall EGRESS: the node's own new flows are
 	// default-deny (node→node and node→local-pod stay exempt).
 	cfgHFEgEnabled = uint32(10)
+	// cfgNet0Direct is 1 when from_overlay redirects default-network traffic to local pods.
+	cfgNet0Direct = uint32(12)
 )
 
 // ResolverPort is the port the split-horizon resolver binds on the node

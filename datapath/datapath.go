@@ -164,6 +164,10 @@ func (m *Manager) EnsureGeneve(port uint16) error {
 	if err := netlink.LinkSetHardwareAddr(link, OverlayMAC); err != nil {
 		return fmt.Errorf("set geneve MAC: %w", err)
 	}
+	// NOARP: host-routed packets take OverlayMAC as their next hop unresolved.
+	if err := netlink.LinkSetARPOff(link); err != nil {
+		return fmt.Errorf("set geneve noarp: %w", err)
+	}
 	if err := netlink.LinkSetUp(link); err != nil {
 		return fmt.Errorf("set geneve up: %w", err)
 	}
@@ -175,10 +179,6 @@ func (m *Manager) EnsureGeneve(port uint16) error {
 	if err := m.objs.Params.Put(cfgGenevePort, uint32(port)); err != nil {
 		return fmt.Errorf("set geneve port: %w", err)
 	}
-
-	// Decapsulated traffic arrives on the Geneve device from a tunnel whose
-	// outer source is a remote node; reverse-path filtering would drop it.
-	_ = WriteProcSys(fmt.Sprintf("net/ipv4/conf/%s/rp_filter", GeneveDevice), "0")
 
 	return nil
 }

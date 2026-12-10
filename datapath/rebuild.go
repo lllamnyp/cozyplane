@@ -251,6 +251,10 @@ func (m *Manager) RebuildLocalState() (RebuildStats, error) {
 			stats.Healed++
 		}
 
+		if err := SetVethMAC(idx, l.Attrs().HardwareAddr); err != nil {
+			errs = append(errs, fmt.Errorf("record %s MAC: %w", name, err))
+		}
+
 		if err := ReattachIngress(idx, m.objs.CozyplaneFromPod); err != nil {
 			errs = append(errs, fmt.Errorf("reattach %s ingress: %w", name, err))
 			continue
@@ -271,7 +275,7 @@ func (m *Manager) RebuildLocalState() (RebuildStats, error) {
 	return stats, errors.Join(errs...)
 }
 
-// pruneStaleLocalState removes ports/locals/bridges entries whose veth died
+// pruneStaleLocalState removes ports/locals/veth_macs/bridges entries whose veth died
 // without a CNI DEL (unclean pod death: the netns vanished, nothing cleaned
 // the maps). A stale locals entry is not just a leak — if its VPC IP is later
 // reallocated to a pod on another node, the dead local entry shadows the
@@ -329,6 +333,30 @@ func pruneStaleLocalState() (int, error) {
 	}
 	for _, k := range stalePorts {
 		if err := pm.Delete(&k); err == nil {
+			pruned++
+		}
+	}
+
+	// veth_macs: live iff the ifindex is still a cozyplane veth.
+	vm, err := ebpf.LoadPinnedMap(filepath.Join(PinRoot, "veth_macs"), nil)
+	if err != nil {
+		return pruned, fmt.Errorf("open pinned veth_macs map: %w", err)
+	}
+	defer vm.Close()
+	var vk uint32
+	var vv overlayCozyMac
+	var staleMACs []uint32
+	it = vm.Iterate()
+	for it.Next(&vk, &vv) {
+		if cozyVethByIndex(int(vk)) == nil {
+			staleMACs = append(staleMACs, vk)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return pruned, fmt.Errorf("iterate veth_macs: %w", err)
+	}
+	for _, k := range staleMACs {
+		if err := vm.Delete(&k); err == nil {
 			pruned++
 		}
 	}
