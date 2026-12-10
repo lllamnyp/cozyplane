@@ -129,7 +129,7 @@ func TestLeavesPodlessClaimAlone(t *testing.T) {
 
 func TestLeavesPortClaimAddressAlone(t *testing.T) {
 	fip := claim("10.244.0.10", "ns", "dead", "uid-3")
-	fip.Labels = map[string]string{localv1alpha1.LabelFabricClaimUID: "claim-uid"}
+	fip.Spec.ClaimRef = &localv1alpha1.PortClaimRef{Namespace: "ns", Name: "vm1", UID: "claim-uid"}
 	r := &FabricIPReconciler{Client: fake.NewClientBuilder().WithScheme(gcScheme(t)).WithObjects(fip).Build()}
 	reconcileClaim(t, r, fip.Name)
 	if gone(t, r, fip.Name) {

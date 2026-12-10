@@ -87,20 +87,24 @@ func (r *PortClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list fabricips of portclaim %s: %w", req, err)
 	}
+	fips.Items = slices.DeleteFunc(fips.Items, func(f localv1alpha1.FabricIP) bool {
+		ref := f.Spec.ClaimRef
+		return ref == nil || ref.Namespace != req.Namespace || ref.Name != req.Name
+	})
 
 	if claim == nil || !claim.DeletionTimestamp.IsZero() {
-		return r.release(ctx, claim, ports.Items, fips.Items)
+		return r.release(ctx, req, claim, ports.Items, fips.Items)
 	}
 
 	// FabricIPs of an earlier claim with the same name outlived it.
 	var own []localv1alpha1.FabricIP
 	for i := range fips.Items {
 		f := &fips.Items[i]
-		if f.Labels[localv1alpha1.LabelFabricClaimUID] == string(claim.UID) {
+		if f.Spec.ClaimRef.UID == string(claim.UID) {
 			own = append(own, *f)
 			continue
 		}
-		if err := r.releaseFabricIP(ctx, f, "fabric IP of a deleted portclaim"); err != nil {
+		if err := r.releaseFabricIP(ctx, f, nil, "fabric IP of a deleted portclaim"); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -164,13 +168,11 @@ func (r *PortClaimReconciler) reconcileDefault(ctx context.Context, claim *sdnv1
 		return ctrl.Result{}, fmt.Errorf("list pods of portclaim %s/%s: %w", claim.Namespace, claim.Name, err)
 	}
 	live := livePods(pods.Items)
-	if len(own) == 0 {
-		repaired, err := r.repairFabricIPs(ctx, claim, live)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		own = repaired
+	repaired, err := r.repairFabricIPs(ctx, claim, own, live)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
+	own = append(own, repaired...)
 
 	var holder *corev1.Pod
 	if len(own) > 0 {
@@ -190,9 +192,13 @@ func (r *PortClaimReconciler) reconcileDefault(ctx context.Context, claim *sdnv1
 }
 
 // repairFabricIPs takes back into the claim the records the agent re-created, as ordinary FabricIPs, for a pinned address its live pod still holds.
-func (r *PortClaimReconciler) repairFabricIPs(ctx context.Context, claim *sdnv1alpha1.PortClaim, live []*corev1.Pod) ([]localv1alpha1.FabricIP, error) {
+func (r *PortClaimReconciler) repairFabricIPs(ctx context.Context, claim *sdnv1alpha1.PortClaim, own []localv1alpha1.FabricIP, live []*corev1.Pod) ([]localv1alpha1.FabricIP, error) {
 	if len(claim.Status.IPs) == 0 || claim.Status.MAC == "" {
 		return nil, nil
+	}
+	owned := map[string]bool{}
+	for i := range own {
+		owned[own[i].Name] = true
 	}
 	holders := map[string]bool{}
 	for _, p := range live {
@@ -200,6 +206,9 @@ func (r *PortClaimReconciler) repairFabricIPs(ctx context.Context, claim *sdnv1a
 	}
 	var repaired []localv1alpha1.FabricIP
 	for _, addr := range claim.Status.IPs {
+		if owned[localv1alpha1.FabricIPName(addr)] {
+			continue
+		}
 		f := &localv1alpha1.FabricIP{}
 		if err := r.Get(ctx, types.NamespacedName{Name: localv1alpha1.FabricIPName(addr)}, f); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -207,7 +216,7 @@ func (r *PortClaimReconciler) repairFabricIPs(ctx context.Context, claim *sdnv1a
 			}
 			return nil, fmt.Errorf("get fabricip of %s: %w", addr, err)
 		}
-		if f.Labels[localv1alpha1.LabelFabricClaimUID] != "" || !holders[f.Spec.PodUID] {
+		if f.Spec.ClaimRef != nil || !holders[f.Spec.PodUID] {
 			continue
 		}
 		delete(f.Labels, localv1alpha1.LabelFabricPodUID)
@@ -220,6 +229,7 @@ func (r *PortClaimReconciler) repairFabricIPs(ctx context.Context, claim *sdnv1a
 		f.Labels[localv1alpha1.LabelFabricClaimName] = claim.Name
 		f.Labels[localv1alpha1.LabelFabricClaimUID] = string(claim.UID)
 		f.Spec.MAC = claim.Status.MAC
+		f.Spec.ClaimRef = &localv1alpha1.PortClaimRef{Namespace: claim.Namespace, Name: claim.Name, UID: string(claim.UID)}
 		if err := r.Update(ctx, f); err != nil {
 			return nil, fmt.Errorf("repair fabricip %s: %w", f.Name, err)
 		}
@@ -232,6 +242,11 @@ func (r *PortClaimReconciler) repairFabricIPs(ctx context.Context, claim *sdnv1a
 // bindFabricIPs points a default-network claim's FabricIPs at its active pod or detaches them, and returns the pod holding them.
 func (r *PortClaimReconciler) bindFabricIPs(ctx context.Context, own []localv1alpha1.FabricIP, live []*corev1.Pod) (*corev1.Pod, error) {
 	active := activePod(live, own[0].Spec.Node)
+	for _, p := range live {
+		if string(p.UID) == own[0].Spec.PodUID && p.Spec.NodeName == own[0].Spec.Node {
+			active = p // of two pods on the node, the one that took the address last keeps it
+		}
+	}
 	for i := range own {
 		f := &own[i]
 		switch {
@@ -281,15 +296,28 @@ func fabricAddrs(fips []localv1alpha1.FabricIP, holder *corev1.Pod) []string {
 }
 
 // release deletes a gone or terminating claim's Ports and releases its FabricIPs, then drops its finalizer.
-func (r *PortClaimReconciler) release(ctx context.Context, claim *sdnv1alpha1.PortClaim, ports []sdnv1alpha1.Port, fips []localv1alpha1.FabricIP) (ctrl.Result, error) {
+func (r *PortClaimReconciler) release(ctx context.Context, req ctrl.Request, claim *sdnv1alpha1.PortClaim, ports []sdnv1alpha1.Port, fips []localv1alpha1.FabricIP) (ctrl.Result, error) {
 	for i := range ports {
 		if err := r.deletePort(ctx, &ports[i], "portclaim deleted"); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-	for i := range fips {
-		if err := r.releaseFabricIP(ctx, &fips[i], "portclaim deleted"); err != nil {
-			return ctrl.Result{}, err
+	if len(fips) > 0 {
+		var pods corev1.PodList
+		if err := r.List(ctx, &pods, client.InNamespace(req.Namespace),
+			client.MatchingFields{PodPortClaimIndex: req.Name}); err != nil {
+			return ctrl.Result{}, fmt.Errorf("list pods of portclaim %s: %w", req, err)
+		}
+		live := livePods(pods.Items)
+		if len(live) > 1 {
+			// A migration's two pods share the address; an ordinary FabricIP can name only one, so wait for the other to end.
+			log.FromContext(ctx).Info("holding the portclaim's addresses until one pod holds them", "portclaim", req, "pods", len(live))
+			return ctrl.Result{}, nil
+		}
+		for i := range fips {
+			if err := r.releaseFabricIP(ctx, &fips[i], live, "portclaim deleted"); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 	}
 	if claim == nil || len(ports) > 0 || len(fips) > 0 || !slices.Contains(claim.Finalizers, sdnv1alpha1.FinalizerPortClaim) {
@@ -305,14 +333,29 @@ func (r *PortClaimReconciler) release(ctx context.Context, claim *sdnv1alpha1.Po
 	return ctrl.Result{}, nil
 }
 
-// releaseFabricIP hands a claimed FabricIP to the pod still holding it, as that pod's ordinary claim, or deletes it.
-func (r *PortClaimReconciler) releaseFabricIP(ctx context.Context, f *localv1alpha1.FabricIP, why string) error {
+// appendNewFamilies adds to pinned each address of a family pinned does not have yet.
+func appendNewFamilies(pinned, addrs []string) []string {
+	is4 := func(s string) bool { a, err := netip.ParseAddr(s); return err == nil && a.Is4() }
+	out := slices.Clone(pinned)
+	for _, a := range addrs {
+		if !slices.ContainsFunc(out, func(p string) bool { return is4(p) == is4(a) }) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// releaseFabricIP hands an attached claimed FabricIP to its recorded pod, else the claim's only live pod, as that pod's own; otherwise it deletes it.
+func (r *PortClaimReconciler) releaseFabricIP(ctx context.Context, f *localv1alpha1.FabricIP, live []*corev1.Pod, why string) error {
 	if !f.DeletionTimestamp.IsZero() {
 		return nil
 	}
 	holder, err := r.fabricHolder(ctx, f)
 	if err != nil {
 		return err
+	}
+	if holder == nil && len(live) == 1 && f.Spec.Node != "" {
+		holder = live[0]
 	}
 	if holder == nil {
 		if err := r.Delete(ctx, f); err != nil && !apierrors.IsNotFound(err) {
@@ -327,7 +370,8 @@ func (r *PortClaimReconciler) releaseFabricIP(ctx context.Context, f *localv1alp
 	f.Labels[localv1alpha1.LabelFabricPodUID] = string(holder.UID)
 	f.Labels[localv1alpha1.LabelFabricPodNamespace] = holder.Namespace
 	f.Labels[localv1alpha1.LabelFabricNode] = holder.Spec.NodeName
-	f.Spec.MAC = ""
+	f.Spec.MAC, f.Spec.ClaimRef = "", nil
+	f.Spec.Node, f.Spec.PodNamespace, f.Spec.PodName, f.Spec.PodUID = holder.Spec.NodeName, holder.Namespace, holder.Name, string(holder.UID)
 	if err := r.Update(ctx, f); err != nil {
 		return fmt.Errorf("release fabricip %s to its pod: %w", f.Name, err)
 	}
@@ -495,10 +539,11 @@ func activePod(live []*corev1.Pod, node string) *corev1.Pod {
 func (r *PortClaimReconciler) updateStatus(ctx context.Context, claim *sdnv1alpha1.PortClaim, ident *claimIdentity, holder *corev1.Pod) error {
 	status := *claim.Status.DeepCopy()
 	if ident != nil && len(ident.ips) > 0 {
-		if len(status.IPs) == 0 {
-			status.IP, status.IPs = ident.ips[0], ident.ips
+		if len(status.IPs) == 0 && status.IP != "" {
+			status.IPs = []string{status.IP}
 		}
-		status.MAC = ident.mac
+		status.IPs = appendNewFamilies(status.IPs, ident.ips)
+		status.IP, status.MAC = status.IPs[0], ident.mac
 	}
 	cond := metav1.Condition{Type: sdnv1alpha1.PortClaimConditionBound, Status: metav1.ConditionTrue,
 		Reason: "PodBound", Message: "a live pod holds the claim's address", ObservedGeneration: claim.Generation}
@@ -565,11 +610,11 @@ func mapPortToClaim(_ context.Context, obj client.Object) []ctrl.Request {
 
 // mapFabricIPToClaim enqueues the claim a FabricIP belongs to.
 func mapFabricIPToClaim(_ context.Context, obj client.Object) []ctrl.Request {
-	l := obj.GetLabels()
-	if l[localv1alpha1.LabelFabricClaimName] == "" {
+	f, ok := obj.(*localv1alpha1.FabricIP)
+	if !ok || f.Spec.ClaimRef == nil {
 		return nil
 	}
-	return []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: l[localv1alpha1.LabelFabricClaimNamespace], Name: l[localv1alpha1.LabelFabricClaimName]}}}
+	return []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: f.Spec.ClaimRef.Namespace, Name: f.Spec.ClaimRef.Name}}}
 }
 
 // mapPodToClaim enqueues the claim a pod's annotation names, or the claim of the Port an ending pre-claim pod holds.

@@ -61,7 +61,7 @@ func (r *FabricIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil
 	}
 	// A PortClaim's address outlives its pods; the PortClaim controller releases it.
-	if fip.Labels[localv1alpha1.LabelFabricClaimUID] != "" {
+	if fip.Spec.ClaimRef != nil {
 		return ctrl.Result{}, nil
 	}
 	// A claim with no pod recorded is not ours to judge (hand-made, or a future
