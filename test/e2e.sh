@@ -2016,10 +2016,19 @@ check "a restarted pod gets the same addresses and MAC" "$D_IPS/$D_MAC" \
 for _ in $(seq 1 20); do [ "$(cliget "$D_IP")" = "dC" ] && break; sleep 1; done
 check "cli -> $D_IP reaches dC" "dC" cliget "$D_IP"
 
+# A second pod on the holder's node (a rolling update with surge) takes the address; the first keeps running.
+claimpod pcdef dD "$W" vm1
+$K -n pcdef wait --for=condition=Ready pod/dD --timeout=120s >/dev/null
+for _ in $(seq 1 20); do [ "$(cliget "$D_IP")" = "dD" ] && break; sleep 1; done
+check "a second pod on the holder's node takes $D_IP" "dD" cliget "$D_IP"
 $K -n pcdef delete pod dC --wait=true >/dev/null
+check "the old pod's exit leaves $D_IP with dD" "dD" cliget "$D_IP"
+
+$K -n pcdef delete pod dD --wait=true >/dev/null
 $K -n pcdef delete portclaim vm1 --wait=true --timeout=60s >/dev/null
-check "deleting the PortClaim frees its addresses" "" \
-  $K get fabricips -l local.sdn.cozystack.io/claim-namespace=pcdef -o name
+# By address, not label: a record handed to a pod would also lose the claim's labels.
+D_LEFT=$($K get fabricips -o jsonpath='{range .items[*]}{.spec.address}{"\n"}{end}' | grep -Fx -f <(tr ',' '\n' <<<"${D_IPS%,}"))
+check "deleting the PortClaim frees its addresses" "" echo "$D_LEFT"
 $K delete ns pcdef --wait=false >/dev/null 2>&1
 
 phase "revocation"

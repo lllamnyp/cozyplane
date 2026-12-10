@@ -202,7 +202,9 @@ Port per launcher pod, so its identity does not survive a restart or a migration
 
 A claim without `spec.vpcRef` keeps a **default-network** identity: one fabric
 address per family of the cluster pool (`status.ips`; `status.ip` is the first)
-and a MAC. `spec.ip` is refused on such a claim, since the address comes from
+and a MAC. `status.ips` only grows: a pinned address never changes, and a family
+is appended when the claim first holds an address of it, so a reconcile that
+lands between the CNI's v4 and v6 creates does not pin a single-stack identity. `spec.ip` is refused on such a claim, since the address comes from
 the cluster pool; `spec.mac` works as for a VPC claim. A pod binds it with the
 same annotation and must not name a VPC. KubeVirt's bridge binding hands the guest
 the pod's address over DHCP and the pod interface's MAC, so pinning both is
@@ -212,7 +214,8 @@ all a default-network VM needs.
 
 | field | on a claimed FabricIP |
 |---|---|
-| `local.sdn.cozystack.io/claim-namespace`, `claim-name`, `claim-uid` labels | the claim, as on a claimed Port |
+| `spec.claimRef` (`namespace`, `name`, `uid`) | the owning claim; every ownership decision reads this |
+| `local.sdn.cozystack.io/claim-namespace`, `claim-name`, `claim-uid` labels | selection only: list a claim's addresses |
 | `spec.mac` | the pinned MAC |
 | `spec.node` | the node the address is delivered to; empty while detached |
 | `spec.podNamespace`, `podName`, `podUID` | the pod holding it |
@@ -228,15 +231,23 @@ checked for uniqueness here: every default-network pod sits on its own
 point-to-point veth, so two equal MACs never share a link.
 
 **Later pod.** Same addresses, same MAC. The pod takes the FabricIPs over when
-they are detached or their recorded pod is gone or finished. Otherwise it is a
-**migration target** and stages: its interface is configured, but its node gets
-no host route and no `locals` entry for the address, so the node keeps sending
-it to the active node through `remotes`.
+they are detached, their recorded pod is gone or finished, or that pod runs on
+the same node (as for a VPC Port: the newest pod on a node gets the address,
+which is what a rolling update with surge needs). Otherwise it is a **migration
+target** and stages: its interface is configured, but its node gets no host
+route and no `locals` entry for the address, so the node keeps sending it to the
+active node through `remotes`. A pod that takes the FabricIPs over also creates
+any family of the pool the claim lacks, at the claim's pinned address of that
+family if it has one, so a lost record does not shrink the identity.
 
 **Cutover.** The same two triggers as for a Port, acting on the claim's
 FabricIPs: the target agent's listener patches their `spec.node` to its own node
 when the guest announces itself, and the PortClaim controller keeps them on the
-live pod of their node, else the only live pod. Every agent follows `spec.node`:
+live pod of their node (the recorded one, if two run there), else the only live
+pod. Only a gratuitous ARP (target address equal to the sender's) or an
+unsolicited NA counts as an announcement, for a Port too: a staged pod resolving
+a neighbour sends ARP from the same address and MAC, and must not take the
+address. Every agent follows `spec.node`:
 the active node routes the address to the pod's veth (host route and `locals`,
 from the veth's alias record), and every other node removes any local route for
 it and sends it to the active node. The former source needs no `migrate_fwd`
@@ -249,14 +260,18 @@ agent's FabricIP repair pass counts a claim's second pod as expected, not as a
 double allocation.
 
 **Lifecycle.** With no live pod the FabricIPs are detached: agents drop their
-routes, and the addresses stay reserved. Deleting the claim releases them: a
-FabricIP whose recorded pod still runs becomes that pod's ordinary claim (the
-claim labels go, the `pod-uid` label comes back), so the address stays reserved
-until the pod ends and the FabricIP GC reaps it; any other is deleted. FabricIPs
+routes, and the addresses stay reserved. Deleting the claim releases them once
+at most one pod naming the claim runs; during a migration it waits, since an
+ordinary FabricIP records one pod. An attached FabricIP then becomes the
+ordinary record of its recorded pod if that still runs, else of the remaining
+pod (the claim reference and labels go, the `pod-uid` label comes back, and its
+node's agent delivers the address locally), so the address stays reserved until
+that pod ends and the FabricIP GC reaps it; any other is deleted. FabricIPs
 of a deleted or earlier claim of the same name are released the same way. The
 agent's repair pass re-creates a missing record as an ordinary FabricIP of the
 pod holding the address; the PortClaim controller takes such a record back into
-the claim when its address is one the claim pinned and its pod names the claim.
+the claim, one address at a time, when its address is one the claim pinned and
+its pod names the claim.
 
 A pod naming a claim depends on the aggregated API for its CNI ADD; an ordinary
 default-network pod still depends on the kube API alone.
