@@ -151,15 +151,8 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Permit forwarding and accept asymmetric/encapsulated return traffic.
-	for path, val := range map[string]string{
-		"net/ipv4/ip_forward":             "1",
-		"net/ipv4/conf/all/rp_filter":     "0",
-		"net/ipv4/conf/default/rp_filter": "0",
-	} {
-		if err := datapath.WriteProcSys(path, val); err != nil {
-			log.Warn("set sysctl", "path", path, "err", err)
-		}
+	if err := datapath.WriteProcSys("net/ipv4/ip_forward", "1"); err != nil {
+		log.Warn("set sysctl", "path", "net/ipv4/ip_forward", "err", err)
 	}
 
 	if err := datapath.EnsureBPFFS(); err != nil {
@@ -179,10 +172,16 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	}
 	// Overlay FORWARD ACCEPTs: installed per family only where kube-proxy's
 	// KUBE-FORWARD chain (whose INVALID drop they counter) exists (#10).
-	if fams, err := datapath.EnsureForwardRules(); err != nil {
+	fams, err := datapath.EnsureForwardRules()
+	if err != nil {
 		return fmt.Errorf("ensure forward rules: %w", err)
-	} else if len(fams) > 0 {
-		log.Info("installed overlay FORWARD ACCEPTs (kube-proxy present)", "families", fams)
+	}
+	// kube-proxy's conntrack must see default-network replies, so it keeps the kernel path.
+	if err := mgr.SetNet0Direct(len(fams) == 0); err != nil {
+		return fmt.Errorf("select default-network delivery: %w", err)
+	}
+	if len(fams) > 0 {
+		log.Info("kube-proxy present: installed overlay FORWARD ACCEPTs; default-network overlay traffic goes through the kernel, which needs rp_filter=0 on "+datapath.GeneveDevice, "families", fams)
 	}
 	// Cluster-egress masquerade (#10): bpf (the default) programs it into the
 	// datapath below once the node IP is known; iptables installs the classic
@@ -324,6 +323,15 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	if nodeV6 != "" {
 		if err := mgr.SetNodeIP6(net.ParseIP(nodeV6)); err != nil {
 			return fmt.Errorf("program node IPv6: %w", err)
+		}
+	}
+	if clusterCIDR != "" {
+		src4, err := datapath.DefaultRouteSrcIP()
+		if err != nil {
+			return fmt.Errorf("determine overlay route source address: %w", err)
+		}
+		if err := mgr.SyncOverlayRoutes(splitCIDRs(clusterCIDR), src4, net.ParseIP(nodeV6), mtu); err != nil {
+			log.Warn("route the cluster CIDR via the overlay device", "err", err)
 		}
 	}
 	if masqMode == "bpf" && clusterCIDR != "" {

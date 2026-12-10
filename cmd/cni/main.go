@@ -1146,7 +1146,6 @@ func configureHostVeth(name string, podIPs []net.IP, netID uint32, podMAC net.Ha
 	sysctls := map[string]string{
 		fmt.Sprintf("net/ipv4/conf/%s/proxy_arp", name):  "1",
 		fmt.Sprintf("net/ipv4/conf/%s/forwarding", name): "1",
-		fmt.Sprintf("net/ipv4/conf/%s/rp_filter", name):  "0",
 	}
 	if hasV6 {
 		// Enable v6 on the host veth so it can own the gateway address below.
@@ -1219,6 +1218,8 @@ func configureHostVeth(name string, podIPs []net.IP, netID uint32, podMAC net.Ha
 	if err := datapath.SetPortNet(idx, netID); err != nil {
 		return err
 	}
+	// Best effort: the agent also records every veth's MAC at startup.
+	_ = datapath.SetVethMAC(idx, hv.Attrs().HardwareAddr)
 	// Record a local endpoint per address (keyed by network id, so overlapping
 	// VPCs stay distinct) for eBPF-redirect delivery through to_pod.
 	for _, podIP := range podIPs {
@@ -1248,6 +1249,7 @@ func cmdDel(args *skel.CmdArgs) error {
 				}
 			}
 			_ = datapath.DelPortNet(hv.Attrs().Index)
+			_ = datapath.DelVethMAC(hv.Attrs().Index)
 			_ = datapath.DetachVeth(hv.Attrs().Index)
 		}
 	}

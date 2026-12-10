@@ -472,6 +472,7 @@ const (
 	overlayMapSvcRev                = "svc_rev"
 	overlayMapSvcVips               = "svc_vips"
 	overlayMapUplinkMac             = "uplink_mac"
+	overlayMapVethMacs              = "veth_macs"
 	overlayMapVpcCounters           = "vpc_counters"
 	overlayMapVpcIngress            = "vpc_ingress"
 	overlayMapVpcNat                = "vpc_nat"
@@ -484,6 +485,7 @@ const (
 	overlayProgCozyplaneLbDsr       = "cozyplane_lb_dsr"
 	overlayProgCozyplaneLbIngress   = "cozyplane_lb_ingress"
 	overlayProgCozyplaneNatReverse  = "cozyplane_nat_reverse"
+	overlayProgCozyplaneToOverlay   = "cozyplane_to_overlay"
 	overlayProgCozyplaneToPod       = "cozyplane_to_pod"
 	overlayProgCozyplaneVpcEgress   = "cozyplane_vpc_egress"
 )
@@ -538,6 +540,7 @@ type overlayProgramSpecs struct {
 	CozyplaneLbDsr       *ebpf.ProgramSpec `ebpf:"cozyplane_lb_dsr"`
 	CozyplaneLbIngress   *ebpf.ProgramSpec `ebpf:"cozyplane_lb_ingress"`
 	CozyplaneNatReverse  *ebpf.ProgramSpec `ebpf:"cozyplane_nat_reverse"`
+	CozyplaneToOverlay   *ebpf.ProgramSpec `ebpf:"cozyplane_to_overlay"`
 	CozyplaneToPod       *ebpf.ProgramSpec `ebpf:"cozyplane_to_pod"`
 	CozyplaneVpcEgress   *ebpf.ProgramSpec `ebpf:"cozyplane_vpc_egress"`
 }
@@ -605,6 +608,7 @@ type overlayMapSpecs struct {
 	SvcRev         *ebpf.MapSpec `ebpf:"svc_rev"`
 	SvcVips        *ebpf.MapSpec `ebpf:"svc_vips"`
 	UplinkMac      *ebpf.MapSpec `ebpf:"uplink_mac"`
+	VethMacs       *ebpf.MapSpec `ebpf:"veth_macs"`
 	VpcCounters    *ebpf.MapSpec `ebpf:"vpc_counters"`
 	VpcIngress     *ebpf.MapSpec `ebpf:"vpc_ingress"`
 	VpcNat         *ebpf.MapSpec `ebpf:"vpc_nat"`
@@ -696,6 +700,7 @@ type overlayMaps struct {
 	SvcRev         *ebpf.Map `ebpf:"svc_rev"`
 	SvcVips        *ebpf.Map `ebpf:"svc_vips"`
 	UplinkMac      *ebpf.Map `ebpf:"uplink_mac"`
+	VethMacs       *ebpf.Map `ebpf:"veth_macs"`
 	VpcCounters    *ebpf.Map `ebpf:"vpc_counters"`
 	VpcIngress     *ebpf.Map `ebpf:"vpc_ingress"`
 	VpcNat         *ebpf.Map `ebpf:"vpc_nat"`
@@ -763,6 +768,7 @@ func (m *overlayMaps) Close() error {
 		m.SvcRev,
 		m.SvcVips,
 		m.UplinkMac,
+		m.VethMacs,
 		m.VpcCounters,
 		m.VpcIngress,
 		m.VpcNat,
@@ -788,6 +794,7 @@ type overlayPrograms struct {
 	CozyplaneLbDsr       *ebpf.Program `ebpf:"cozyplane_lb_dsr"`
 	CozyplaneLbIngress   *ebpf.Program `ebpf:"cozyplane_lb_ingress"`
 	CozyplaneNatReverse  *ebpf.Program `ebpf:"cozyplane_nat_reverse"`
+	CozyplaneToOverlay   *ebpf.Program `ebpf:"cozyplane_to_overlay"`
 	CozyplaneToPod       *ebpf.Program `ebpf:"cozyplane_to_pod"`
 	CozyplaneVpcEgress   *ebpf.Program `ebpf:"cozyplane_vpc_egress"`
 }
@@ -802,6 +809,7 @@ func (p *overlayPrograms) Close() error {
 		p.CozyplaneLbDsr,
 		p.CozyplaneLbIngress,
 		p.CozyplaneNatReverse,
+		p.CozyplaneToOverlay,
 		p.CozyplaneToPod,
 		p.CozyplaneVpcEgress,
 	)
