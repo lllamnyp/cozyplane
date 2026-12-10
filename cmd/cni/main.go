@@ -216,22 +216,27 @@ func cmdAdd(args *skel.CmdArgs) error {
 		return err
 	}
 
-	// Resolve VPC membership from the pod annotations (best-effort: if the API
-	// is unreachable, fall back to the default network).
+	// The pod's annotations choose its network; an unreadable pod fails ADD rather than landing on the default network.
 	vpcAnno, gwAnno, claimName, podLabels, routeTable := "", "", "", "", ""
-	if core, e := coreClient(); e == nil && podNS != "" && podName != "" {
-		if pod, e := core.CoreV1().Pods(podNS).Get(ctx, podName, metav1.GetOptions{}); e == nil {
-			vpcAnno = pod.Annotations[vpcAnnotation]
-			gwAnno = pod.Annotations[gatewayAnnotation]
-			// The pod chooses its route table (docs/vpc-egress.md §2.4).
-			routeTable = pod.Annotations[sdnv1alpha1.AnnotationRouteTable]
-			claimName = pod.Annotations[sdnv1alpha1.AnnotationPortClaim]
-			// Snapshot the pod's labels for SecurityGroup membership: the
-			// controller resolves Port.status.groups from this claim-time copy.
-			if len(pod.Labels) > 0 {
-				if b, e := json.Marshal(pod.Labels); e == nil {
-					podLabels = string(b)
-				}
+	if podNS != "" && podName != "" {
+		core, err := coreClient()
+		if err != nil {
+			return err
+		}
+		pod, err := core.CoreV1().Pods(podNS).Get(ctx, podName, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("read pod %s/%s for its network annotations: %w", podNS, podName, err)
+		}
+		vpcAnno = pod.Annotations[vpcAnnotation]
+		gwAnno = pod.Annotations[gatewayAnnotation]
+		// The pod chooses its route table (docs/vpc-egress.md §2.4).
+		routeTable = pod.Annotations[sdnv1alpha1.AnnotationRouteTable]
+		claimName = pod.Annotations[sdnv1alpha1.AnnotationPortClaim]
+		// Snapshot the pod's labels for SecurityGroup membership: the
+		// controller resolves Port.status.groups from this claim-time copy.
+		if len(pod.Labels) > 0 {
+			if b, e := json.Marshal(pod.Labels); e == nil {
+				podLabels = string(b)
 			}
 		}
 	}
