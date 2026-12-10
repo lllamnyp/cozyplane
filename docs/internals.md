@@ -421,9 +421,9 @@ stay unprovable, and cluster ClusterIPs would be dead ends anyway), and
 non-cluster names forward to the node's own upstreams. The agent publishes
 `dns_ips` from the `kube-system/kube-dns` Service (`--cluster-dns` overrides,
 `--vpc-dns=false` disables); the responder autodetects the cluster domain
-from its own kubelet-written search path — present despite hostNetwork
-because the DaemonSet runs `ClusterFirstWithHostNet` — with `CLUSTER_DOMAIN`
-as the override.
+by asking the `kube-dns` ClusterIP for the PTR record of the `kubernetes`
+Service, once its informers have synced (which waits for the aggregated
+apiserver) and before it binds its sockets; `CLUSTER_DOMAIN` overrides.
 
 ### ServiceVIPs (ClusterIP inside a VPC)
 
@@ -712,6 +712,18 @@ v6 pod's fabric IP (TCP + ICMPv6), including under overlapping v6 CIDRs.
 objects) and node-local config — never on the VPC API or Services. So bootstrap
 is: kube-proxy/Cilium (hostNetwork, no CNI) → cozyplane-agent (brings up the flat
 network, nodes go Ready) → CoreDNS / controller / workloads → VPC API usable.
+
+**Nothing before CoreDNS resolves through the cluster DNS.** CoreDNS needs the
+agent (it is a pod-network pod), and its ClusterIP needs kpr, so a bootstrap
+component that resolved a name through it would wait on itself. The agent and
+kpr DaemonSets run `dnsPolicy: Default`: their resolv.conf is the node's and
+their `/etc/hosts` the kubelet's copy of the node's, so an apiserver hostname
+resolves as it does for the kubelet. The first API call (the agent's own Node,
+the responder's node addresses) retries with backoff instead of exiting, so an
+apiserver that is not yet reachable or resolvable delays startup rather than
+crash-looping it. The responder's one use of the cluster DNS, detecting the
+cluster domain, waits until the aggregated apiserver serves (§3, "VPC DNS
+steering").
 
 ### CNI ADD
 
@@ -1019,6 +1031,7 @@ cmd/apiserver/main.go      aggregated API server entrypoint (scaffolded)
 internal/controller/sdn/   VPCReconciler (VNI assignment), VPCBindingReconciler
                            (revocation reap), VPCPeeringReconciler (status),
                            GatewayReconciler (egress gateway Deployments)
+internal/retry/            retry a startup step (first API call) with backoff
 internal/cmd/server/       aggregated apiserver options/wiring (start.go)
 internal/setup/            apiserver group registration + openapi merge
 

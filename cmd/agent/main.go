@@ -57,6 +57,7 @@ import (
 	localv1alpha1 "github.com/lllamnyp/cozyplane/api/localsdn/v1alpha1"
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 	"github.com/lllamnyp/cozyplane/datapath"
+	"github.com/lllamnyp/cozyplane/internal/retry"
 	localclientset "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/clientset/versioned"
 	localinformers "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/informers/externalversions"
 	sdnclientset "github.com/lllamnyp/cozyplane/pkg/generated/sdn/clientset/versioned"
@@ -251,9 +252,11 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 		return fmt.Errorf("kube client: %w", err)
 	}
 
-	self, err := client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	self, err := retry.GetNode(ctx, client, nodeName, retry.Backoff, func(err error) {
+		log.Warn("waiting for the kube-apiserver", "host", cfg.Host, "err", err)
+	})
 	if err != nil {
-		return fmt.Errorf("get self node %q: %w", nodeName, err)
+		return err
 	}
 	podCIDR := self.Spec.PodCIDR
 	if podCIDR == "" {

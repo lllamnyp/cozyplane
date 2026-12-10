@@ -175,11 +175,12 @@ HTTP), sharing the datapath steering and the per-net source identification.
   backend VPC IPs, which the peered datapath delivers natively. Disjointness
   makes the answers unambiguous; anything short of a Ready peering stays
   NXDOMAIN.
-- **The cluster domain is autodetected** from the responder's own
-  kubelet-written search path (the DaemonSet runs `ClusterFirstWithHostNet`,
-  so the cluster search domains are present despite hostNetwork — distinct
-  from the *node's* resolv.conf it forwards upstream to); the `clusterDomain`
-  chart value overrides.
+- **The cluster domain is autodetected** from the cluster DNS's PTR record for
+  the `kubernetes` Service (`kubernetes.default.svc.<domain>`), which the
+  Kubernetes DNS spec requires. The responder asks once its informers sync,
+  which waits for the aggregated apiserver; no VPC pod can query before that,
+  and the cluster DNS is up well before it. The `clusterDomain` chart value
+  overrides, and is required where the cluster DNS serves no reverse zones.
 - **Everything else defers upstream, kube-dns-style** (decided in review):
   non-cluster names forward to the node's upstream resolvers — the same
   upstreams kube-dns itself uses — from day one. A deliberate, documented
