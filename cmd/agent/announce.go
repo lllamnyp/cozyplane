@@ -95,7 +95,7 @@ func superviseAnnouncements(ctx context.Context, desired func() (map[string]anno
 func claimedFabricTargets(fips []*localv1alpha1.FabricIP, veths []datapath.LocalPortVeth, selfName string) map[string]announceTarget {
 	elsewhere := map[string]*localv1alpha1.FabricIP{}
 	for _, f := range fips {
-		if f.Labels[localv1alpha1.LabelFabricClaimUID] == "" || f.Spec.Node == "" || f.Spec.Node == selfName {
+		if f.Spec.ClaimRef == nil || f.Spec.Node == "" || f.Spec.Node == selfName {
 			continue
 		}
 		if ip := net.ParseIP(f.Spec.Address); ip != nil {
@@ -122,17 +122,17 @@ func takeClaimedFabricIPs(ctx context.Context, fips locallisters.FabricIPLister,
 	if err != nil {
 		return err
 	}
-	uid := f.Labels[localv1alpha1.LabelFabricClaimUID]
-	if uid == "" {
+	if f.Spec.ClaimRef == nil {
 		return fmt.Errorf("fabricip %s no longer belongs to a portclaim", name)
 	}
+	uid := f.Spec.ClaimRef.UID
 	siblings, err := fips.List(labels.SelectorFromSet(labels.Set{localv1alpha1.LabelFabricClaimUID: uid}))
 	if err != nil {
 		return err
 	}
 	patch := []byte(fmt.Sprintf(`{"spec":{"node":%q}}`, selfName))
 	for _, s := range siblings {
-		if s.Spec.Node == selfName {
+		if s.Spec.ClaimRef == nil || s.Spec.ClaimRef.UID != uid || s.Spec.Node == selfName {
 			continue
 		}
 		if _, err := lc.LocalV1alpha1().FabricIPs().Patch(ctx, s.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {

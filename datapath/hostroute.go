@@ -52,7 +52,7 @@ func DelHostRoute(ifindex int, ip net.IP) error {
 	return nil
 }
 
-// EnsureDefaultLocalFromVeth delivers a default-network address to the local veth whose alias record covers it; false when no veth does.
+// EnsureDefaultLocalFromVeth delivers a default-network address to the newest local veth whose alias record covers it; false when no veth does.
 func EnsureDefaultLocalFromVeth(ip net.IP) (bool, error) {
 	ifindex, mac, ok, err := vethForAddr(0, ip)
 	if err != nil || !ok {
@@ -64,14 +64,19 @@ func EnsureDefaultLocalFromVeth(ip net.IP) (bool, error) {
 	return true, SetLocal(0, ip, ifindex, mac)
 }
 
-// DropDefaultLocal stops delivering a default-network address to a local veth; false when no veth holds it.
+// DropDefaultLocal stops delivering a default-network address to every local veth carrying it; false when none does.
 func DropDefaultLocal(ip net.IP) (bool, error) {
-	ifindex, _, ok, err := vethForAddr(0, ip)
-	if err != nil || !ok {
+	veths, err := vethsForAddr(0, ip)
+	if err != nil || len(veths) == 0 {
 		return false, err
 	}
-	if err := DelHostRoute(ifindex, ip); err != nil {
-		return true, err
+	for _, v := range veths {
+		if err := DelHostRoute(v.Ifindex, ip); err != nil {
+			return true, err
+		}
+		if err := DelLocalOn(0, ip, v.Ifindex); err != nil {
+			return true, err
+		}
 	}
-	return true, DelLocalOn(0, ip, ifindex)
+	return true, nil
 }

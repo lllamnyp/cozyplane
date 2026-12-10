@@ -62,25 +62,24 @@ func managerEffects(mgr *datapath.Manager) fabricEffects {
 	}
 }
 
-// applyFabricIP routes a FabricIP's address to the node it names; a PortClaim's address is also delivered locally only on that node.
+// applyFabricIP routes a FabricIP's address to the node it names and delivers it locally there; a PortClaim's address is delivered nowhere else.
 func applyFabricIP(fip *localv1alpha1.FabricIP, selfName string, nodeIPOf func(string) net.IP, fx fabricEffects, log *slog.Logger) {
 	ip := net.ParseIP(fip.Spec.Address)
 	if ip == nil {
 		return
 	}
-	claimed := fip.Labels[localv1alpha1.LabelFabricClaimUID] != ""
+	claimed := fip.Spec.ClaimRef != nil
 	switch {
 	case fip.Spec.Node == selfName:
 		// A local pod is delivered by its host route and `locals`; a remotes entry would send it out the overlay and back.
 		if err := fx.delRemote(fip.Spec.Address); err != nil {
 			log.Debug("del remote (now local)", "addr", fip.Spec.Address, "err", err)
 		}
-		if claimed {
-			if found, err := fx.ensureLocal(ip); err != nil {
-				log.Error("deliver claimed fabric IP locally", "addr", fip.Spec.Address, "err", err)
-			} else if found {
-				log.Info("claimed fabric IP delivered on this node", "addr", fip.Spec.Address, "pod", fip.Spec.PodName)
-			}
+		// A staged pod's route was withheld at ADD; it comes back when the address is handed here.
+		if found, err := fx.ensureLocal(ip); err != nil {
+			log.Error("deliver fabric IP locally", "addr", fip.Spec.Address, "err", err)
+		} else if found && claimed {
+			log.Info("claimed fabric IP delivered on this node", "addr", fip.Spec.Address, "pod", fip.Spec.PodName)
 		}
 		return
 	case claimed:

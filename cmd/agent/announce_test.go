@@ -37,7 +37,8 @@ func claimedFIP(addr, claimUID, node, podUID string) *localv1alpha1.FabricIP {
 			localv1alpha1.LabelFabricClaimName:      "vm1",
 			localv1alpha1.LabelFabricClaimUID:       claimUID,
 		}},
-		Spec: localv1alpha1.FabricIPSpec{Address: addr, Node: node, PodNamespace: "tenant", PodUID: podUID, MAC: "02:00:00:00:00:34"},
+		Spec: localv1alpha1.FabricIPSpec{Address: addr, Node: node, PodNamespace: "tenant", PodUID: podUID, MAC: "02:00:00:00:00:34",
+			ClaimRef: &localv1alpha1.PortClaimRef{Namespace: "tenant", Name: "vm1", UID: claimUID}},
 	}
 }
 
@@ -145,14 +146,20 @@ func TestApplyFabricIPFollowsClaimedNode(t *testing.T) {
 	}
 }
 
-func TestApplyFabricIPLeavesOrdinaryLocalDelivery(t *testing.T) {
+func TestApplyFabricIPOrdinaryAddress(t *testing.T) {
 	r, fx := newFxRecorder()
 	f := &localv1alpha1.FabricIP{Spec: localv1alpha1.FabricIPSpec{Address: "10.244.3.7", Node: "node-a"}}
 	applyFabricIP(f, "node-b", func(string) net.IP { return net.ParseIP("192.0.2.1") }, fx, healLogger())
 	if _, touched := r.local["10.244.3.7"]; touched {
-		t.Error("an ordinary pod's local delivery was touched")
+		t.Error("another node's pod's local delivery was touched")
 	}
 	if r.remotes["10.244.3.7"] != "192.0.2.1" {
 		t.Errorf("remotes = %v", r.remotes)
+	}
+
+	// Handed to a pod here, as a deleted claim's address is: delivered locally.
+	applyFabricIP(f, "node-a", func(string) net.IP { return net.ParseIP("192.0.2.1") }, fx, healLogger())
+	if _, ok := r.remotes["10.244.3.7"]; ok || !r.local["10.244.3.7"] {
+		t.Errorf("on its own node: remotes=%v local=%v", r.remotes, r.local)
 	}
 }

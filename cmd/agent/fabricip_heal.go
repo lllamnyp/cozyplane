@@ -139,9 +139,7 @@ func healFabricIPsOnce(ctx context.Context, client kubernetes.Interface, lc loca
 // sharesClaim reports whether a FabricIP belongs to the PortClaim the pod names, so a migration's two pods hold one address.
 func sharesClaim(f *localv1alpha1.FabricIP, pod *corev1.Pod) bool {
 	name := pod.Annotations[sdnv1alpha1.AnnotationPortClaim]
-	return name != "" && f.Labels[localv1alpha1.LabelFabricClaimUID] != "" &&
-		f.Labels[localv1alpha1.LabelFabricClaimNamespace] == pod.Namespace &&
-		f.Labels[localv1alpha1.LabelFabricClaimName] == name
+	return name != "" && f.Spec.ClaimRef != nil && f.Spec.ClaimRef.Namespace == pod.Namespace && f.Spec.ClaimRef.Name == name
 }
 
 // podFabricAddrs returns the underlay addresses a pod should hold claims for:

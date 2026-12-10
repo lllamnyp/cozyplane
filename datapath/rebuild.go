@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -129,14 +130,23 @@ func EnsureLocalFromVeth(net_ uint32, ip net.IP) (bool, error) {
 	return true, SetLocal(net_, ip, ifindex, mac)
 }
 
-// vethForAddr finds the local host veth whose rebuild alias covers (net, ip),
-// returning its ifindex and the pinned MAC. ok is false when no such veth
-// exists on this node (e.g. the CNI ADD hasn't landed here).
+// vethForAddr returns the newest local host veth whose rebuild alias covers (net, ip) and its pinned MAC; ok is false when none does.
 func vethForAddr(net_ uint32, ip net.IP) (ifindex int, mac net.HardwareAddr, ok bool, err error) {
+	all, err := vethsForAddr(net_, ip)
+	if err != nil || len(all) == 0 {
+		return 0, nil, false, err
+	}
+	v := all[len(all)-1]
+	return v.Ifindex, v.MAC, true, nil
+}
+
+// vethsForAddr lists the local host veths whose rebuild alias covers (net, ip), oldest (lowest ifindex) first.
+func vethsForAddr(net_ uint32, ip net.IP) ([]LocalPortVeth, error) {
 	links, err := linkList()
 	if err != nil {
-		return 0, nil, false, fmt.Errorf("list links: %w", err)
+		return nil, fmt.Errorf("list links: %w", err)
 	}
+	var out []LocalPortVeth
 	for _, l := range links {
 		name := l.Attrs().Name
 		if !strings.HasPrefix(name, podVethPrefix) && !strings.HasPrefix(name, gwVethPrefix) {
@@ -146,13 +156,12 @@ func vethForAddr(net_ uint32, ip net.IP) (ifindex int, mac net.HardwareAddr, ok 
 		if !aok || PortNet(rawNet) != net_ {
 			continue
 		}
-		for _, aip := range ips {
-			if aip.Equal(ip) {
-				return l.Attrs().Index, amac, true, nil
-			}
+		if slices.ContainsFunc(ips, ip.Equal) {
+			out = append(out, LocalPortVeth{Net: PortNet(rawNet), IPs: ips, MAC: amac, Ifindex: l.Attrs().Index})
 		}
 	}
-	return 0, nil, false, nil
+	slices.SortFunc(out, func(a, b LocalPortVeth) int { return a.Ifindex - b.Ifindex })
+	return out, nil
 }
 
 // RebuildStats reports what a local-state rebuild did.
