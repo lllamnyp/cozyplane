@@ -35,6 +35,8 @@ type FabricIPSpecApplyConfiguration struct {
 	PodUID       *string `json:"podUID,omitempty"`
 	// MAC is the pod interface MAC pinned by the owning PortClaim.
 	MAC *string `json:"mac,omitempty"`
+	// ClaimRef is the PortClaim that owns the address; nil for an address only its pod holds.
+	ClaimRef *PortClaimRefApplyConfiguration `json:"claimRef,omitempty"`
 }
 
 // FabricIPSpecApplyConfiguration constructs a declarative configuration of the FabricIPSpec type for use with
@@ -88,5 +90,13 @@ func (b *FabricIPSpecApplyConfiguration) WithPodUID(value string) *FabricIPSpecA
 // If called multiple times, the MAC field is set to the value of the last call.
 func (b *FabricIPSpecApplyConfiguration) WithMAC(value string) *FabricIPSpecApplyConfiguration {
 	b.MAC = &value
+	return b
+}
+
+// WithClaimRef sets the ClaimRef field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ClaimRef field is set to the value of the last call.
+func (b *FabricIPSpecApplyConfiguration) WithClaimRef(value *PortClaimRefApplyConfiguration) *FabricIPSpecApplyConfiguration {
+	b.ClaimRef = value
 	return b
 }

@@ -42,11 +42,11 @@ const (
 	// LabelFabricNode is the node the claiming pod is scheduled to.
 	LabelFabricNode = "local.sdn.cozystack.io/node"
 
-	// LabelFabricClaimNamespace is the namespace of the PortClaim that owns the address.
+	// LabelFabricClaimNamespace selects a PortClaim's addresses by the claim's namespace; spec.claimRef is the owner.
 	LabelFabricClaimNamespace = "local.sdn.cozystack.io/claim-namespace"
-	// LabelFabricClaimName is the name of the PortClaim that owns the address.
+	// LabelFabricClaimName selects a PortClaim's addresses by the claim's name.
 	LabelFabricClaimName = "local.sdn.cozystack.io/claim-name"
-	// LabelFabricClaimUID is the UID of the PortClaim that owns the address.
+	// LabelFabricClaimUID selects a PortClaim's addresses by the claim's UID.
 	LabelFabricClaimUID = "local.sdn.cozystack.io/claim-uid"
 )
 
@@ -80,6 +80,17 @@ type FabricIPSpec struct {
 	// MAC is the pod interface MAC pinned by the owning PortClaim.
 	// +optional
 	MAC string `json:"mac,omitempty"`
+
+	// ClaimRef is the PortClaim that owns the address; nil for an address only its pod holds.
+	// +optional
+	ClaimRef *PortClaimRef `json:"claimRef,omitempty"`
+}
+
+// PortClaimRef identifies a PortClaim.
+type PortClaimRef struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	UID       string `json:"uid"`
 }
 
 // +genclient

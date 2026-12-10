@@ -149,8 +149,21 @@ func TestPinnedStatusIPs(t *testing.T) {
 	}
 	grown := claimWith("", "")
 	grown.Status = sdn.PortClaimStatus{IP: "10.0.0.9", IPs: []string{"10.0.0.9", "fd00::9"}, MAC: "02:00:00:00:00:01"}
-	if errs := ss.ValidateUpdate(context.Background(), grown, pinned); len(errs) != 1 {
-		t.Errorf("errs = %v, want changed ips refused", errs)
+	if errs := ss.ValidateUpdate(context.Background(), grown, pinned); len(errs) != 0 {
+		t.Errorf("adding a family refused: %v", errs)
+	}
+	changed := claimWith("", "")
+	changed.Status = sdn.PortClaimStatus{IP: "10.0.0.9", IPs: []string{"10.0.0.9", "fd00::8"}, MAC: "02:00:00:00:00:01"}
+	if errs := ss.ValidateUpdate(context.Background(), changed, grown); len(errs) != 1 {
+		t.Errorf("errs = %v, want a changed address refused", errs)
+	}
+	if errs := ss.ValidateUpdate(context.Background(), pinned, grown); len(errs) != 1 {
+		t.Errorf("errs = %v, want a dropped address refused", errs)
+	}
+	twoV4 := claimWith("", "")
+	twoV4.Status = sdn.PortClaimStatus{IP: "10.0.0.9", IPs: []string{"10.0.0.9", "10.0.0.10"}, MAC: "02:00:00:00:00:01"}
+	if errs := ss.ValidateUpdate(context.Background(), twoV4, pinned); len(errs) != 1 {
+		t.Errorf("errs = %v, want a second address of one family refused", errs)
 	}
 	mismatched := claimWith("", "")
 	mismatched.Status = sdn.PortClaimStatus{IP: "fd00::9", IPs: []string{"10.0.0.9", "fd00::9"}}

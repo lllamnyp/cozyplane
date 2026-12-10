@@ -46,6 +46,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &localsdnv1alpha1.NATPortBlockSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("NATPortBlockStatus"):
 		return &localsdnv1alpha1.NATPortBlockStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("PortClaimRef"):
+		return &localsdnv1alpha1.PortClaimRefApplyConfiguration{}
 
 	}
 	return nil

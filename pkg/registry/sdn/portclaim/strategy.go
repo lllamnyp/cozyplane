@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"slices"
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -188,7 +189,7 @@ func (portClaimStatusStrategy) PrepareForUpdate(ctx context.Context, obj, old ru
 	newPC.Spec = oldPC.Spec
 }
 
-// ValidateUpdate keeps a pinned status IP, IPs and MAC from changing.
+// ValidateUpdate keeps pinned status addresses and MAC from changing; status.ips may only gain a family.
 func (portClaimStatusStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
 	newPC := obj.(*sdn.PortClaim)
 	oldPC := old.(*sdn.PortClaim)
@@ -197,8 +198,20 @@ func (portClaimStatusStrategy) ValidateUpdate(ctx context.Context, obj, old runt
 	if oldPC.Status.IP != "" && newPC.Status.IP != oldPC.Status.IP {
 		errs = append(errs, field.Forbidden(p.Child("ip"), "immutable once pinned"))
 	}
-	if len(oldPC.Status.IPs) > 0 && !slices.Equal(newPC.Status.IPs, oldPC.Status.IPs) {
-		errs = append(errs, field.Forbidden(p.Child("ips"), "immutable once pinned"))
+	if len(newPC.Status.IPs) < len(oldPC.Status.IPs) || !slices.Equal(newPC.Status.IPs[:len(oldPC.Status.IPs)], oldPC.Status.IPs) {
+		errs = append(errs, field.Forbidden(p.Child("ips"), "pinned addresses may not change; only a new family may be added"))
+	}
+	families := map[bool]bool{}
+	for i, s := range newPC.Status.IPs {
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			errs = append(errs, field.Invalid(p.Child("ips").Index(i), s, "not an IP address"))
+			continue
+		}
+		if families[a.Is4()] {
+			errs = append(errs, field.Invalid(p.Child("ips").Index(i), s, "at most one address per family"))
+		}
+		families[a.Is4()] = true
 	}
 	if len(newPC.Status.IPs) > 0 && newPC.Status.IP != newPC.Status.IPs[0] {
 		errs = append(errs, field.Invalid(p.Child("ip"), newPC.Status.IP, "must be the first of status.ips"))
