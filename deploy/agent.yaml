@@ -145,7 +145,9 @@ spec:
     spec:
       hostNetwork: true
       hostPID: true
-      dnsPolicy: ClusterFirstWithHostNet
+      # The node's resolvers: the cluster DNS needs a service proxy and CoreDNS
+      # pods, which start only after the agent, so nothing here resolves via it.
+      dnsPolicy: Default
       serviceAccountName: cozyplane-agent
       priorityClassName: system-node-critical
       tolerations:
@@ -210,10 +212,9 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-            # CLUSTER_DOMAIN is autodetected from the kubelet-written search
-            # path (dnsPolicy: ClusterFirstWithHostNet); set it to override.
-            # Forward external names to the node's own upstreams, not the
-            # cluster DNS the pod-level dnsPolicy would hand us.
+            # CLUSTER_DOMAIN is autodetected from the cluster DNS (PTR of the
+            # kubernetes Service); set it to override.
+            # Forward external names to the node's own upstreams.
             - name: RESOLV_CONF
               value: /host/etc/resolv.conf
           volumeMounts:
