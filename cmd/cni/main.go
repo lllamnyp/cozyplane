@@ -1096,6 +1096,11 @@ func configureHostVeth(name string, podIPs []net.IP, netID uint32, podMAC net.Ha
 		fmt.Sprintf("net/ipv4/conf/%s/proxy_arp", name):  "1",
 		fmt.Sprintf("net/ipv4/conf/%s/forwarding", name): "1",
 		fmt.Sprintf("net/ipv4/conf/%s/rp_filter", name):  "0",
+		// Answer the pod's ARP for 169.254.1.1 at once. A delayed reply sits
+		// in the ARP table's proxy queue, and any link going down in this
+		// netns purges that whole queue (__neigh_ifdown), so on a node with a
+		// flapping link the pod's broadcast ARP is rarely answered.
+		fmt.Sprintf("net/ipv4/neigh/%s/proxy_delay", name): "0",
 	}
 	if hasV6 {
 		// Enable v6 on the host veth so it can own the gateway address below.

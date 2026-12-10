@@ -241,6 +241,11 @@ func (m *Manager) RebuildLocalState() (RebuildStats, error) {
 		} else if healed {
 			stats.Healed++
 		}
+		// Veths ADDed by older releases still delay proxy ARP replies (see
+		// configureHostVeth); a pod stuck on an unanswered ARP keeps its veth.
+		if err := WriteProcSys("net/ipv4/neigh/"+name+"/proxy_delay", "0"); err != nil {
+			errs = append(errs, fmt.Errorf("set %s proxy_delay: %w", name, err))
+		}
 
 		if err := ReattachIngress(idx, m.objs.CozyplaneFromPod); err != nil {
 			errs = append(errs, fmt.Errorf("reattach %s ingress: %w", name, err))

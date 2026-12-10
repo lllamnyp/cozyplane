@@ -221,6 +221,16 @@ for n in $(kind get nodes --name "$CLUSTER" 2>/dev/null); do
   check_fail "no v6 default route via a cozyplane veth on $n" \
     bash -c "docker exec $n ip -6 route show default | grep -qE 'dev (cph|cpg)'"
 done
+# A delayed proxy-ARP reply is lost whenever any link on the node goes down,
+# so the CNI answers the pod's ARP for 169.254.1.1 with no delay.
+if ext; then
+  for n in "$W" "$W2"; do
+    check "host veths on $n answer proxy ARP without delay" "0" \
+      bash -c "docker exec $n sh -c 'cat /proc/sys/net/ipv4/neigh/cp[hg]*/proxy_delay' | sort -u"
+  done
+else
+  skip "host veth proxy_delay"
+fi
 
 phase "default-deny attachment"
 check_fail "pod without a VPCBinding never becomes Ready" \
@@ -715,14 +725,18 @@ CXVETH=$(docker exec "$W" sh -c "grep -l 'ips=${CXIP}$' /sys/class/net/cph*/ifal
 docker exec "$W" ip link del "$CXVETH"
 # Piggyback on this restart: break a veth's fe80::1 to the historical /0 form
 # (what the pre-fix CNI wrote); the agent's rebuild must heal it back to /64
-# and remove the hijacking `default dev` route.
+# and remove the hijacking `default dev` route. Same for the kernel's default
+# proxy_delay, which older CNIs left on every veth.
 CLIVETH=$(docker exec "$W2" sh -c 'grep -l "10.244" /sys/class/net/cph*/ifalias 2>/dev/null | head -1' | cut -d/ -f5)
 docker exec "$W2" sh -c "ip -6 addr del fe80::1/64 dev $CLIVETH 2>/dev/null; ip -6 addr add fe80::1/0 dev $CLIVETH nodad"
+docker exec "$W2" sh -c "echo 80 > /proc/sys/net/ipv4/neigh/$CLIVETH/proxy_delay"
 $K -n kube-system rollout restart ds/cozyplane-agent >/dev/null
 $K -n kube-system rollout status ds/cozyplane-agent --timeout=180s >/dev/null 2>&1
 sleep 3
 check "agent healed the mis-masked fe80::1 back to /64" "1" \
   bash -c "docker exec $W2 ip -6 addr show dev $CLIVETH | grep -c 'fe80::1/64'"
+check "agent reset proxy_delay on $CLIVETH to 0" "0" \
+  docker exec "$W2" cat "/proc/sys/net/ipv4/neigh/$CLIVETH/proxy_delay"
 check_fail "no default route left via $CLIVETH after the heal" \
   bash -c "docker exec $W2 ip -6 route show default | grep -q $CLIVETH"
 $K -n team-a delete pod cx --now >/dev/null 2>&1

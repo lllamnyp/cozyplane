@@ -749,7 +749,9 @@ retry, and the default-deny check.)
 
 Both paths finish in `setupVeth` → `configurePodIface` (pod side: `/32` address,
 link-local `169.254.1.1` default route) and `configureHostVeth` (host side:
-`proxy_arp`, `/32` route to the pod, attach the classifier, write `ports`).
+`proxy_arp` with `proxy_delay=0`, `/32` route to the pod, attach the classifier, write `ports`).
+
+The proxy delay must be 0 ([#91](../../issues/91)). A delayed proxy-ARP reply waits in the ARP table's proxy queue, and any link going down in the node's netns purges that whole queue (`__neigh_ifdown`). On a node with a flapping link a pod's broadcast ARP for `169.254.1.1` is then rarely answered, and a new pod can go minutes without its gateway. The agent's rebuild sets the delay to 0 on veths ADDed by older releases too: a pod stuck on an unanswered ARP keeps its veth across container restarts, and an idle pod's gateway entry can be garbage-collected and resolved again by broadcast.
 
 ### CNI DEL
 
@@ -885,6 +887,7 @@ rebooted to clear bpffs ([#7](../../issues/7)). The agent now handles it:
   `fe80::1/0` (an 8-byte CIDRMask on the 16-byte address), whose on-link ::/0
   route — `default dev <veth>`, metric 256 — outranks a host's RA default and
   hijacks node v6 egress. The rebuild replaces it with the intended /64.
+- **The walk also sets `proxy_delay=0` on every veth**, so veths ADDed before the CNI wrote it stop queueing proxy-ARP replies (see "CNI ADD" above).
 - **Stale entries are pruned, not just re-put.** A pod that dies uncleanly (its
   netns vanished, no CNI DEL) leaves `ports`/`locals`/`bridges` entries behind;
   a stale `locals` entry is not just a leak — once its VPC IP is reallocated to
