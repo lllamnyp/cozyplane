@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -176,9 +177,12 @@ func (m *Manager) EnsureGeneve(port uint16) error {
 		return fmt.Errorf("set geneve port: %w", err)
 	}
 
-	// Decapsulated traffic arrives on the Geneve device from a tunnel whose
-	// outer source is a remote node; reverse-path filtering would drop it.
-	_ = WriteProcSys(fmt.Sprintf("net/ipv4/conf/%s/rp_filter", GeneveDevice), "0")
+	// A decapsulated packet's source is a remote pod or node, routed back
+	// through the uplink, not this device; reverse-path filtering would drop
+	// it. Hosts that rewrite the value later are covered by RunRPFilterGuard.
+	if err := WriteProcSys(fmt.Sprintf("net/ipv4/conf/%s/rp_filter", GeneveDevice), "0"); err != nil {
+		slog.Warn("disable rp_filter on the Geneve device", "err", err)
+	}
 
 	return nil
 }
@@ -552,8 +556,11 @@ func isExist(err error) bool {
 	return err != nil && errors.Is(err, syscall.EEXIST)
 }
 
+// procSysRoot is a variable so tests can point it at a temp tree.
+var procSysRoot = "/proc/sys"
+
 // WriteProcSys writes a /proc/sys value (path uses '/' separators, e.g.
 // "net/ipv4/conf/eth0/proxy_arp").
 func WriteProcSys(path, val string) error {
-	return os.WriteFile(filepath.Join("/proc/sys", path), []byte(val), 0o644)
+	return os.WriteFile(filepath.Join(procSysRoot, path), []byte(val), 0o644)
 }

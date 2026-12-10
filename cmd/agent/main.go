@@ -173,6 +173,7 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	if err := mgr.EnsureGeneve(genevePort); err != nil {
 		return fmt.Errorf("ensure geneve: %w", err)
 	}
+	go datapath.RunRPFilterGuard(ctx, log)
 	if err := mgr.AttachOverlay(); err != nil {
 		return fmt.Errorf("attach overlay hook: %w", err)
 	}
