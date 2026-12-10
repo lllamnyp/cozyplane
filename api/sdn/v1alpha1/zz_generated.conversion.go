@@ -1357,9 +1357,7 @@ func Convert_sdn_PortClaimList_To_v1alpha1_PortClaimList(in *sdn.PortClaimList, 
 }
 
 func autoConvert_v1alpha1_PortClaimSpec_To_sdn_PortClaimSpec(in *PortClaimSpec, out *sdn.PortClaimSpec, s conversion.Scope) error {
-	if err := Convert_v1alpha1_VPCRef_To_sdn_VPCRef(&in.VPCRef, &out.VPCRef, s); err != nil {
-		return err
-	}
+	out.VPCRef = (*sdn.VPCRef)(unsafe.Pointer(in.VPCRef))
 	out.MAC = in.MAC
 	out.IP = in.IP
 	return nil
@@ -1371,9 +1369,7 @@ func Convert_v1alpha1_PortClaimSpec_To_sdn_PortClaimSpec(in *PortClaimSpec, out 
 }
 
 func autoConvert_sdn_PortClaimSpec_To_v1alpha1_PortClaimSpec(in *sdn.PortClaimSpec, out *PortClaimSpec, s conversion.Scope) error {
-	if err := Convert_sdn_VPCRef_To_v1alpha1_VPCRef(&in.VPCRef, &out.VPCRef, s); err != nil {
-		return err
-	}
+	out.VPCRef = (*VPCRef)(unsafe.Pointer(in.VPCRef))
 	out.MAC = in.MAC
 	out.IP = in.IP
 	return nil
@@ -1386,6 +1382,7 @@ func Convert_sdn_PortClaimSpec_To_v1alpha1_PortClaimSpec(in *sdn.PortClaimSpec, 
 
 func autoConvert_v1alpha1_PortClaimStatus_To_sdn_PortClaimStatus(in *PortClaimStatus, out *sdn.PortClaimStatus, s conversion.Scope) error {
 	out.IP = in.IP
+	out.IPs = *(*[]string)(unsafe.Pointer(&in.IPs))
 	out.MAC = in.MAC
 	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
 	return nil
@@ -1398,6 +1395,7 @@ func Convert_v1alpha1_PortClaimStatus_To_sdn_PortClaimStatus(in *PortClaimStatus
 
 func autoConvert_sdn_PortClaimStatus_To_v1alpha1_PortClaimStatus(in *sdn.PortClaimStatus, out *PortClaimStatus, s conversion.Scope) error {
 	out.IP = in.IP
+	out.IPs = *(*[]string)(unsafe.Pointer(&in.IPs))
 	out.MAC = in.MAC
 	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
 	return nil

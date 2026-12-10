@@ -67,9 +67,11 @@ rules:
     verbs: ["get", "list", "watch"]
   # FabricIPs: the CNI plugin claims and releases underlay addresses through
   # this SA (the agent writes its kubeconfig), and the agent watches them.
+  # update/patch: a pod takes over its PortClaim's addresses, and the agent
+  # takes them to its node when a migrated guest announces itself here.
   - apiGroups: ["local.sdn.cozystack.io"]
     resources: ["fabricips"]
-    verbs: ["get", "list", "watch", "create", "delete"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   # NAT gateways, route tables and routes: the agent programs vpc_routes,
   # port_rt and the NAT maps from them (docs/vpc-egress.md §6).
   - apiGroups: ["sdn.cozystack.io"]

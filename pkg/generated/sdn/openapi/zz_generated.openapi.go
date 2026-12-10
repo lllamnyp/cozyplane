@@ -1172,13 +1172,12 @@ func schema_cozyplane_api_sdn_v1alpha1_PortClaimSpec(ref common.ReferenceCallbac
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "PortClaimSpec requests a VPC interface identity that outlives the pods binding it.",
+				Description: "PortClaimSpec requests an interface identity that outlives the pods binding it.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"vpcRef": {
 						SchemaProps: spec.SchemaProps{
-							Description: "VPCRef is the VPC the claim's Port lives in; empty namespace means the claim's namespace.",
-							Default:     map[string]interface{}{},
+							Description: "VPCRef is the VPC the claim's Port lives in; empty namespace means the claim's namespace, and no VPCRef means the default network.",
 							Ref:         ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.VPCRef"),
 						},
 					},
@@ -1191,13 +1190,12 @@ func schema_cozyplane_api_sdn_v1alpha1_PortClaimSpec(ref common.ReferenceCallbac
 					},
 					"ip": {
 						SchemaProps: spec.SchemaProps{
-							Description: "IP is the requested VPC address; empty means one is allocated at first bind.",
+							Description: "IP is the requested VPC address; empty means one is allocated at first bind. Refused on the default network.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
 					},
 				},
-				Required: []string{"vpcRef"},
 			},
 		},
 		Dependencies: []string{
@@ -1214,9 +1212,29 @@ func schema_cozyplane_api_sdn_v1alpha1_PortClaimStatus(ref common.ReferenceCallb
 				Properties: map[string]spec.Schema{
 					"ip": {
 						SchemaProps: spec.SchemaProps{
-							Description: "IP is the VPC address pinned to the claim.",
+							Description: "IP is the address pinned to the claim, the first of IPs.",
 							Type:        []string{"string"},
 							Format:      "",
+						},
+					},
+					"ips": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "IPs are the addresses pinned to the claim, one per family.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: "",
+										Type:    []string{"string"},
+										Format:  "",
+									},
+								},
+							},
 						},
 					},
 					"mac": {

@@ -236,7 +236,7 @@ deny-all NetworkPolicy. Re-granting requires recreating the pod.
 
 ## Keep an address across pods with a PortClaim
 
-An ordinary pod's address lives and dies with the pod. A `PortClaim` holds a VPC
+An ordinary pod's address lives and dies with the pod. A `PortClaim` holds an
 IP and MAC for as long as the claim exists, and any pod in the same namespace
 that names it gets that identity — a VM across stop/start, a recreated
 VirtualMachineInstance or a live migration, or any workload that must keep its
@@ -264,6 +264,19 @@ address and MAC, also while no pod runs. Deleting the pod keeps the address
 reserved; deleting the claim releases it. For KubeVirt, put the annotation in
 the VirtualMachine's `spec.template.metadata.annotations`; KubeVirt copies it to
 every launcher pod ([live-migration.md](live-migration.md)).
+
+A claim without `vpcRef` does the same on the default network: the pod keeps its
+`status.podIP` and MAC. Such a claim takes its address from the cluster pool and
+refuses `ip`; the pod must not name a VPC.
+
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: vm1, namespace: team-a}
+spec: {}
+EOF
+```
 
 ## Peer two VPCs
 

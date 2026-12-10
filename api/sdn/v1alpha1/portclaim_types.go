@@ -23,25 +23,31 @@ import (
 // PortClaimConditionBound is True while a live pod holds the claim's Port.
 const PortClaimConditionBound = "Bound"
 
-// PortClaimSpec requests a VPC interface identity that outlives the pods binding it.
+// PortClaimSpec requests an interface identity that outlives the pods binding it.
 type PortClaimSpec struct {
-	// VPCRef is the VPC the claim's Port lives in; empty namespace means the claim's namespace.
-	VPCRef VPCRef `json:"vpcRef"`
+	// VPCRef is the VPC the claim's Port lives in; empty namespace means the claim's namespace, and no VPCRef means the default network.
+	// +optional
+	VPCRef *VPCRef `json:"vpcRef,omitempty"`
 
 	// MAC is the requested interface MAC address; empty means one is generated at first bind.
 	// +optional
 	MAC string `json:"mac,omitempty"`
 
-	// IP is the requested VPC address; empty means one is allocated at first bind.
+	// IP is the requested VPC address; empty means one is allocated at first bind. Refused on the default network.
 	// +optional
 	IP string `json:"ip,omitempty"`
 }
 
 // PortClaimStatus is the identity pinned to the claim.
 type PortClaimStatus struct {
-	// IP is the VPC address pinned to the claim.
+	// IP is the address pinned to the claim, the first of IPs.
 	// +optional
 	IP string `json:"ip,omitempty"`
+
+	// IPs are the addresses pinned to the claim, one per family.
+	// +listType=atomic
+	// +optional
+	IPs []string `json:"ips,omitempty"`
 
 	// MAC is the interface MAC address pinned to the claim.
 	// +optional

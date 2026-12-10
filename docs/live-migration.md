@@ -3,7 +3,10 @@
 **Hard requirement** (`design.md` §1, §5): a VM's NIC identity — its **VPC IP and
 MAC** — must survive live migration between nodes, and a stop/start or a
 recreated VirtualMachineInstance. The system-fabric `fabricIP` (`status.podIP`)
-may change; the VM never sees it. This doc is the *as-built* design.
+may change; the VM never sees it. A VM on the **default network** has no VPC IP:
+its fabric address is its identity, and a PortClaim without a VPC keeps that
+address and MAC instead (§ "The default network"). This doc is the *as-built*
+design.
 
 **cozyplane knows nothing about KubeVirt.** It offers one generic mechanism, the
 `PortClaim`, and any workload controller (KubeVirt among them) maps its own
@@ -57,11 +60,12 @@ apiVersion: sdn.cozystack.io/v1alpha1
 kind: PortClaim
 metadata: {name: vm1, namespace: tenant-a}
 spec:
-  vpcRef: {name: vpc-a}         # namespace defaults to the claim's
+  vpcRef: {name: vpc-a}         # namespace defaults to the claim's; omit for the default network
   mac: "02:00:00:00:00:42"      # optional; immutable
   ip: "10.10.0.42"              # optional; immutable
 status:
   ip: 10.10.0.42                # pinned at first bind; never changes
+  ips: [10.10.0.42]             # every pinned address, one per family; ip is the first
   mac: "02:00:00:00:00:42"
   conditions: [{type: Bound, status: "True", reason: PodBound}]
 ```
@@ -105,7 +109,11 @@ and waits for a frame whose sender is the pinned `{VPC IP, MAC}`. `from_pod`
 passes ARP/NDP straight to the kernel, so the announcement reaches the tap. On
 a match the agent patches the Port's `spec.node`/`spec.nodeIP` to itself,
 driving the fleet-wide cutover. This is the analog of OVN's
-`activation-strategy=rarp`. The listener runs only while the target is staged.
+`activation-strategy=rarp`. The agent re-derives its listeners every two seconds
+from the local veths whose address is active on another node, not from Port
+events, because staging a target emits none. That set is a staged target or a
+former source that takes the VM back if the migration rolls back; the guest
+resumes on one node, so one listener fires.
 
 **The PortClaim controller** keeps `spec.node` consistent with the pods that
 bind the claim (found by the annotation, via a pod index):
@@ -190,16 +198,94 @@ annotation (KubeVirt marks VMs whose template changed `RestartRequired`). An una
 ordinary Port: deleted with its pod. A VM without a PortClaim gets an ordinary
 Port per launcher pod, so its identity does not survive a restart or a migration.
 
+## The default network
+
+A claim without `spec.vpcRef` keeps a **default-network** identity: one fabric
+address per family of the cluster pool (`status.ips`; `status.ip` is the first)
+and a MAC. `status.ips` only grows: a pinned address never changes, and a family
+is appended when the claim first holds an address of it, so a reconcile that
+lands between the CNI's v4 and v6 creates does not pin a single-stack identity. `spec.ip` is refused on such a claim, since the address comes from
+the cluster pool; `spec.mac` works as for a VPC claim. A pod binds it with the
+same annotation and must not name a VPC. KubeVirt's bridge binding hands the guest
+the pod's address over DHCP and the pod interface's MAC, so pinning both is
+all a default-network VM needs.
+
+**The PersistentVolume is the `FabricIP`**, one per address, not a Port:
+
+| field | on a claimed FabricIP |
+|---|---|
+| `spec.claimRef` (`namespace`, `name`, `uid`) | the owning claim; every ownership decision reads this |
+| `local.sdn.cozystack.io/claim-namespace`, `claim-name`, `claim-uid` labels | selection only: list a claim's addresses |
+| `spec.mac` | the pinned MAC |
+| `spec.node` | the node the address is delivered to; empty while detached |
+| `spec.podNamespace`, `podName`, `podUID` | the pod holding it |
+
+A claimed FabricIP carries no `pod-uid` label, so the two reapers keyed on the
+pod, the CNI DEL and the FabricIP GC, never touch it.
+
+**First pod.** The CNI creates the claim's FabricIPs: `status.ips` if the claim
+has them, else the ordinary walk of the pool. A pinned address that another pod
+holds fails the ADD. The MAC is `status.mac`, else `spec.mac`, else a random
+locally-administered one, and it is set on the pod interface. MACs are not
+checked for uniqueness here: every default-network pod sits on its own
+point-to-point veth, so two equal MACs never share a link.
+
+**Later pod.** Same addresses, same MAC. The pod takes the FabricIPs over when
+they are detached, their recorded pod is gone or finished, or that pod runs on
+the same node (as for a VPC Port: the newest pod on a node gets the address,
+which is what a rolling update with surge needs). Otherwise it is a **migration
+target** and stages: its interface is configured, but its node gets no host
+route and no `locals` entry for the address, so the node keeps sending it to the
+active node through `remotes`. A pod that takes the FabricIPs over also creates
+any family of the pool the claim lacks, at the claim's pinned address of that
+family if it has one, so a lost record does not shrink the identity.
+
+**Cutover.** The same two triggers as for a Port, acting on the claim's
+FabricIPs: the target agent's listener patches their `spec.node` to its own node
+when the guest announces itself, and the PortClaim controller keeps them on the
+live pod of their node (the recorded one, if two run there), else the only live
+pod. Only a gratuitous ARP (target address equal to the sender's) or an
+unsolicited NA counts as an announcement, for a Port too: a staged pod resolving
+a neighbour sends ARP from the same address and MAC, and must not take the
+address. Every agent follows `spec.node`:
+the active node routes the address to the pod's veth (host route and `locals`,
+from the veth's alias record), and every other node removes any local route for
+it and sends it to the active node. The former source needs no `migrate_fwd`
+entry: with its host route gone, the kernel forwards a late packet out the
+uplink, whose egress hook encapsulates it to the new node through `remotes`.
+
+While source and target overlap, both pods report the address as
+`status.podIP`. That is the one case of a shared default-network address; the
+agent's FabricIP repair pass counts a claim's second pod as expected, not as a
+double allocation.
+
+**Lifecycle.** With no live pod the FabricIPs are detached: agents drop their
+routes, and the addresses stay reserved. Deleting the claim releases them once
+at most one pod naming the claim runs; during a migration it waits, since an
+ordinary FabricIP records one pod. An attached FabricIP then becomes the
+ordinary record of its recorded pod if that still runs, else of the remaining
+pod (the claim reference and labels go, the `pod-uid` label comes back, and its
+node's agent delivers the address locally), so the address stays reserved until
+that pod ends and the FabricIP GC reaps it; any other is deleted. FabricIPs
+of a deleted or earlier claim of the same name are released the same way. The
+agent's repair pass re-creates a missing record as an ordinary FabricIP of the
+pod holding the address; the PortClaim controller takes such a record back into
+the claim, one address at a time, when its address is one the claim pinned and
+its pod names the claim.
+
+A pod naming a claim depends on the aggregated API for its CNI ADD; an ordinary
+default-network pod still depends on the kube API alone.
+
 ## Wiring KubeVirt (outside cozyplane)
 
 What a KubeVirt integration sets, per VirtualMachine NIC on a VPC:
 
 1. a `PortClaim` in the VM's namespace, typically named after the VM, with
-   `spec.vpcRef` and, if the VM spec sets `interfaces[].macAddress`, the same
-   value in `spec.mac`;
-2. `sdn.cozystack.io/port-claim: <claim name>` (and `sdn.cozystack.io/vpc`) in
-   the VM's `spec.template.metadata.annotations`, which KubeVirt copies onto
-   every launcher pod;
+   `spec.vpcRef` for a VM in a VPC (none for one on the default network) and, if
+   the VM spec sets `interfaces[].macAddress`, the same value in `spec.mac`;
+2. `sdn.cozystack.io/port-claim: <claim name>` (and, in a VPC,
+   `sdn.cozystack.io/vpc`) in the VM's `spec.template.metadata.annotations`,
+   which KubeVirt copies onto every launcher pod;
 3. the claim's lifetime: a chart that renders the claim next to the
    VirtualMachine (in Cozystack, the `vm-instance` chart) ties it to the Helm
    release; an adapter controller would create the claim with an ownerReference
@@ -207,19 +293,28 @@ What a KubeVirt integration sets, per VirtualMachine NIC on a VPC:
 
 ## Scope
 
-- Bridge-binding VMs on the **default network path into a VPC** (primary network),
-  matching KubeVirt's "only primary networks are live-migratable".
-- IP + MAC preserved across migration, restart and VMI recreation; fabric IP (and
-  thus `status.podIP`) changes per pod.
+- Bridge-binding VMs on the pod network (KubeVirt's primary network), in a VPC
+  or on the default network, matching KubeVirt's "only primary networks are
+  live-migratable".
+- IP + MAC preserved across migration, restart and VMI recreation. In a VPC the
+  fabric IP (and thus `status.podIP`) changes per pod; on the default network it
+  is the pinned address.
+- No adoption on the default network: a VM already running when its claim
+  appears keeps its ordinary per-pod address until it stops, and its next pod
+  gets the claim's new address and MAC.
 
 ## Test
 
 - Unit: `cmd/cni` (first bind, rebind after the holder is gone, take-over of a
   detached Port, staged target, recreation from status, requests, cross-VPC and
-  cross-namespace refusal), `internal/controller/sdn` (detach, rebind, deletion
-  order, cutover cases, adoption, orphans), `pkg/registry/sdn/portclaim`.
+  cross-namespace refusal; the same for a default-network claim's FabricIPs),
+  `internal/controller/sdn` (detach, rebind, deletion order, cutover cases,
+  adoption, orphans; FabricIP binding, release and repair), `cmd/agent` (a
+  claimed FabricIP's routes follow `spec.node`), `pkg/registry/sdn/portclaim`.
 - e2e (`test/e2e.sh`, kind, no KubeVirt): pods sharing a PortClaim keep the IP
-  and MAC across pod deletion and a node change; requested IP/MAC; deleting the
-  claim frees the Port.
+  and MAC across pod deletion and a node change, in a VPC and on the default
+  network; requested IP/MAC; deleting the claim frees the Port.
 - Real cluster (KubeVirt): stop/start, VMI deletion and `virtctl migrate` keep
-  the VPC IP and MAC; an in-VPC peer reaches the VM throughout the migration.
+  the VPC IP and MAC; an in-VPC peer reaches the VM throughout the migration. On
+  the default network the same keeps the VM's address and MAC, and a pod on
+  another node reaches it throughout.

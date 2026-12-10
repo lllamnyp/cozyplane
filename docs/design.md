@@ -111,6 +111,18 @@ VPC gateway.
   fabric address — migration changes the pod (and thus the fabric address) but
   must not change the VM's NIC.
 
+### A default-network pod has one address
+
+A pod outside every VPC has only the fabric address: it is both `status.podIP`
+and the address on the pod's interface. An ordinary pod gets a new one per pod.
+A pod naming a `PortClaim` with no VPC keeps the claim's fabric address and MAC
+instead, so a VM on the default network survives a restart and a live migration
+the way a VPC VM does ([live-migration.md](live-migration.md) § "The default
+network"). The address is still cluster-unique, with one exception: during a
+migration the source and target pods of the claim both report it as
+`status.podIP`, and the network delivers it to the one node the claim's
+`FabricIP` names.
+
 This is exactly the cloud model: the hypervisor host injects itself into the
 tenant network as a hidden gateway; the tenant's "IP" is VPC-scoped and stable;
 the control plane reaches the guest through the host, never the reverse.

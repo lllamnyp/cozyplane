@@ -428,6 +428,7 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	go healFabricIPs(ctx, client, lc,
 		localFactory.Local().V1alpha1().FabricIPs().Lister(),
 		nodeName, fabricHealInterval, log)
+	go watchFabricGuestAnnouncements(ctx, localFactory.Local().V1alpha1().FabricIPs().Lister(), lc, nodeName, log)
 
 	// Default-net NetworkPolicy (docs/network-policy.md): compile upstream
 	// NetworkPolicies into the pinned NP maps. Fatal on failure like
@@ -852,46 +853,19 @@ func watchPorts(ctx context.Context, factory sdninformers.SharedInformerFactory,
 	})
 }
 
-// watchGuestAnnouncements drives the stage-3 cutover (docs/live-migration.md).
-// It reconciles, every couple of seconds, one GARP/NA listener per local VM
-// veth whose Port is active on another node — the set of migration-involved
-// veths on this node (a staged target waiting for the guest to arrive, or a
-// former source that would reclaim the VM if the migration rolls back). The
-// trigger is veth presence, not Port events, because a CNI ADD staging a
-// migration target emits no Port event. When the guest announces itself the
-// listener patches the Port's node to this one; the guest resumes on exactly
-// one node, so exactly one listener ever fires, and it is always the right one.
+// watchGuestAnnouncements moves a claimed Port active elsewhere to this node when its guest announces itself on a local veth.
 func watchGuestAnnouncements(ctx context.Context, ports sdnv1alpha1listers.PortLister, sdn sdnclientset.Interface, selfName, selfIP string, log *slog.Logger) {
-	var mu sync.Mutex
-	running := map[string]context.CancelFunc{} // Port name -> listener cancel
-
-	fire := func(name, ip string) {
-		// The guest is live on this node; take the Port.
-		patch := []byte(fmt.Sprintf(`{"spec":{"node":%q,"nodeIP":%q}}`, selfName, selfIP))
-		if _, err := sdn.SdnV1alpha1().Ports().Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-			log.Error("flip port to self on guest announcement", "port", name, "err", err)
-			return
-		}
-		log.Info("migration cutover driven by guest announcement", "port", name, "ip", ip, "node", selfName)
-	}
-
-	reconcile := func() {
+	desired := func() (map[string]announceTarget, bool) {
 		veths, err := datapath.ListLocalPortVeths()
 		if err != nil {
 			log.Error("list local veths for guest-announcement watch", "err", err)
-			return
+			return nil, false
 		}
-		// Index claimed Ports active elsewhere by (net, ip).
-		type target struct {
-			ifindex int
-			mac     net.HardwareAddr
-			ip      net.IP
-		}
-		desired := map[string]target{} // Port name -> handle
 		all, err := ports.List(labels.Everything())
 		if err != nil {
-			return // lister not synced yet
+			return nil, false // lister not synced yet
 		}
+		// Index claimed Ports active elsewhere by (net, ip).
 		portFor := map[string]*sdnv1alpha1.Port{} // "net|ip" -> Port
 		for _, p := range all {
 			if p.Labels[sdnv1alpha1.LabelClaimUID] == "" || p.Spec.IP == "" || p.Spec.Node == "" || p.Spec.Node == selfName {
@@ -901,53 +875,26 @@ func watchGuestAnnouncements(ctx context.Context, ports sdnv1alpha1listers.PortL
 				portFor[fmt.Sprintf("%d|%s", n, p.Spec.IP)] = p
 			}
 		}
+		out := map[string]announceTarget{} // Port name -> handle
 		for _, v := range veths {
 			for _, ip := range v.IPs {
-				p := portFor[fmt.Sprintf("%d|%s", v.Net, ip.String())]
-				if p == nil {
-					continue
+				if p := portFor[fmt.Sprintf("%d|%s", v.Net, ip.String())]; p != nil {
+					out[p.Name] = announceTarget{ifindex: v.Ifindex, mac: v.MAC, ip: ip}
 				}
-				desired[p.Name] = target{ifindex: v.Ifindex, mac: v.MAC, ip: ip}
 			}
 		}
-
-		mu.Lock()
-		defer mu.Unlock()
-		for name, t := range desired {
-			if _, ok := running[name]; ok {
-				continue
-			}
-			wctx, cancel := context.WithCancel(ctx)
-			running[name] = cancel
-			log.Info("watching for migrated guest announcement", "port", name, "ip", t.ip.String())
-			go func(name, ip string, t target) {
-				err := datapath.WatchGuestAnnounce(wctx, t.ifindex, t.mac, t.ip)
-				mu.Lock()
-				delete(running, name) // let reconcile restart us if still desired
-				mu.Unlock()
-				if err == nil {
-					fire(name, ip)
-				}
-			}(name, t.ip.String(), t)
-		}
-		for name, cancel := range running {
-			if _, ok := desired[name]; !ok {
-				cancel()
-				delete(running, name)
-			}
-		}
+		return out, true
 	}
-
-	tick := time.NewTicker(2 * time.Second)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
+	fire := func(name string, t announceTarget) {
+		// The guest is live on this node; take the Port.
+		patch := []byte(fmt.Sprintf(`{"spec":{"node":%q,"nodeIP":%q}}`, selfName, selfIP))
+		if _, err := sdn.SdnV1alpha1().Ports().Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+			log.Error("flip port to self on guest announcement", "port", name, "err", err)
 			return
-		case <-tick.C:
-			reconcile()
 		}
+		log.Info("migration cutover driven by guest announcement", "port", name, "ip", t.ip.String(), "node", selfName)
 	}
+	superviseAnnouncements(ctx, desired, fire, log)
 }
 
 // releaseSeveredPort handles a terminating Port on this node: sever the live

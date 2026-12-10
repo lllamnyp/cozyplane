@@ -21,13 +21,13 @@ package v1alpha1
 // PortClaimSpecApplyConfiguration represents a declarative configuration of the PortClaimSpec type for use
 // with apply.
 //
-// PortClaimSpec requests a VPC interface identity that outlives the pods binding it.
+// PortClaimSpec requests an interface identity that outlives the pods binding it.
 type PortClaimSpecApplyConfiguration struct {
-	// VPCRef is the VPC the claim's Port lives in; empty namespace means the claim's namespace.
+	// VPCRef is the VPC the claim's Port lives in; empty namespace means the claim's namespace, and no VPCRef means the default network.
 	VPCRef *VPCRefApplyConfiguration `json:"vpcRef,omitempty"`
 	// MAC is the requested interface MAC address; empty means one is generated at first bind.
 	MAC *string `json:"mac,omitempty"`
-	// IP is the requested VPC address; empty means one is allocated at first bind.
+	// IP is the requested VPC address; empty means one is allocated at first bind. Refused on the default network.
 	IP *string `json:"ip,omitempty"`
 }
 

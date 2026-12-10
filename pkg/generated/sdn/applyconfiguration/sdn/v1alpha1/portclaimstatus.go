@@ -27,8 +27,10 @@ import (
 //
 // PortClaimStatus is the identity pinned to the claim.
 type PortClaimStatusApplyConfiguration struct {
-	// IP is the VPC address pinned to the claim.
+	// IP is the address pinned to the claim, the first of IPs.
 	IP *string `json:"ip,omitempty"`
+	// IPs are the addresses pinned to the claim, one per family.
+	IPs []string `json:"ips,omitempty"`
 	// MAC is the interface MAC address pinned to the claim.
 	MAC *string `json:"mac,omitempty"`
 	// Conditions represent the latest available observations.
@@ -46,6 +48,16 @@ func PortClaimStatus() *PortClaimStatusApplyConfiguration {
 // If called multiple times, the IP field is set to the value of the last call.
 func (b *PortClaimStatusApplyConfiguration) WithIP(value string) *PortClaimStatusApplyConfiguration {
 	b.IP = &value
+	return b
+}
+
+// WithIPs adds the given value to the IPs field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the IPs field.
+func (b *PortClaimStatusApplyConfiguration) WithIPs(values ...string) *PortClaimStatusApplyConfiguration {
+	for i := range values {
+		b.IPs = append(b.IPs, values[i])
+	}
 	return b
 }
 
