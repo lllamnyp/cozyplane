@@ -1952,30 +1952,30 @@ kind: PortClaim
 metadata: {name: pc2, namespace: team-a}
 spec: {vpcRef: {name: vpc-c}, mac: "02:00:00:00:e2:e2", ip: "10.1.0.200"}
 EOF
-# pcA names only its claim: the VPC comes from the PortClaim.
-claimpod team-a pcA "$W2" pc1
-claimpod team-a pcR "$W" pc2
-$K -n team-a wait --for=condition=Ready pod/pcA pod/pcR --timeout=120s >/dev/null
-PC_IP=$(podanno team-a pcA vpc-ip); PC_MAC=$(podanno team-a pcA vpc-mac)
-check "pcA is addressed in the claim's VPC (vpc-c)" "10.1.0" bash -c "echo $PC_IP | cut -d. -f1-3"
-check "c1 -> $PC_IP reaches pcA" "pcA" httpid team-a c1 "$PC_IP"
+# pca names only its claim: the VPC comes from the PortClaim.
+claimpod team-a pca "$W2" pc1
+claimpod team-a pcr "$W" pc2
+$K -n team-a wait --for=condition=Ready pod/pca pod/pcr --timeout=120s >/dev/null
+PC_IP=$(podanno team-a pca vpc-ip); PC_MAC=$(podanno team-a pca vpc-mac)
+check "pca is addressed in the claim's VPC (vpc-c)" "10.1.0" bash -c "echo $PC_IP | cut -d. -f1-3"
+check "c1 -> $PC_IP reaches pca" "pca" httpid team-a c1 "$PC_IP"
 check "a PortClaim's requested IP and MAC are honoured" "10.1.0.200/02:00:00:00:e2:e2" \
-  bash -c "echo $(podanno team-a pcR vpc-ip)/$(podanno team-a pcR vpc-mac)"
+  bash -c "echo $(podanno team-a pcr vpc-ip)/$(podanno team-a pcr vpc-mac)"
 
-$K -n team-a delete pod pcA --wait=true >/dev/null
+$K -n team-a delete pod pca --wait=true >/dev/null
 for _ in $(seq 1 20); do [ -z "$(claimport team-a pc1 spec.node)" ] && break; sleep 1; done
 check "the claimed Port survives its pod, detached" "$PC_IP|" \
   bash -c "echo \"$(claimport team-a pc1 spec.ip)|$(claimport team-a pc1 spec.node)\""
 check "the PortClaim's status keeps the pinned identity" "$PC_IP/$PC_MAC" \
   bash -c "$K -n team-a get portclaim pc1 -o jsonpath='{.status.ip}/{.status.mac}'"
 
-claimpod team-a pcB "$W" pc1
-$K -n team-a wait --for=condition=Ready pod/pcB --timeout=120s >/dev/null
+claimpod team-a pcb "$W" pc1
+$K -n team-a wait --for=condition=Ready pod/pcb --timeout=120s >/dev/null
 check "a new pod on another node gets the same IP and MAC" "$PC_IP/$PC_MAC" \
-  bash -c "echo $(podanno team-a pcB vpc-ip)/$(podanno team-a pcB vpc-mac)"
-check "c1 -> $PC_IP now reaches pcB" "pcB" httpid team-a c1 "$PC_IP"
+  bash -c "echo $(podanno team-a pcb vpc-ip)/$(podanno team-a pcb vpc-mac)"
+check "c1 -> $PC_IP now reaches pcb" "pcb" httpid team-a c1 "$PC_IP"
 
-$K -n team-a delete pod pcB pcR --wait=true >/dev/null
+$K -n team-a delete pod pcb pcr --wait=true >/dev/null
 $K -n team-a delete portclaim pc1 pc2 --wait=true --timeout=60s >/dev/null
 check "deleting the PortClaim frees its Port" "" claimport team-a pc1 metadata.name
 
@@ -1990,41 +1990,41 @@ EOF
 podips() { $K -n "$1" get pod "$2" -o jsonpath='{range .status.podIPs[*]}{.ip}{","}{end}'; }
 podmac() { $K -n "$1" exec "$2" -- cat /sys/class/net/eth0/address; }
 cliget() { $K exec cli -- wget -qO- -T4 "http://$1/" 2>/dev/null; }
-claimpod pcdef dA "$W" vm1
-$K -n pcdef wait --for=condition=Ready pod/dA --timeout=120s >/dev/null
-D_IPS=$(podips pcdef dA); D_IP=${D_IPS%%,*}; D_MAC=$(podmac pcdef dA)
-check "the PortClaim's status pins dA's addresses and MAC" "$D_IPS/$D_MAC" \
+claimpod pcdef da "$W" vm1
+$K -n pcdef wait --for=condition=Ready pod/da --timeout=120s >/dev/null
+D_IPS=$(podips pcdef da); D_IP=${D_IPS%%,*}; D_MAC=$(podmac pcdef da)
+check "the PortClaim's status pins da's addresses and MAC" "$D_IPS/$D_MAC" \
   bash -c "$K -n pcdef get portclaim vm1 -o jsonpath='{range .status.ips[*]}{@}{\",\"}{end}/{.status.mac}'"
-check "cli -> $D_IP reaches dA" "dA" cliget "$D_IP"
+check "cli -> $D_IP reaches da" "da" cliget "$D_IP"
 
-# A second pod while dA runs is a migration target: same identity, and dA keeps the traffic.
-claimpod pcdef dB "$W2" vm1
-$K -n pcdef wait --for=condition=Ready pod/dB --timeout=120s >/dev/null
+# A second pod while da runs is a migration target: same identity, and da keeps the traffic.
+claimpod pcdef db "$W2" vm1
+$K -n pcdef wait --for=condition=Ready pod/db --timeout=120s >/dev/null
 check "a staged target gets the same addresses and MAC" "$D_IPS/$D_MAC" \
-  bash -c "echo $(podips pcdef dB)/$(podmac pcdef dB)"
-check "while both run, $D_IP still reaches dA (cli shares dB's node)" "dA" cliget "$D_IP"
+  bash -c "echo $(podips pcdef db)/$(podmac pcdef db)"
+check "while both run, $D_IP still reaches da (cli shares db's node)" "da" cliget "$D_IP"
 
-$K -n pcdef delete pod dA --wait=true >/dev/null
-for _ in $(seq 1 20); do [ "$(cliget "$D_IP")" = "dB" ] && break; sleep 1; done
-check "after the source exits, $D_IP reaches dB" "dB" cliget "$D_IP"
+$K -n pcdef delete pod da --wait=true >/dev/null
+for _ in $(seq 1 20); do [ "$(cliget "$D_IP")" = "db" ] && break; sleep 1; done
+check "after the source exits, $D_IP reaches db" "db" cliget "$D_IP"
 
-$K -n pcdef delete pod dB --wait=true >/dev/null
-claimpod pcdef dC "$W" vm1
-$K -n pcdef wait --for=condition=Ready pod/dC --timeout=120s >/dev/null
+$K -n pcdef delete pod db --wait=true >/dev/null
+claimpod pcdef dc "$W" vm1
+$K -n pcdef wait --for=condition=Ready pod/dc --timeout=120s >/dev/null
 check "a restarted pod gets the same addresses and MAC" "$D_IPS/$D_MAC" \
-  bash -c "echo $(podips pcdef dC)/$(podmac pcdef dC)"
-for _ in $(seq 1 20); do [ "$(cliget "$D_IP")" = "dC" ] && break; sleep 1; done
-check "cli -> $D_IP reaches dC" "dC" cliget "$D_IP"
+  bash -c "echo $(podips pcdef dc)/$(podmac pcdef dc)"
+for _ in $(seq 1 20); do [ "$(cliget "$D_IP")" = "dc" ] && break; sleep 1; done
+check "cli -> $D_IP reaches dc" "dc" cliget "$D_IP"
 
 # A second pod on the holder's node (a rolling update with surge) takes the address; the first keeps running.
-claimpod pcdef dD "$W" vm1
-$K -n pcdef wait --for=condition=Ready pod/dD --timeout=120s >/dev/null
-for _ in $(seq 1 20); do [ "$(cliget "$D_IP")" = "dD" ] && break; sleep 1; done
-check "a second pod on the holder's node takes $D_IP" "dD" cliget "$D_IP"
-$K -n pcdef delete pod dC --wait=true >/dev/null
-check "the old pod's exit leaves $D_IP with dD" "dD" cliget "$D_IP"
+claimpod pcdef dd "$W" vm1
+$K -n pcdef wait --for=condition=Ready pod/dd --timeout=120s >/dev/null
+for _ in $(seq 1 20); do [ "$(cliget "$D_IP")" = "dd" ] && break; sleep 1; done
+check "a second pod on the holder's node takes $D_IP" "dd" cliget "$D_IP"
+$K -n pcdef delete pod dc --wait=true >/dev/null
+check "the old pod's exit leaves $D_IP with dd" "dd" cliget "$D_IP"
 
-$K -n pcdef delete pod dD --wait=true >/dev/null
+$K -n pcdef delete pod dd --wait=true >/dev/null
 $K -n pcdef delete portclaim vm1 --wait=true --timeout=60s >/dev/null
 # By address, not label: a record handed to a pod would also lose the claim's labels.
 D_LEFT=$($K get fabricips -o jsonpath='{range .items[*]}{.spec.address}{"\n"}{end}' | grep -Fx -f <(tr ',' '\n' <<<"${D_IPS%,}"))
