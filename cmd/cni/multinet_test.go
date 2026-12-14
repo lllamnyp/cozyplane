@@ -56,7 +56,7 @@ func TestParseNetworkSelections(t *testing.T) {
 			{Name: "a", Namespace: "tenant", Interface: "net1"},
 			{Name: "b", Namespace: "tenant", Interface: "net2"},
 		}},
-		{name: "broken json", value: `[{"name":`, err: "parse k8s.cni.cncf.io/networks"},
+		{name: "broken json", value: `[{"name":`, err: "parse k8s.v1.cni.cncf.io/networks"},
 		{name: "no name", value: `[{"namespace":"x"}]`, err: "names no network"},
 		{name: "eth0 is taken", value: "blue@eth0", err: "requested twice"},
 		{name: "duplicate interface", value: "a@x,b@x", err: "requested twice"},

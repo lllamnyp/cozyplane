@@ -2,7 +2,7 @@
 
 A pod — in practice a KubeVirt VM's launcher — may need an interface in more than one VPC: a router or firewall appliance between a private VPC and a public one, a management network beside a service network, a database reachable from two tenants' VPCs without peering them. Public clouds model this as a secondary network interface (an OCI secondary VNIC, an AWS secondary ENI), each in its own subnet and each able to carry its own public address.
 
-cozyplane attaches every interface itself ([design.md](design.md) §9): the single CNI realises every attachment, with no meta-plugin in front of it. It speaks the Network Plumbing Working Group's multi-network contract, because that is the one KubeVirt describes a VM's second NIC with: the pod selects networks in `k8s.cni.cncf.io/networks`, each network is a `NetworkAttachmentDefinition`, and the plugin reports what it attached in `k8s.cni.cncf.io/network-status`.
+cozyplane attaches every interface itself ([design.md](design.md) §9): the single CNI realises every attachment, with no meta-plugin in front of it. It speaks the Network Plumbing Working Group's multi-network contract, because that is the one KubeVirt describes a VM's second NIC with: the pod selects networks in `k8s.v1.cni.cncf.io/networks`, each network is a `NetworkAttachmentDefinition`, and the plugin reports what it attached in `k8s.v1.cni.cncf.io/network-status`.
 
 ## The contract
 
@@ -20,12 +20,12 @@ spec:
 kind: Pod
 metadata:
   annotations:
-    k8s.cni.cncf.io/networks: vpc-b            # or [{"name":"vpc-b","interface":"net1"}]
+    k8s.v1.cni.cncf.io/networks: vpc-b            # or [{"name":"vpc-b","interface":"net1"}]
 ```
 
 `vpc` takes the `sdn.cozystack.io/vpc` syntax: `<vpc>` in the pod's namespace, or `<owner-ns>/<vpc>`. Only the `NetworkAttachmentDefinition` CRD is needed, not Multus: the plugin reads the definitions itself (the agent's ServiceAccount gets `get` on them), and KubeVirt reads them too, to create the launcher pod.
 
-In the primary ADD the plugin reads the pod's selection, in either form the contract allows — the short `<name>`, `<namespace>/<name>`, `…@<interface>` list or the JSON list of selection elements — and, for each network, resolves its definition, refuses one for any plugin but cozyplane (nothing else would run it) and attaches the interface the element names, `net<N>` when it names none. KubeVirt names the interface `pod<hash of the network name>` and expects to find it when the VM starts, so the interfaces are created before the ADD returns, and if one of them fails the ADD fails with the others released. An element's `mac` is applied when no PortClaim pins another; `ips` is refused, since the address comes from the VPC or its PortClaim. The plugin then writes `k8s.cni.cncf.io/network-status`: `eth0` marked `default`, then one entry per network with its interface, address and MAC. KubeVirt keys a VM's interfaces by that annotation, so without it a network added to a running VM never reaches the guest.
+In the primary ADD the plugin reads the pod's selection, in either form the contract allows — the short `<name>`, `<namespace>/<name>`, `…@<interface>` list or the JSON list of selection elements — and, for each network, resolves its definition, refuses one for any plugin but cozyplane (nothing else would run it) and attaches the interface the element names, `net<N>` when it names none. KubeVirt names the interface `pod<hash of the network name>` and expects to find it when the VM starts, so the interfaces are created before the ADD returns, and if one of them fails the ADD fails with the others released. An element's `mac` is applied when no PortClaim pins another; `ips` is refused, since the address comes from the VPC or its PortClaim. The plugin then writes `k8s.v1.cni.cncf.io/network-status`: `eth0` marked `default`, then one entry per network with its interface, address and MAC. KubeVirt keys a VM's interfaces by that annotation, so without it a network added to a running VM never reaches the guest.
 
 The kubelet issues one DEL, for `eth0`, and the plugin releases the secondary interfaces with it.
 

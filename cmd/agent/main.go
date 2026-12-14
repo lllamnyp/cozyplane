@@ -104,7 +104,7 @@ func main() {
 	flag.StringVar(&cniConfName, "cni-conf-name", defaultCNIConfFile,
 		"filename for the CNI conflist in /etc/cni/net.d (lower sorts first, winning over other CNIs)")
 	flag.StringVar(&multiNetwork, "multi-network", "native",
-		"who serves a pod's k8s.cni.cncf.io/networks selection: native (cozyplane attaches the networks and writes network-status itself) or delegate (a meta-plugin such as Multus in front of cozyplane does, and calls cozyplane per interface)")
+		"who serves a pod's k8s.v1.cni.cncf.io/networks selection: native (cozyplane attaches the networks and writes network-status itself) or delegate (a meta-plugin such as Multus in front of cozyplane does, and calls cozyplane per interface)")
 	flag.UintVar(&genevePort, "geneve-port", datapath.GenevePort,
 		"Geneve UDP destination port (use a non-default port to coexist with another overlay on 6081)")
 	flag.StringVar(&clusterCIDR, "cluster-cidr", "",

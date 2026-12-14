@@ -123,8 +123,8 @@ type NetConf struct {
 	// NetworkAttachmentDefinition the pod selects: by cozyplane itself in native mode, or by a meta-plugin
 	// such as Multus that delegates an interface other than eth0 to cozyplane.
 	VPC string `json:"vpc,omitempty"`
-	// MultiNetwork says who serves the pod's k8s.cni.cncf.io/networks selection. "native" (the default)
-	// has the primary ADD attach every selected network and write k8s.cni.cncf.io/network-status itself;
+	// MultiNetwork says who serves the pod's k8s.v1.cni.cncf.io/networks selection. "native" (the default)
+	// has the primary ADD attach every selected network and write k8s.v1.cni.cncf.io/network-status itself;
 	// "delegate" leaves both to a meta-plugin in front of cozyplane, which would otherwise attach them twice.
 	MultiNetwork string `json:"multiNetwork,omitempty"`
 }

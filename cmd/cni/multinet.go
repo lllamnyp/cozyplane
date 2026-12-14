@@ -17,8 +17,8 @@ limitations under the License.
 package main
 
 // Native multi-network (docs/secondary-attachments.md): the primary ADD reads the
-// pod's k8s.cni.cncf.io/networks selection, attaches every selected network as a
-// secondary VPC interface and reports them all in k8s.cni.cncf.io/network-status.
+// pod's k8s.v1.cni.cncf.io/networks selection, attaches every selected network as a
+// secondary VPC interface and reports them all in k8s.v1.cni.cncf.io/network-status.
 // That is the whole contract KubeVirt holds a multi-network CNI to, so a VM gets
 // its secondary NICs with no meta-plugin in front of cozyplane.
 
@@ -39,8 +39,8 @@ import (
 )
 
 const (
-	networksAnnotation      = "k8s.cni.cncf.io/networks"
-	networkStatusAnnotation = "k8s.cni.cncf.io/network-status"
+	networksAnnotation      = "k8s.v1.cni.cncf.io/networks"
+	networkStatusAnnotation = "k8s.v1.cni.cncf.io/network-status"
 
 	// maxIfNameLen is IFNAMSIZ minus the terminating NUL.
 	maxIfNameLen = 15
@@ -61,7 +61,7 @@ type networkSelection struct {
 // ref is the selected NetworkAttachmentDefinition as "<namespace>/<name>", the name network-status reports.
 func (s networkSelection) ref() string { return s.Namespace + "/" + s.Name }
 
-// parseNetworkSelections reads a k8s.cni.cncf.io/networks value: either a JSON list of selection
+// parseNetworkSelections reads a k8s.v1.cni.cncf.io/networks value: either a JSON list of selection
 // elements, or the short form, a comma-separated list of "<name>", "<namespace>/<name>" and either
 // one followed by "@<interface>". An element that names no namespace selects from the pod's, and one
 // that names no interface gets net<N>, N being its position counted from one, as Multus names them.
@@ -186,7 +186,7 @@ var getNADConfig = func(ctx context.Context, namespace, name string) (string, er
 	return nad.Spec.Config, nil
 }
 
-// networkStatus is one entry of k8s.cni.cncf.io/network-status.
+// networkStatus is one entry of k8s.v1.cni.cncf.io/network-status.
 type networkStatus struct {
 	Name      string   `json:"name"`
 	Interface string   `json:"interface,omitempty"`

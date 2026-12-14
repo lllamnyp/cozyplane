@@ -296,7 +296,7 @@ The CNI natively understands **multiple attachments per pod**:
   additional interfaces by the single CNI — no meta-CNI, no `net-attach-def`
   chaining. Multus goes away.
 
-The first step is in: cozyplane serves the multi-network contract KubeVirt uses — a pod's `k8s.cni.cncf.io/networks` selection of `NetworkAttachmentDefinition`s, answered with `k8s.cni.cncf.io/network-status` — itself, so a VM's secondary NICs need no meta-plugin; a cluster that keeps one runs cozyplane in delegate mode. See [secondary-attachments.md](secondary-attachments.md).
+The first step is in: cozyplane serves the multi-network contract KubeVirt uses — a pod's `k8s.v1.cni.cncf.io/networks` selection of `NetworkAttachmentDefinition`s, answered with `k8s.v1.cni.cncf.io/network-status` — itself, so a VM's secondary NICs need no meta-plugin; a cluster that keeps one runs cozyplane in delegate mode. See [secondary-attachments.md](secondary-attachments.md).
 
 ## 10. Controlled doors: Services, DNS, metadata, egress
 
