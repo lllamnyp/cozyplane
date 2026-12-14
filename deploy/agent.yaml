@@ -87,6 +87,12 @@ rules:
   - apiGroups: ["sdn.cozystack.io"]
     resources: ["hostfirewalls"]
     verbs: ["get", "list", "watch"]
+  # NetworkAttachmentDefinitions: in native multi-network mode the CNI plugin
+  # reads the definitions a pod selects to learn which VPC each one joins
+  # (docs/secondary-attachments.md).
+  - apiGroups: ["k8s.cni.cncf.io"]
+    resources: ["network-attachment-definitions"]
+    verbs: ["get"]
   # PortClaims: the CNI plugin binds a pod to the claim its annotation names.
   - apiGroups: ["sdn.cozystack.io"]
     resources: ["portclaims"]

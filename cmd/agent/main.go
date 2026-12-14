@@ -72,7 +72,7 @@ const (
   "cniVersion": "1.0.0",
   "name": "cozyplane",
   "plugins": [
-    { "type": "cozyplane", "mtu": %d }
+    { "type": "cozyplane", "mtu": %d, "multiNetwork": %q }
   ]
 }
 `
@@ -89,6 +89,7 @@ func main() {
 		mtu           int
 		vni           uint
 		cniConfName   string
+		multiNetwork  string
 		genevePort    uint
 		clusterCIDR   string
 		internalCIDRs string
@@ -102,6 +103,8 @@ func main() {
 	flag.UintVar(&vni, "vni", uint(datapath.DefaultVNI), "VNI for the default network")
 	flag.StringVar(&cniConfName, "cni-conf-name", defaultCNIConfFile,
 		"filename for the CNI conflist in /etc/cni/net.d (lower sorts first, winning over other CNIs)")
+	flag.StringVar(&multiNetwork, "multi-network", "native",
+		"who serves a pod's k8s.cni.cncf.io/networks selection: native (cozyplane attaches the networks and writes network-status itself) or delegate (a meta-plugin such as Multus in front of cozyplane does, and calls cozyplane per interface)")
 	flag.UintVar(&genevePort, "geneve-port", datapath.GenevePort,
 		"Geneve UDP destination port (use a non-default port to coexist with another overlay on 6081)")
 	flag.StringVar(&clusterCIDR, "cluster-cidr", "",
@@ -126,6 +129,10 @@ func main() {
 	// log package (and any dependency using it) through the same handler.
 	slog.SetDefault(log)
 
+	if multiNetwork != "native" && multiNetwork != "delegate" {
+		log.Error("--multi-network must be native or delegate", "value", multiNetwork)
+		os.Exit(1)
+	}
 	if nodeName == "" {
 		log.Error("NODE_NAME must be set (downward API)")
 		os.Exit(1)
@@ -140,13 +147,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := run(nodeName, mtu, uint32(vni), cniConfName, uint16(genevePort), clusterCIDR, internalCIDRs, masqMode, vpcDNS, clusterDNSIPs, metricsAddr, metricsSecure, log); err != nil {
+	if err := run(nodeName, mtu, uint32(vni), cniConfName, multiNetwork, uint16(genevePort), clusterCIDR, internalCIDRs, masqMode, vpcDNS, clusterDNSIPs, metricsAddr, metricsSecure, log); err != nil {
 		log.Error("agent failed", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort uint16, clusterCIDR, internalCIDRs, masqMode string, vpcDNS bool, clusterDNSIPs, metricsAddr string, metricsSecure bool, log *slog.Logger) error {
+func run(nodeName string, mtu int, vni uint32, cniConfName, multiNetwork string, genevePort uint16, clusterCIDR, internalCIDRs, masqMode string, vpcDNS bool, clusterDNSIPs, metricsAddr string, metricsSecure bool, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -482,7 +489,7 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	}
 
 	// Datapath is up and remotes are syncing; expose the CNI to kubelet.
-	if err := writeCNIConf(cniConfName, mtu); err != nil {
+	if err := writeCNIConf(cniConfName, mtu, multiNetwork); err != nil {
 		return fmt.Errorf("write CNI conf: %w", err)
 	}
 	log.Info("CNI configuration installed; agent ready")
@@ -1503,18 +1510,18 @@ func severLocalPort(ctx context.Context, core kubernetes.Interface, localFactory
 	}
 }
 
-func writeCNIConf(name string, mtu int) error {
-	return writeCNIConfIn(cniConfDir, name, mtu)
+func writeCNIConf(name string, mtu int, multiNetwork string) error {
+	return writeCNIConfIn(cniConfDir, name, mtu, multiNetwork)
 }
 
 // writeCNIConfIn installs the conflist as dir/name and removes any cozyplane conflist left under another name.
 // Kubelet runs the lexically first conflist, so a renamed one (moved behind a meta-plugin's, say) would
 // otherwise stay in charge on every node it was ever written to.
-func writeCNIConfIn(dir, name string, mtu int) error {
+func writeCNIConfIn(dir, name string, mtu int, multiNetwork string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	body := fmt.Sprintf(cniConfBody, mtu)
+	body := fmt.Sprintf(cniConfBody, mtu, multiNetwork)
 	tmp := filepath.Join(dir, "."+name+".tmp")
 	if err := os.WriteFile(tmp, []byte(body), 0o644); err != nil {
 		return err
