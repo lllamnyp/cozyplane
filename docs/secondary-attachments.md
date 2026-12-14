@@ -2,13 +2,13 @@
 
 A pod — in practice a KubeVirt VM's launcher — may need an interface in more than one VPC: a router or firewall appliance between a private VPC and a public one, a management network beside a service network, a database reachable from two tenants' VPCs without peering them. Public clouds model this as a secondary network interface (an OCI secondary VNIC, an AWS secondary ENI), each in its own subnet and each able to carry its own public address.
 
-cozyplane's own answer is native multi-attach ([design.md](design.md) §9): the single CNI realises every attachment, no meta-plugin. That is still the direction for a standalone install. This document describes the shape that works **today**, where a cluster already runs Multus — Cozystack does — and KubeVirt describes a VM's second NIC only as a Multus network.
+cozyplane attaches every interface itself ([design.md](design.md) §9): the single CNI realises every attachment, with no meta-plugin in front of it. It speaks the Network Plumbing Working Group's multi-network contract, because that is the one KubeVirt describes a VM's second NIC with: the pod selects networks in `k8s.cni.cncf.io/networks`, each network is a `NetworkAttachmentDefinition`, and the plugin reports what it attached in `k8s.cni.cncf.io/network-status`.
 
 ## The contract
 
 The primary interface (`eth0`) is unchanged: default network, or a VPC through `sdn.cozystack.io/vpc` / `sdn.cozystack.io/port-claim`, with its fabric IP and bridge.
 
-Every other interface comes from a meta-plugin delegating to cozyplane with a network configuration that names a VPC:
+Every other interface is a network the pod selects, defined by a `NetworkAttachmentDefinition` that names a VPC:
 
 ```yaml
 apiVersion: k8s.cni.cncf.io/v1
@@ -16,17 +16,26 @@ kind: NetworkAttachmentDefinition
 metadata: {name: vpc-b, namespace: tenant-a}
 spec:
   config: '{"cniVersion": "1.0.0", "type": "cozyplane", "vpc": "vpc-b"}'
+---
+kind: Pod
+metadata:
+  annotations:
+    k8s.cni.cncf.io/networks: vpc-b            # or [{"name":"vpc-b","interface":"net1"}]
 ```
 
-The meta-plugin has to be what kubelet runs: kubelet takes the lexically first conflist in `/etc/cni/net.d`, and Multus writes `00-multus.conf`, so cozyplane's own conflist must sort after it (`cniConfName: 05-cozyplane.conflist`, say) and be named as Multus's primary network. The agent removes a cozyplane conflist it finds under any other name, so renaming it on a running cluster does not leave the old file in charge.
+`vpc` takes the `sdn.cozystack.io/vpc` syntax: `<vpc>` in the pod's namespace, or `<owner-ns>/<vpc>`. Only the `NetworkAttachmentDefinition` CRD is needed, not Multus: the plugin reads the definitions itself (the agent's ServiceAccount gets `get` on them), and KubeVirt reads them too, to create the launcher pod.
 
-`vpc` takes the `sdn.cozystack.io/vpc` syntax: `<vpc>` in the pod's namespace, or `<owner-ns>/<vpc>`. The plugin recognises a secondary attachment by the interface name it is asked for (anything but `eth0`) and refuses one whose configuration names no VPC.
+In the primary ADD the plugin reads the pod's selection, in either form the contract allows — the short `<name>`, `<namespace>/<name>`, `…@<interface>` list or the JSON list of selection elements — and, for each network, resolves its definition, refuses one for any plugin but cozyplane (nothing else would run it) and attaches the interface the element names, `net<N>` when it names none. KubeVirt names the interface `pod<hash of the network name>` and expects to find it when the VM starts, so the interfaces are created before the ADD returns, and if one of them fails the ADD fails with the others released. An element's `mac` is applied when no PortClaim pins another; `ips` is refused, since the address comes from the VPC or its PortClaim. The plugin then writes `k8s.cni.cncf.io/network-status`: `eth0` marked `default`, then one entry per network with its interface, address and MAC. KubeVirt keys a VM's interfaces by that annotation, so without it a network added to a running VM never reaches the guest.
+
+The kubelet issues one DEL, for `eth0`, and the plugin releases the secondary interfaces with it.
+
+A cluster that does run a meta-plugin in front of cozyplane sets `multiNetwork: delegate` (the agent's `--multi-network=delegate`): the primary ADD then ignores the selection, and the meta-plugin calls cozyplane once per interface with the definition's configuration and writes `network-status` itself. The plugin recognises such a call by the interface name it is asked for (anything but `eth0`) and refuses one whose configuration names no VPC. Both modes at once would attach every network twice, which is why the mode is explicit.
 
 What a secondary interface gets:
 
 - **A VPC address, nothing else.** No fabric IP, no bridge, no default route: kubelet probes, Services and the underlay keep using `eth0`. Inside the pod the interface carries its VPC address as a host route plus a route to the VPC's own range through the on-link hop (`169.254.1.1` / `fe80::1`), answered by its host veth exactly as on `eth0`.
 - **The same authorisation as a primary attachment.** A `VPCBinding` in the pod's namespace must name the VPC; the network configuration is not trusted to grant anything.
-- **Its own Port**, labelled `sdn.cozystack.io/pod-interface: <ifname>`. The label keeps the two DELs apart: the runtime releases each interface separately, and the primary DEL skips labelled Ports.
+- **Its own Port**, labelled `sdn.cozystack.io/pod-interface: <ifname>`. The primary DEL finds the interfaces to release through the label; in delegate mode it skips them, since the meta-plugin releases each interface separately.
 - **Security groups and floating IPs per address.** Membership is computed per Port from the pod's labels, and a `FloatingIP` targets a VPC address, so each interface can carry its own public address.
 
 ## Pinned identity: PortClaims for secondary interfaces
@@ -57,7 +66,7 @@ The `PortClaim` controller indexes pods by both annotations and follows the prim
 
 ## What is not covered
 
-- **Hot attach and detach.** An attachment is made when the pod sandbox is created, so adding or removing a network takes effect with a new launcher pod.
+- **Hot attach and detach in place.** An attachment is made when the pod sandbox is created. KubeVirt adds or removes a network on a running VM by live-migrating it: the target launcher is created with the new selection and reports it in `network-status`. Changing the selection on a running pod changes nothing.
 - **Routes beyond the VPC's own range.** A secondary interface routes only its VPC's CIDR; peered ranges and `RouteTable` destinations stay on the primary interface unless the guest adds routes of its own.
 - **Multiple interfaces into one VPC**, and secondary private addresses on one interface.
-- **Native multi-attach** without a meta-plugin (design.md §9) — the tenant-facing shape (a network list on the VM) does not change when it lands.
+- **Networks of other plugins** (`bridge`, `macvlan`, SR-IOV) beside cozyplane's. They need a meta-plugin, and with one the cluster runs in delegate mode.
