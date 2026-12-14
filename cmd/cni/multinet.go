@@ -34,6 +34,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 )
@@ -166,10 +167,21 @@ var getNADConfig = func(ctx context.Context, namespace, name string) (string, er
 	if err != nil {
 		return "", err
 	}
-	raw, err := core.Discovery().RESTClient().Get().
+	return nadConfigFrom(ctx, core.Discovery().RESTClient(), namespace, name)
+}
+
+// nadConfigFrom reads a NetworkAttachmentDefinition's spec.config through rc.
+func nadConfigFrom(ctx context.Context, rc rest.Interface, namespace, name string) (string, error) {
+	raw, err := rc.Get().
 		AbsPath("/apis/k8s.cni.cncf.io/v1/namespaces", namespace, "network-attachment-definitions", name).
 		DoRaw(ctx)
 	if err != nil {
+		// The discovery client decodes no API errors, so a refusal reads as
+		// "unknown"; the body still carries the server's Status.
+		var status metav1.Status
+		if json.Unmarshal(raw, &status) == nil && status.Kind == "Status" && status.Message != "" {
+			err = &apierrors.StatusError{ErrStatus: status}
+		}
 		if apierrors.IsNotFound(err) {
 			return "", fmt.Errorf("NetworkAttachmentDefinition %s/%s not found", namespace, name)
 		}
