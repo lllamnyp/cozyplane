@@ -50,6 +50,10 @@ type PortClaimListerExpansion interface{}
 // PortClaimNamespaceLister.
 type PortClaimNamespaceListerExpansion interface{}
 
+// ProviderNetworkListerExpansion allows custom methods to be added to
+// ProviderNetworkLister.
+type ProviderNetworkListerExpansion interface{}
+
 // RouteListerExpansion allows custom methods to be added to
 // RouteLister.
 type RouteListerExpansion interface{}

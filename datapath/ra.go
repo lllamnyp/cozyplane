@@ -110,7 +110,9 @@ func raEligible(l netlink.Link) net.IP {
 		return nil
 	}
 	rawNet, ips, _, ok := parseVethAlias(l.Attrs().Alias)
-	if !ok || PortNet(rawNet) == 0 || rawNet&PortGatewayFlag != 0 {
+	// A VLAN Port's router is the external network's, which advertises for
+	// itself (docs/vlan-vpc.md §5.4).
+	if !ok || PortNet(rawNet) == 0 || rawNet&(PortGatewayFlag|PortVLANFlag) != 0 {
 		return nil
 	}
 	for _, ip := range ips {

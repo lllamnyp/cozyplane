@@ -27,10 +27,12 @@ import (
 	natgatewaystorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/natgateway"
 	portstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/port"
 	portclaimstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/portclaim"
+	providernetworkstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/providernetwork"
 	routestorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/route"
 	routetablestorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/routetable"
 	securitygroupstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/securitygroup"
 	servicevipstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/servicevip"
+	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/vlanvpc"
 	vpcstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpc"
 	vpcbindingstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpcbinding"
 	vpcgatewaystorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpcgateway"
@@ -68,15 +70,18 @@ func APIGroupInfo(scheme *runtime.Scheme, codec serializer.CodecFactory, restOpt
 	if err != nil {
 		panic(err)
 	}
-	vpcGatewayREST, vpcGatewayStatusREST, err := vpcgatewaystorage.NewREST(scheme, restOptionsGetter)
+	// The kinds a VLAN-backed VPC refuses (docs/vlan-vpc.md §4.4) look the
+	// VPC up in its store.
+	vlanGuard := &vlanvpc.Guard{GetVPC: vlanvpc.StoreVPCGetter(vpcREST.Store)}
+	vpcGatewayREST, vpcGatewayStatusREST, err := vpcgatewaystorage.NewREST(scheme, restOptionsGetter, vlanGuard)
 	if err != nil {
 		panic(err)
 	}
-	vpcPeeringREST, vpcPeeringStatusREST, err := vpcpeeringstorage.NewREST(scheme, restOptionsGetter, auth)
+	vpcPeeringREST, vpcPeeringStatusREST, err := vpcpeeringstorage.NewREST(scheme, restOptionsGetter, auth, vlanGuard)
 	if err != nil {
 		panic(err)
 	}
-	floatingIPREST, floatingIPStatusREST, err := floatingipstorage.NewREST(scheme, restOptionsGetter)
+	floatingIPREST, floatingIPStatusREST, err := floatingipstorage.NewREST(scheme, restOptionsGetter, vlanGuard)
 	if err != nil {
 		panic(err)
 	}
@@ -84,7 +89,7 @@ func APIGroupInfo(scheme *runtime.Scheme, codec serializer.CodecFactory, restOpt
 	// (services-in-vpc.md, "VIP allocation" layer 2). The twin handles are
 	// late-bound: both stores must exist before either can look the other up.
 	portTwin, vipTwin := &claim.Twin{}, &claim.Twin{}
-	serviceVIPREST, serviceVIPStatusREST, err := servicevipstorage.NewREST(scheme, restOptionsGetter, vipTwin)
+	serviceVIPREST, serviceVIPStatusREST, err := servicevipstorage.NewREST(scheme, restOptionsGetter, vlanGuard, vipTwin)
 	if err != nil {
 		panic(err)
 	}
@@ -98,7 +103,7 @@ func APIGroupInfo(scheme *runtime.Scheme, codec serializer.CodecFactory, restOpt
 	if err != nil {
 		panic(err)
 	}
-	securityGroupREST, securityGroupStatusREST, err := securitygroupstorage.NewREST(scheme, restOptionsGetter)
+	securityGroupREST, securityGroupStatusREST, err := securitygroupstorage.NewREST(scheme, restOptionsGetter, vlanGuard)
 	if err != nil {
 		panic(err)
 	}
@@ -106,11 +111,15 @@ func APIGroupInfo(scheme *runtime.Scheme, codec serializer.CodecFactory, restOpt
 	if err != nil {
 		panic(err)
 	}
-	natGatewayREST, natGatewayStatusREST, err := natgatewaystorage.NewREST(scheme, restOptionsGetter)
+	providerNetworkREST, providerNetworkStatusREST, err := providernetworkstorage.NewREST(scheme, restOptionsGetter)
 	if err != nil {
 		panic(err)
 	}
-	routeTableREST, routeTableStatusREST, err := routetablestorage.NewREST(scheme, restOptionsGetter)
+	natGatewayREST, natGatewayStatusREST, err := natgatewaystorage.NewREST(scheme, restOptionsGetter, vlanGuard)
+	if err != nil {
+		panic(err)
+	}
+	routeTableREST, routeTableStatusREST, err := routetablestorage.NewREST(scheme, restOptionsGetter, vlanGuard)
 	if err != nil {
 		panic(err)
 	}
@@ -139,6 +148,8 @@ func APIGroupInfo(scheme *runtime.Scheme, codec serializer.CodecFactory, restOpt
 	v1alpha1storage["securitygroups/status"] = securityGroupStatusREST
 	v1alpha1storage["hostfirewalls"] = hostFirewallREST
 	v1alpha1storage["hostfirewalls/status"] = hostFirewallStatusREST
+	v1alpha1storage["providernetworks"] = providerNetworkREST
+	v1alpha1storage["providernetworks/status"] = providerNetworkStatusREST
 	v1alpha1storage["natgateways"] = natGatewayREST
 	v1alpha1storage["natgateways/status"] = natGatewayStatusREST
 	v1alpha1storage["routetables"] = routeTableREST

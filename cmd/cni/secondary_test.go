@@ -153,7 +153,7 @@ func TestSecondaryPortCarriesItsInterface(t *testing.T) {
 	vpc := newVPC("team-a", "tenant-b", 200, "10.20.0.0/24")
 	state := &datapath.AgentState{NodeName: "node1", NodeIP: "192.0.2.1"}
 
-	_, _, port, _, err := attachPortOn(t.Context(), client, vpc, "team-a", state, "team-a", "launcher-a", "uid-a", "net1", claimIn("vm1-b", "team-a", "tenant-b"), "", "")
+	_, _, port, _, err := attachPortOn(t.Context(), client, vpc, "team-a", state, "team-a", "launcher-a", "uid-a", "net1", claimIn("vm1-b", "team-a", "tenant-b"), "", "", nil)
 	if err != nil {
 		t.Fatalf("attachPortOn: %v", err)
 	}
@@ -161,7 +161,7 @@ func TestSecondaryPortCarriesItsInterface(t *testing.T) {
 		t.Errorf("interface label = %q, want net1", got)
 	}
 
-	_, _, primary, _, err := attachPort(t.Context(), client, newVPC("team-a", "tenant-a", 100, "10.10.0.0/24"), "team-a", state, "team-a", "launcher-a", "uid-a", nil, "", "")
+	_, _, primary, _, err := attachPort(t.Context(), client, newVPC("team-a", "tenant-a", 100, "10.10.0.0/24"), "team-a", state, "team-a", "launcher-a", "uid-a", nil, "", "", nil)
 	if err != nil {
 		t.Fatalf("attachPort: %v", err)
 	}

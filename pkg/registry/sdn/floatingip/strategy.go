@@ -22,6 +22,7 @@ import (
 	"net"
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
+	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/vlanvpc"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
@@ -60,11 +61,12 @@ func SelectableFields(obj *sdn.FloatingIP) fields.Set {
 type floatingIPStrategy struct {
 	runtime.ObjectTyper
 	names.NameGenerator
+	vlan *vlanvpc.Guard
 }
 
 // NewStrategy creates and returns a floatingIPStrategy instance.
 func NewStrategy(typer runtime.ObjectTyper) floatingIPStrategy {
-	return floatingIPStrategy{typer, names.SimpleNameGenerator}
+	return floatingIPStrategy{typer, names.SimpleNameGenerator, nil}
 }
 
 func (floatingIPStrategy) NamespaceScoped() bool {
@@ -89,8 +91,13 @@ func (floatingIPStrategy) PrepareForUpdate(ctx context.Context, obj, old runtime
 	}
 }
 
-func (floatingIPStrategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
-	return validateFloatingIPSpec(obj.(*sdn.FloatingIP))
+func (s floatingIPStrategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
+	fip := obj.(*sdn.FloatingIP)
+	errs := validateFloatingIPSpec(fip)
+	if err := s.vlan.Refuse(ctx, fip.Namespace, fip.Spec.VPCRef.Name, field.NewPath("spec", "vpcRef"), "FloatingIP"); err != nil {
+		errs = append(errs, err)
+	}
+	return errs
 }
 
 // validateFloatingIPSpec rejects a binding that can never resolve.
@@ -140,13 +147,19 @@ func (floatingIPStrategy) Canonicalize(obj runtime.Object) {
 
 // ValidateUpdate ratchets on the validated fields (see the VPC strategy): an
 // object stored before this validation existed stays editable.
-func (floatingIPStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
+func (s floatingIPStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
 	newFIP := obj.(*sdn.FloatingIP)
 	oldFIP := old.(*sdn.FloatingIP)
 	if newFIP.Spec.Target == oldFIP.Spec.Target && newFIP.Spec.VPCRef == oldFIP.Spec.VPCRef {
 		return field.ErrorList{}
 	}
-	return validateFloatingIPSpec(newFIP)
+	errs := validateFloatingIPSpec(newFIP)
+	if newFIP.Spec.VPCRef != oldFIP.Spec.VPCRef {
+		if err := s.vlan.Refuse(ctx, newFIP.Namespace, newFIP.Spec.VPCRef.Name, field.NewPath("spec", "vpcRef"), "FloatingIP"); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
 }
 
 // WarningsOnUpdate returns warnings for the given update.

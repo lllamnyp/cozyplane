@@ -38,7 +38,9 @@ import (
 
 // LocalPortVeth is a host-side pod/gateway veth with a rebuild alias.
 type LocalPortVeth struct {
-	Net     uint32
+	Net uint32
+	// VLAN is true for a Port of a VLAN-backed VPC.
+	VLAN    bool
 	IPs     []net.IP
 	MAC     net.HardwareAddr
 	Ifindex int
@@ -63,7 +65,7 @@ func ListLocalPortVeths() ([]LocalPortVeth, error) {
 		if !ok {
 			continue
 		}
-		out = append(out, LocalPortVeth{Net: PortNet(rawNet), IPs: ips, MAC: mac, Ifindex: l.Attrs().Index})
+		out = append(out, LocalPortVeth{Net: PortNet(rawNet), VLAN: rawNet&PortVLANFlag != 0, IPs: ips, MAC: mac, Ifindex: l.Attrs().Index})
 	}
 	return out, nil
 }
@@ -81,7 +83,11 @@ func WatchGuestAnnounce(ctx context.Context, ifindex int, expectMAC net.Hardware
 	v4 := vmIP.To4() != nil
 	ethProto := uint16(0x86dd) // IPv6
 	if v4 {
-		ethProto = 0x0806 // ARP
+		// Every ethertype, for ARP and RARP both: QEMU announces a migrated
+		// guest with a RARP from its MAC, which carries no address and is
+		// often the only announcement a guest without virtio guest-announce
+		// makes (docs/vlan-vpc.md §6).
+		ethProto = unix.ETH_P_ALL
 	}
 	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, int(htons(ethProto)))
 	if err != nil {
@@ -99,12 +105,20 @@ func WatchGuestAnnounce(ctx context.Context, ifindex int, expectMAC net.Hardware
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n, _, err := unix.Recvfrom(fd, buf, 0)
+		n, from, err := unix.Recvfrom(fd, buf, 0)
 		if err != nil {
 			if err == unix.EAGAIN || err == unix.EWOULDBLOCK || err == unix.EINTR {
 				continue // timeout tick or interrupted — re-check ctx and retry
 			}
 			return fmt.Errorf("recv on ifindex %d: %w", ifindex, err)
+		}
+		// Only what the guest sent counts. A packet socket also sees what the
+		// host transmits into the veth, and on a VLAN that includes copies of
+		// broadcasts from the wire: the migrated guest's own announcement from
+		// its new node reaches the old one that way, and would flip the Port
+		// straight back.
+		if ll, ok := from.(*unix.SockaddrLinklayer); ok && ll.Pkttype == unix.PACKET_OUTGOING {
+			continue
 		}
 		if guestAnnouncedItself(buf[:n], expectMAC, vmIP, v4) {
 			return nil
@@ -113,9 +127,10 @@ func WatchGuestAnnounce(ctx context.Context, ifindex int, expectMAC net.Hardware
 }
 
 // guestAnnouncedItself reports whether frame is the migrated guest announcing
-// (vmIP, expectMAC): a gratuitous ARP (sender protocol addr == vmIP) for v4, or
-// an unsolicited NA (target addr == vmIP) for v6, with the L2/ARP source MAC
-// matching the pinned Port MAC in both cases.
+// (vmIP, expectMAC): a gratuitous ARP (sender protocol addr == vmIP) or a RARP
+// from the pinned MAC (QEMU's self-announce, which carries no address) for v4,
+// or an unsolicited NA (target addr == vmIP) for v6, with the L2/ARP source MAC
+// matching the pinned Port MAC in every case.
 func guestAnnouncedItself(frame []byte, expectMAC net.HardwareAddr, vmIP net.IP, v4 bool) bool {
 	if len(frame) < 14 {
 		return false
@@ -124,6 +139,11 @@ func guestAnnouncedItself(frame []byte, expectMAC net.HardwareAddr, vmIP net.IP,
 	etherType := binary.BigEndian.Uint16(frame[12:14])
 
 	if v4 {
+		if etherType == 0x8035 && len(frame) >= 42 {
+			// RARP: the sender hardware address and the frame's source are
+			// the pinned MAC. Any opcode: QEMU sends a reverse request.
+			return macEqual(net.HardwareAddr(frame[14+8:14+14]), expectMAC) && macEqual(srcMAC, expectMAC)
+		}
 		if etherType != 0x0806 || len(frame) < 42 {
 			return false
 		}

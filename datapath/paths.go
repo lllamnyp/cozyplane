@@ -98,9 +98,14 @@ const DefaultVNI uint32 = 1
 // match PORT_F_GATEWAY in bpf/overlay.c.
 const PortGatewayFlag uint32 = 1 << 31
 
-// PortNet strips the gateway flag from a ports-map value, yielding the network
-// id (the locals/remotes scope). Mirrors PORT_NET in bpf/overlay.c.
-func PortNet(v uint32) uint32 { return v &^ PortGatewayFlag }
+// PortVLANFlag marks a ports-map entry as a Port of a VLAN-backed VPC: from_pod
+// hands its frames to the VLAN arm (docs/vlan-vpc.md §5.2). Must match
+// PORT_F_VLAN in bpf/overlay.c.
+const PortVLANFlag uint32 = 1 << 30
+
+// PortNet strips the flags from a ports-map value, yielding the network id
+// (the locals/remotes scope). Mirrors PORT_NET in bpf/overlay.c.
+func PortNet(v uint32) uint32 { return v &^ (PortGatewayFlag | PortVLANFlag) }
 
 // QuarantineNet is a reserved network id assigned to a pod's ports-map entry to
 // sever it: no VPC CIDR is ever programmed into the networks map with this id

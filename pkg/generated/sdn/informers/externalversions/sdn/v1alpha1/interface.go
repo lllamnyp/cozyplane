@@ -34,6 +34,8 @@ type Interface interface {
 	Ports() PortInformer
 	// PortClaims returns a PortClaimInformer.
 	PortClaims() PortClaimInformer
+	// ProviderNetworks returns a ProviderNetworkInformer.
+	ProviderNetworks() ProviderNetworkInformer
 	// Routes returns a RouteInformer.
 	Routes() RouteInformer
 	// RouteTables returns a RouteTableInformer.
@@ -86,6 +88,11 @@ func (v *version) Ports() PortInformer {
 // PortClaims returns a PortClaimInformer.
 func (v *version) PortClaims() PortClaimInformer {
 	return &portClaimInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
+}
+
+// ProviderNetworks returns a ProviderNetworkInformer.
+func (v *version) ProviderNetworks() ProviderNetworkInformer {
+	return &providerNetworkInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
 }
 
 // Routes returns a RouteInformer.

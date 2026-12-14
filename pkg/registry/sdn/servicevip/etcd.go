@@ -23,6 +23,7 @@ import (
 	"github.com/lllamnyp/cozyplane/api/sdn"
 	"github.com/lllamnyp/cozyplane/pkg/registry"
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/claim"
+	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/vlanvpc"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -36,8 +37,9 @@ import (
 // ServiceVIPs; twin is the late-bound handle to the Port store, and a create
 // is 409-rejected when a Port holds the same {VNI, IP} claim (the allocator
 // treats the 409 like AlreadyExists — address taken, walk on).
-func NewREST(scheme *runtime.Scheme, optsGetter generic.RESTOptionsGetter, twin *claim.Twin) (*registry.REST, *StatusREST, error) {
+func NewREST(scheme *runtime.Scheme, optsGetter generic.RESTOptionsGetter, vlan *vlanvpc.Guard, twin *claim.Twin) (*registry.REST, *StatusREST, error) {
 	strategy := NewStrategy(scheme)
+	strategy.vlan = vlan
 
 	store := &genericregistry.Store{
 		NewFunc:                   func() runtime.Object { return &sdn.ServiceVIP{} },

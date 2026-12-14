@@ -582,6 +582,16 @@ Scope and exemptions:
   counted inline against `sg_drops[srcnet]` — the existing per-VPC counter,
   since a spoof is a security-group drop. A dedicated metric can split later.
 
+## VLAN-backed VPCs: not yet
+
+A `SecurityGroup` naming a VLAN-backed VPC ([vlan-vpc.md](vlan-vpc.md)) is
+refused by the registry. Across nodes a VLAN carries no Geneve identity TLV, so
+a destination could only infer a source's groups from its `{IP, MAC}`, which
+anyone with a port on that VLAN can send: group identity there would be as
+strong as the VLAN's own L2 security, weaker than on the overlay. The design
+for it is vlan-vpc.md §5.9 (increment 6). VLAN Ports still get the RPF of the
+section above, widened to the MAC and to ARP (vlan-vpc.md §5.8).
+
 ## v2 backlog (remaining)
 
 FQDN sources (rejected — a DNS-snooping engine is out of scope); ICMP rules; a

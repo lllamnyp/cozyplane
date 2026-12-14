@@ -30,6 +30,7 @@ import (
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/natgateway"
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/port"
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/portclaim"
+	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/providernetwork"
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/route"
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/routetable"
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/securitygroup"
@@ -71,6 +72,7 @@ func TestGeneration(t *testing.T) {
 	ngw := natgateway.NewStrategy(scheme)
 	p := port.NewStrategy(scheme)
 	pc := portclaim.NewStrategy(scheme)
+	pn := providernetwork.NewStrategy(scheme)
 	rt := route.NewStrategy(scheme)
 	tbl := routetable.NewStrategy(scheme)
 	sg := securitygroup.NewStrategy(scheme)
@@ -104,6 +106,9 @@ func TestGeneration(t *testing.T) {
 		{"PortClaim", pc, portclaim.NewStatusStrategy(pc), &sdn.PortClaim{},
 			func(o runtime.Object) { o.(*sdn.PortClaim).Spec.IP = "10.0.0.6" },
 			func(o runtime.Object) { o.(*sdn.PortClaim).Status.Conditions = cond }},
+		{"ProviderNetwork", pn, providernetwork.NewStatusStrategy(pn), &sdn.ProviderNetwork{},
+			func(o runtime.Object) { o.(*sdn.ProviderNetwork).Spec.MTU = 1500 },
+			func(o runtime.Object) { o.(*sdn.ProviderNetwork).Status.VPCVNI = 101 }},
 		{"Route", rt, route.NewStatusStrategy(rt), &sdn.Route{},
 			func(o runtime.Object) { o.(*sdn.Route).Spec.Destination = "0.0.0.0/0" },
 			func(o runtime.Object) { o.(*sdn.Route).Status.Conditions = cond }},

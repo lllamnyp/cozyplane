@@ -23,6 +23,7 @@ import (
 	"net"
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
+	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/vlanvpc"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
@@ -61,11 +62,12 @@ func SelectableFields(obj *sdn.ServiceVIP) fields.Set {
 type serviceVIPStrategy struct {
 	runtime.ObjectTyper
 	names.NameGenerator
+	vlan *vlanvpc.Guard
 }
 
 // NewStrategy creates and returns a serviceVIPStrategy instance.
 func NewStrategy(typer runtime.ObjectTyper) serviceVIPStrategy {
-	return serviceVIPStrategy{typer, names.SimpleNameGenerator}
+	return serviceVIPStrategy{typer, names.SimpleNameGenerator, nil}
 }
 
 func (serviceVIPStrategy) NamespaceScoped() bool {
@@ -94,9 +96,14 @@ func (serviceVIPStrategy) PrepareForUpdate(ctx context.Context, obj, old runtime
 // exactly sv<vni>.<escaped spec.ip> with spec.ip in canonical form, or the
 // name-based claim (and the registry's cross-kind twin check) could be
 // spoofed by naming one address and using another.
-func (serviceVIPStrategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
+func (s serviceVIPStrategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
 	svip := obj.(*sdn.ServiceVIP)
 	var errs field.ErrorList
+	// A VIP is drawn from the VPC's CIDR, which for a VLAN-backed VPC is the
+	// external network's address space (docs/vlan-vpc.md §4.4, Q7).
+	if err := s.vlan.Refuse(ctx, svip.Spec.VPCRef.Namespace, svip.Spec.VPCRef.Name, field.NewPath("spec", "vpcRef"), "ServiceVIP"); err != nil {
+		return field.ErrorList{err}
+	}
 
 	ip := net.ParseIP(svip.Spec.IP)
 	if ip == nil || ip.String() != svip.Spec.IP {

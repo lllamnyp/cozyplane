@@ -112,6 +112,11 @@ func attachSecondary(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpc
 	if vpc.Status.VNI == 0 {
 		return nil, fmt.Errorf("vpc %s/%s is not ready (no VNI assigned yet)", vpcNS, vpcName)
 	}
+	if vpc.Spec.ProviderNetworkRef != nil {
+		// A VLAN-backed VPC takes its interface from the provider network's link,
+		// which only the primary attachment path sets up so far.
+		return nil, fmt.Errorf("vpc %s/%s is backed by a provider network; it can only be a pod's primary network for now", vpcNS, vpcName)
+	}
 	if len(vpc.Spec.CIDRs) == 0 {
 		return nil, fmt.Errorf("vpc %s/%s has no CIDR", vpcNS, vpcName)
 	}
@@ -127,7 +132,7 @@ func attachSecondary(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpc
 	mtu := cmp.Or(conf.MTU, int(vpc.Spec.MTU), state.MTU)
 
 	// The route table is a property of the pod's primary attachment; a secondary one routes by the VPC's default table.
-	vpcIP, pinnedMAC, port, bound, err := attachPortOn(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, args.IfName, claim, podLabels, "")
+	vpcIP, pinnedMAC, port, bound, err := attachPortOn(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, args.IfName, claim, podLabels, "", nil)
 	if err != nil {
 		return nil, err
 	}

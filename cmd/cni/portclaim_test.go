@@ -71,7 +71,7 @@ func TestClaimedPortFirstBind(t *testing.T) {
 	state := &datapath.AgentState{NodeName: "node1", NodeIP: "192.0.2.1"}
 	claim := newClaim("vm1", "", "")
 
-	ip, mac, port, bound, err := attachPort(t.Context(), client, vpc, "team-a", state, "team-a", "launcher-a", "uid-a", claim, "", "")
+	ip, mac, port, bound, err := attachPort(t.Context(), client, vpc, "team-a", state, "team-a", "launcher-a", "uid-a", claim, "", "", nil)
 	if err != nil {
 		t.Fatalf("attachPort: %v", err)
 	}
@@ -98,7 +98,7 @@ func TestClaimedPortSurvivesPodRecreation(t *testing.T) {
 	claim := newClaim("vm1", "", "")
 
 	ip1, mac1, _, _, err := attachPort(t.Context(), client, vpc, "team-a",
-		&datapath.AgentState{NodeName: "node1", NodeIP: "192.0.2.1"}, "team-a", "launcher-a", "uid-a", claim, "", "")
+		&datapath.AgentState{NodeName: "node1", NodeIP: "192.0.2.1"}, "team-a", "launcher-a", "uid-a", claim, "", "", nil)
 	if err != nil {
 		t.Fatalf("first attachPort: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestClaimedPortSurvivesPodRecreation(t *testing.T) {
 	// The first pod is gone (VMI deleted); a new pod lands on another node.
 	withPods(t)
 	ip2, mac2, port, bound, err := attachPort(t.Context(), client, vpc, "team-a",
-		&datapath.AgentState{NodeName: "node2", NodeIP: "192.0.2.2"}, "team-a", "launcher-b", "uid-b", claim, "", "")
+		&datapath.AgentState{NodeName: "node2", NodeIP: "192.0.2.2"}, "team-a", "launcher-b", "uid-b", claim, "", "", nil)
 	if err != nil {
 		t.Fatalf("second attachPort: %v", err)
 	}
@@ -137,7 +137,7 @@ func TestClaimedPortDetachedIsTakenOver(t *testing.T) {
 	vpc := newVPC("team-a", "tenant-a", 100, "10.10.0.0/24")
 
 	ip, _, port, bound, err := attachPort(t.Context(), client, vpc, "team-a",
-		&datapath.AgentState{NodeName: "node3", NodeIP: "192.0.2.3"}, "team-a", "launcher-c", "uid-c", claim, "", "")
+		&datapath.AgentState{NodeName: "node3", NodeIP: "192.0.2.3"}, "team-a", "launcher-c", "uid-c", claim, "", "", nil)
 	if err != nil || !bound || ip.String() != "10.10.0.7" {
 		t.Fatalf("attachPort = %s bound=%v err=%v", ip, bound, err)
 	}
@@ -151,14 +151,14 @@ func TestClaimedPortLiveHolderStagesTarget(t *testing.T) {
 	vpc := newVPC("team-a", "tenant-a", 100, "10.10.0.0/24")
 	claim := newClaim("vm1", "", "")
 	if _, _, _, _, err := attachPort(t.Context(), client, vpc, "team-a",
-		&datapath.AgentState{NodeName: "node1", NodeIP: "192.0.2.1"}, "team-a", "source", "uid-src", claim, "", ""); err != nil {
+		&datapath.AgentState{NodeName: "node1", NodeIP: "192.0.2.1"}, "team-a", "source", "uid-src", claim, "", "", nil); err != nil {
 		t.Fatalf("source attachPort: %v", err)
 	}
 
 	// The source is still running: the target binds but must not take the Port.
 	withPods(t, runningPod("source", "uid-src"))
 	_, _, port, bound, err := attachPort(t.Context(), client, vpc, "team-a",
-		&datapath.AgentState{NodeName: "node2", NodeIP: "192.0.2.2"}, "team-a", "target", "uid-tgt", claim, "", "")
+		&datapath.AgentState{NodeName: "node2", NodeIP: "192.0.2.2"}, "team-a", "target", "uid-tgt", claim, "", "", nil)
 	if err != nil || !bound {
 		t.Fatalf("target attachPort bound=%v err=%v", bound, err)
 	}
@@ -174,7 +174,7 @@ func TestClaimedPortRecreatedFromStatus(t *testing.T) {
 	claim.Status = sdnv1alpha1.PortClaimStatus{IP: "10.10.0.9", MAC: "02:00:00:00:00:09"}
 
 	ip, mac, _, bound, err := attachPort(t.Context(), client, vpc, "team-a",
-		&datapath.AgentState{NodeName: "node1", NodeIP: "192.0.2.1"}, "team-a", "launcher", "uid", claim, "", "")
+		&datapath.AgentState{NodeName: "node1", NodeIP: "192.0.2.1"}, "team-a", "launcher", "uid", claim, "", "", nil)
 	if err != nil || bound {
 		t.Fatalf("attachPort bound=%v err=%v", bound, err)
 	}
@@ -206,7 +206,7 @@ func TestClaimedPortRequests(t *testing.T) {
 			client := sdnfake.NewSimpleClientset(other.DeepCopy())
 			vpc := newVPC("team-a", "tenant-a", 100, "10.10.0.0/24")
 			ip, mac, _, _, err := attachPort(t.Context(), client, vpc, "team-a",
-				&datapath.AgentState{NodeName: "node1", NodeIP: "192.0.2.1"}, "team-a", "p", "uid", newClaim("vm1", tc.mac, tc.ip), "", "")
+				&datapath.AgentState{NodeName: "node1", NodeIP: "192.0.2.1"}, "team-a", "p", "uid", newClaim("vm1", tc.mac, tc.ip), "", "", nil)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -225,7 +225,7 @@ func TestClaimedPortInOtherVPCRefused(t *testing.T) {
 	client := sdnfake.NewSimpleClientset(p)
 	vpc := newVPC("team-a", "tenant-a", 100, "10.10.0.0/24")
 	if _, _, _, _, err := attachPort(t.Context(), client, vpc, "team-a",
-		&datapath.AgentState{NodeName: "node1"}, "team-a", "p", "uid", newClaim("vm1", "", ""), "", ""); err == nil {
+		&datapath.AgentState{NodeName: "node1"}, "team-a", "p", "uid", newClaim("vm1", "", ""), "", "", nil); err == nil {
 		t.Fatal("bound a claim's Port from another VPC")
 	}
 }

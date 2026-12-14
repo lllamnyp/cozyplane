@@ -33,6 +33,7 @@ type SdnV1alpha1Interface interface {
 	NATGatewaysGetter
 	PortsGetter
 	PortClaimsGetter
+	ProviderNetworksGetter
 	RoutesGetter
 	RouteTablesGetter
 	SecurityGroupsGetter
@@ -66,6 +67,10 @@ func (c *SdnV1alpha1Client) Ports() PortInterface {
 
 func (c *SdnV1alpha1Client) PortClaims(namespace string) PortClaimInterface {
 	return newPortClaims(c, namespace)
+}
+
+func (c *SdnV1alpha1Client) ProviderNetworks() ProviderNetworkInterface {
+	return newProviderNetworks(c)
 }
 
 func (c *SdnV1alpha1Client) Routes(namespace string) RouteInterface {

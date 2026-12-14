@@ -42,6 +42,18 @@ type VPCSpec struct {
 	// controller default.
 	// +optional
 	MTU int32 `json:"mtu,omitempty"`
+
+	// ProviderNetworkRef makes this VPC VLAN-backed: its transport is the
+	// named ProviderNetwork's VLAN instead of the overlay (docs/vlan-vpc.md
+	// §4.2). The binding is live only while the network's spec.vpcRef names
+	// this VPC back. Immutable; absent means an overlay VPC.
+	// +optional
+	ProviderNetworkRef *ProviderNetworkRef `json:"providerNetworkRef,omitempty"`
+}
+
+// ProviderNetworkRef names a cluster-scoped ProviderNetwork.
+type ProviderNetworkRef struct {
+	Name string `json:"name"`
 }
 
 // A VPC's way OUT (and in) is not declared here: it is a VPCGateway, which is a

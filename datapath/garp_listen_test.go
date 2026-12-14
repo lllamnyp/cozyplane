@@ -50,6 +50,10 @@ func TestGuestAnnouncedItself(t *testing.T) {
 		{"arp frame under v6 expectation", garp, mac, v6, false, false},
 		{"na frame under v4 expectation", na, mac, v4, true, false},
 		{"truncated", garp[:20], mac, v4, true, false},
+		{"rarp from the pinned mac", rarpFrame(mac, mac), mac, v4, true, true},
+		{"rarp from another mac", rarpFrame(other, other), mac, v4, true, false},
+		{"rarp naming the pinned mac from another source", rarpFrame(other, mac), mac, v4, true, false},
+		{"rarp under v6 expectation", rarpFrame(mac, mac), mac, v6, false, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -122,5 +126,22 @@ func unsolicitedNAFrame(mac net.HardwareAddr, ip6 net.IP) []byte {
 		sum = (sum & 0xffff) + (sum >> 16)
 	}
 	binary.BigEndian.PutUint16(na[2:4], ^uint16(sum))
+	return f
+}
+
+// rarpFrame builds QEMU's self-announce: a RARP reverse request from src whose
+// sender and target hardware addresses are sha, with no protocol addresses.
+func rarpFrame(src, sha net.HardwareAddr) []byte {
+	f := make([]byte, 14+28)
+	copy(f[0:6], net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
+	copy(f[6:12], src)
+	binary.BigEndian.PutUint16(f[12:14], 0x8035)
+	a := f[14:]
+	binary.BigEndian.PutUint16(a[0:2], 1)
+	binary.BigEndian.PutUint16(a[2:4], 0x0800)
+	a[4], a[5] = 6, 4
+	binary.BigEndian.PutUint16(a[6:8], 3)
+	copy(a[8:14], sha)
+	copy(a[18:24], sha)
 	return f
 }

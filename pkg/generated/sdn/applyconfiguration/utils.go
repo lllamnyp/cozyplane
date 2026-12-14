@@ -78,6 +78,22 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &sdnv1alpha1.PortSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("PortStatus"):
 		return &sdnv1alpha1.PortStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ProviderNetwork"):
+		return &sdnv1alpha1.ProviderNetworkApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ProviderNetworkLink"):
+		return &sdnv1alpha1.ProviderNetworkLinkApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ProviderNetworkNodes"):
+		return &sdnv1alpha1.ProviderNetworkNodesApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ProviderNetworkRange"):
+		return &sdnv1alpha1.ProviderNetworkRangeApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ProviderNetworkRef"):
+		return &sdnv1alpha1.ProviderNetworkRefApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ProviderNetworkSpec"):
+		return &sdnv1alpha1.ProviderNetworkSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ProviderNetworkStatus"):
+		return &sdnv1alpha1.ProviderNetworkStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ProviderNetworkSubnet"):
+		return &sdnv1alpha1.ProviderNetworkSubnetApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("Route"):
 		return &sdnv1alpha1.RouteApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("RouteSpec"):

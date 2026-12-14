@@ -1,6 +1,7 @@
 # VLAN-backed VPCs: a tenant network on a physical VLAN
 
-Status: **DESIGN 2026-12-01. Nothing here is built.** A VPC whose transport is a
+Status: **DESIGN 2026-12-01; increments 1 to 5 built (§11).** Where building
+it showed the design wrong, the text below was corrected and says so. A VPC whose transport is a
 physical VLAN on the node uplink instead of the Geneve overlay. A VM attached
 through a cozyplane `Port` gets an address in an external network (an external
 VLAN, with the network's own router as its gateway), is reachable from that
@@ -256,6 +257,14 @@ have nothing to do there. The registry rejects, for a VPC with
   VLAN; open question Q6);
 - `ServiceVIP`s (`docs/services-in-vpc.md`): a VIP is drawn from the VPC's CIDR,
   which here is the external network's address space; open question Q7.
+- `SecurityGroup`s, until §5.9 is built (Q4).
+
+As built, a `RouteTable` naming a VLAN VPC is refused whole (a table with only
+local routes has nothing to do), and the check runs when the referring object
+is created or re-pointed. It is one-directional: a VPC created VLAN-backed
+after a gateway or a peering half already names it is not refused. That is
+safe because the VLAN arm takes a VLAN Port's frames before any of the overlay
+north-south paths and never reads their maps; the objects are inert.
 
 ### 4.5 Pod and VM wiring
 
@@ -300,6 +309,19 @@ The agent, for each `ProviderNetwork` that is bound and selects its node:
   leaves the node;
 - sets the node label of §4.5 once the above holds.
 
+**Correction (built):** the sysctls apply to a *dedicated* link only: a
+subinterface the agent created and that carries no address. An untagged
+network (`vlanID` omitted) uses the parent itself, and the parent is usually a
+link the node already uses for its own traffic (on OCI, a VLAN attaches as a
+secondary VNIC that also holds the node's address on that VLAN). Disabling IPv6
+or ARP there would cut the node off. Such a link is **shared**: the agent
+leaves its sysctls alone, records it as shared in `vlan_links`, and
+`from_uplink` hands a frame the VLAN arm does not claim to the ordinary uplink
+logic instead of ending it in the kernel (§5.3). On a shared link the node is
+on the external segment by the operator's own configuration, not by
+cozyplane's. The agent marks a subinterface it created (link alias), deletes
+only such links, and never deletes a link it did not create.
+
 Why a subinterface rather than `bpf_skb_vlan_push` on the parent: the kernel does
 the tagging and the VLAN hardware filter, the link is visible to `tcpdump` and
 `ip -s link`, its MTU is explicit, and the VLAN-side hook has its own ifindex to
@@ -342,10 +364,19 @@ separate arm before anything else in the hook:
    to another host by definition.
 2. source IP in `169.254.0.0/16` or source MAC equal to a local Port's MAC:
    drop. Nothing on the wire may pose as the bridge or as a VM that lives here.
-3. unicast: `vlan_fdb[{net, dmac}]` hit and not staged → set `VLAN_MARK` on the
-   skb and redirect into the veth. Miss → drop (the switch flooded an unknown
-   unicast that is not ours).
+3. unicast: `vlan_fdb[{net, dmac}]` hit → set `VLAN_MARK` on the skb and
+   redirect into the veth, **staged entries included** (§6 is right and the
+   earlier "not staged" here was not: a frame for a migration target reaches
+   the node only once the switch learned the MAC there). Miss: the frame is
+   not for a Port here (the switch flooded an unknown unicast).
 4. broadcast and multicast: §5.4, §5.5.
+
+**Correction (built): a frame the arm does not claim is passed, not dropped.**
+On a dedicated link it ends in the kernel, which has no address there and
+answers nothing (`arp_ignore=8`, IPv6 off), so the effect is the drop this
+section meant. On a shared link (§5.1) it continues into the ordinary uplink
+logic, because it may be the node's own traffic; dropping it would cut the
+node off its own network.
 
 `VLAN_MARK` is a new mark bit next to `GW_MARK` (`bpf/overlay.c:154`), set only
 here and only in-kernel, so it is unforgeable from a pod in the same way the
@@ -379,8 +410,9 @@ From a VLAN Port (after the inspection in §5.8):
 From the VLAN:
 
 - ARP request (broadcast): if the target IP is a local Port of the net
-  (`locals[{net, tip}]`), redirect to it only; otherwise drop. Nothing else on
-  the node wants it.
+  (`locals[{net, tip}]`), redirect to it only; otherwise pass it on as §5.3
+  says (the kernel answers nothing on a dedicated link; on a shared one the
+  request may be for the node itself).
 - ARP reply or GARP: unicast replies follow §5.3; broadcast GARP from other
   hosts is delivered to every local Port of the net (§5.5) so guests can refresh
   their caches.
@@ -400,6 +432,17 @@ From the VLAN:
   node).
 - The bound of 64 Ports per VLAN per node is a verifier-friendly constant and an
   operational limit (§8).
+
+As built: the copies are made by a `vlan_flood` program (`lb_prog` slot 8)
+that both arms tail-call. From the wire, every broadcast or multicast frame
+other than an ARP request for a local Port is copied, ARP requests for other
+hosts included (guests ignore them; telling them apart is not worth the
+verifier budget). The original then goes on as `from_uplink` would have sent
+it: to the kernel on a dedicated link, and on a shared link back into
+`from_uplink` (slot 9, marked so it skips the VLAN arm) because it may be for
+the node itself. The CNI keeps the copy list as Ports come and go, under a
+file lock shared with the agent, whose periodic pass rewrites it from the veth
+records; the CNI refuses the 65th Port of a net on a node.
 
 ### 5.6 East-west and placement independence
 
@@ -447,6 +490,14 @@ Two guest behaviours to name:
   kubelet probes, but a Service backed by such a VM degrades with the external network's
   router. Recorded in §8.
 
+**Correction (built):** for the static guest the reply reaches the host veth
+addressed to the router's MAC, so the kernel classifies it `PACKET_OTHERHOST`,
+and when the bridge's reverse half hands it up the host stack (the client is
+the node itself: kubelet), `ip_rcv` drops it. The VLAN arm marks the frame
+`PACKET_HOST` (`bpf_skb_change_type`) before the reverse half; the same holds
+for a query steered to the node-local resolver, which a guest configured by
+KubeVirt's DHCP (cluster DNS, router as gateway) sends to the router's MAC too.
+
 `to_pod` must take a short path for frames carrying `VLAN_MARK`: skip
 `dns_return`, `bridge_of`, `float_of`, `svc_return` and the `169.254.1.1` source
 exemption (`bpf/overlay.c:5634`, `bpf/overlay.c:5645`). A external host may hold
@@ -475,6 +526,11 @@ the external network's switch and router, so the check widens from IP to L2:
   and the guest's announcement from the target must reach the switch (§6).
 
 All drops count against `sg_drops[net]` as RPF does today.
+
+**Correction (built):** the Port's identity for these checks is read from its
+`vlan_fdb` entry, which carries the pinned address as well as the MAC, and not
+from `locals`. A staged migration target has no `locals` entry, yet its
+announcement must pass inspection. `locals` still serves targeted ARP.
 
 ### 5.9 Security groups
 
@@ -507,7 +563,9 @@ and the doc for security groups must say so.
 |---|---|---|
 | `vlan_nets` (new) | net → `{link ifindex, mtu}` | agent |
 | `vlan_links` (new) | link ifindex → net | agent |
-| `vlan_fdb` (new) | `{net, MAC}` → `{veth ifindex, staged}` | CNI at ADD, agent at cutover and rebuild |
+| `vlan_fdb` (new) | `{net, MAC}` → `{veth ifindex, flags (staged), pinned addr128}` | CNI at ADD, agent at cutover and rebuild |
+| `vlan_vids` (new) | `{parent ifindex, VID}` → net, the guard of §5.12 | agent |
+| `ports` | value gains `PORT_F_VLAN` (bit 30): a VLAN Port's veth, so `from_pod` hands it to the VLAN arm even after a revocation removed `vlan_nets[net]` (the Port is then isolated, never sent down the overlay path) | CNI |
 | `vlan_flood` (new) | net → bounded array of local veth ifindexes | agent |
 | `vlan_port_mac` (new) | `{net, addr128}` → MAC, every VLAN Port in the cluster | agent (Ports) |
 | `locals` | unchanged; also used for targeted ARP/NS delivery | CNI |
@@ -517,11 +575,17 @@ All keys that carry an address are `addr128` (invariant 2).
 
 ### 5.11 Metering
 
-`count_dir` counts in `to_pod` (`docs/internals.md:101`), so east-west and
-VLAN-to-VM traffic is counted as today. VM-to-VLAN frames never reach a
-`to_pod`, so `vlan_egress` counts them with the north-south counter as a new
-mechanism `vlan` (the `count_ns` shape, `bpf/overlay.c:1051`). Tenet 6 of
-`docs/north-south.md` holds.
+`count_dir` counts in `to_pod` (`docs/internals.md:101`), so east-west between
+two Ports is counted as today. VM-to-VLAN frames never reach a `to_pod`, so
+`vlan_egress` counts them with the north-south counter as a new mechanism
+`vlan` (the `count_ns` shape, `bpf/overlay.c:1051`).
+
+**Correction (built):** VLAN-to-VM frames are counted as the same door's
+inbound crossing (`ns[vlan][in]`, in `to_pod`'s `VLAN_MARK` path), not as
+east-west `rx`: the external network is the VPC's outside, and counting its
+frames east-west would also have charged the source's `tx` to the VPC itself.
+Both directions of the door are then counted at the door, which is what
+tenet 6 of `docs/north-south.md` asks.
 
 ### 5.12 Guards on the existing attachments
 
@@ -537,7 +601,10 @@ early exit for a tagged frame of a VLAN VPC:
   redirected to the subinterface is transmitted through the parent, where
   `from_pod` runs again: the masquerade (`masq_srcs` is the pod CIDR, which a
   external subnet can overlap) and `node_remotes` encapsulation must not touch
-  it. Same exit.
+  it. **Correction (built):** the exit keys on `VLAN_MARK`, which `vlan_egress`
+  sets on every frame it sends to the wire, not on the tag: a frame sent
+  untagged on a shared parent carries no tag, and the mark survives the
+  redirect and the 8021q transmit alike.
 - **`to_pod`**: the `VLAN_MARK` short path (§5.7).
 
 ## 6. Live migration
@@ -569,6 +636,21 @@ The sequence:
 4. On the flip, the target programs `vlan_fdb` (unstaged), `locals` and its
    unicast filter entry; the source removes them. Same-node peers on either node
    follow at watch latency.
+
+**Corrections (built):**
+
+- The source does not remove its `vlan_fdb` entry, it marks it staged. A guest
+  that resumes on the source after a failed migration must announce itself
+  through the anti-spoofing checks, which read the Port's identity from that
+  entry; the CNI removes it with the source's veth. `locals` goes, as on the
+  overlay, so same-node peers send to the switch.
+- `from_uplink`'s "posing as a local Port" drop ignores staged entries: their
+  guest lives elsewhere, so a frame from the wire with that MAC is the real
+  one (the source's peers would otherwise lose the migrated guest's ARP).
+- The listener receives every ethertype on the veth and **ignores frames the
+  host transmits into it**. With the bounded flood (§5.5) the migrated guest's
+  GARP reaches the source node from the wire and is copied into the source
+  veth; a listener reading both directions would flip the Port straight back.
 
 Choices that differ from the overlay:
 
@@ -685,6 +767,15 @@ Checks, each asserting behaviour and not text:
 
 ## 10. Open questions
 
+Decisions taken to build increments 1 to 3, each the option this section
+proposed: Q1 two halves; Q2 `interface` + `nodeSelector`, no per-node
+override; Q3 no external DHCP; Q4 SecurityGroups refused on a VLAN VPC for
+now; Q6 peering with an overlay VPC refused; Q7 no ServiceVIPs in a VLAN VPC
+(DNS steering for the cluster DNS address kept); Q9 `PortClaim.spec.mac` kept
+as given; Q10 node affinity added by the platform's VM chart, the agent only
+labels. Q5 (duplicate address detection) and Q8 (multicast beyond the bounded
+flood, the 64-Port bound) remain open.
+
 1. **Grant shape.** Two halves (`ProviderNetwork.spec.vpcRef` +
    `VPC.spec.providerNetworkRef`) as proposed, or a `use` virtual verb on the
    `ProviderNetwork` checked by SAR in the VPC create strategy (the
@@ -718,6 +809,9 @@ Checks, each asserting behaviour and not text:
     (proposed), or a cozyplane mutating webhook on launcher pods?
 
 ## 11. Increments, in dependency order
+
+Increments 1 to 5 are built; 6 and 7 are not, and the hardware half of check
+9 (KubeVirt, a physical switch) has not been run.
 
 1. **API and registry**: `ProviderNetwork`, `VPC.spec.providerNetworkRef`, the
    two-halves status, refusals of §4.4.

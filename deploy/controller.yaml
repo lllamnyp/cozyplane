@@ -37,6 +37,14 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
+  # ProviderNetworks: report the two-halves binding and how many selected nodes
+  # realized the link; the VPC controller gates a VLAN VPC's Ready on it.
+  - apiGroups: ["sdn.cozystack.io"]
+    resources: ["providernetworks"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["sdn.cozystack.io"]
+    resources: ["providernetworks/status"]
+    verbs: ["get", "update", "patch"]
   # VPCPeerings: surface matched/ready in status (observability only; the
   # agents key the datapath on the halves' specs).
   # VPCGateways: a VPC's north-south boundary (docs/north-south.md). The

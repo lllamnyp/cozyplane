@@ -21,6 +21,7 @@ import (
 	"errors"
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
+	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/vlanvpc"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
@@ -60,13 +61,14 @@ func SelectableFields(obj *sdn.VPCGateway) fields.Set {
 type vpcGatewayStrategy struct {
 	runtime.ObjectTyper
 	names.NameGenerator
+	vlan *vlanvpc.Guard
 }
 
 // NewStrategy creates and returns a vpcGatewayStrategy instance. The gateway
 // needs no escalation gate anymore: who may mint the public address it draws is
 // Service RBAC + the allocator's scoping (docs/external-addresses.md §8).
 func NewStrategy(typer runtime.ObjectTyper) vpcGatewayStrategy {
-	return vpcGatewayStrategy{typer, names.SimpleNameGenerator}
+	return vpcGatewayStrategy{typer, names.SimpleNameGenerator, nil}
 }
 
 func (vpcGatewayStrategy) NamespaceScoped() bool {
@@ -98,6 +100,9 @@ func (s vpcGatewayStrategy) Validate(ctx context.Context, obj runtime.Object) fi
 	if gw.Spec.VPCRef.Name == "" {
 		errs = append(errs, field.Required(specPath.Child("vpcRef", "name"), "the VPC name is required"))
 	}
+	if err := s.vlan.Refuse(ctx, gw.Namespace, gw.Spec.VPCRef.Name, specPath.Child("vpcRef"), "VPCGateway"); err != nil {
+		errs = append(errs, err)
+	}
 	return errs
 }
 
@@ -118,6 +123,12 @@ func (vpcGatewayStrategy) Canonicalize(obj runtime.Object) {
 }
 
 func (s vpcGatewayStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
+	gw, oldGW := obj.(*sdn.VPCGateway), old.(*sdn.VPCGateway)
+	if gw.Spec.VPCRef != oldGW.Spec.VPCRef {
+		if err := s.vlan.Refuse(ctx, gw.Namespace, gw.Spec.VPCRef.Name, field.NewPath("spec", "vpcRef"), "VPCGateway"); err != nil {
+			return field.ErrorList{err}
+		}
+	}
 	return field.ErrorList{}
 }
 

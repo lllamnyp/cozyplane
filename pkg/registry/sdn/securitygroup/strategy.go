@@ -22,6 +22,7 @@ import (
 	"net"
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
+	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/vlanvpc"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
@@ -59,13 +60,14 @@ func SelectableFields(obj *sdn.SecurityGroup) fields.Set {
 type securityGroupStrategy struct {
 	runtime.ObjectTyper
 	names.NameGenerator
+	vlan *vlanvpc.Guard
 }
 
 // NewStrategy creates and returns a securityGroupStrategy instance. A group lives
 // in its VPC owner's namespace; owning the namespace is owning the VPC's policy,
 // so there is no virtual verb to check (contrast VPCPeering's `peer`).
 func NewStrategy(typer runtime.ObjectTyper) securityGroupStrategy {
-	return securityGroupStrategy{typer, names.SimpleNameGenerator}
+	return securityGroupStrategy{typer, names.SimpleNameGenerator, nil}
 }
 
 func (securityGroupStrategy) NamespaceScoped() bool {
@@ -88,9 +90,16 @@ func (securityGroupStrategy) PrepareForUpdate(ctx context.Context, obj, old runt
 	}
 }
 
-func (securityGroupStrategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
+func (s securityGroupStrategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
 	sg := obj.(*sdn.SecurityGroup)
-	return validateSecurityGroup(sg)
+	errs := validateSecurityGroup(sg)
+	// Security groups on VLAN Ports ship later (docs/vlan-vpc.md §5.9, Q4):
+	// across nodes a VLAN carries no identity TLV, so group membership could
+	// only be inferred from addresses anyone on the segment can send.
+	if err := s.vlan.Refuse(ctx, sg.Namespace, sg.Spec.VPCRef.Name, field.NewPath("spec", "vpcRef"), "SecurityGroup"); err != nil {
+		errs = append(errs, err)
+	}
+	return errs
 }
 
 func validateSecurityGroup(sg *sdn.SecurityGroup) field.ErrorList {

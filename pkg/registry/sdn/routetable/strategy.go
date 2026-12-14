@@ -21,6 +21,7 @@ import (
 	"errors"
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
+	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/vlanvpc"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
@@ -59,11 +60,12 @@ func SelectableFields(obj *sdn.RouteTable) fields.Set {
 type strategy struct {
 	runtime.ObjectTyper
 	names.NameGenerator
+	vlan *vlanvpc.Guard
 }
 
 // NewStrategy creates and returns the RouteTable strategy.
 func NewStrategy(typer runtime.ObjectTyper) strategy {
-	return strategy{typer, names.SimpleNameGenerator}
+	return strategy{typer, names.SimpleNameGenerator, nil}
 }
 
 func (strategy) NamespaceScoped() bool { return true }
@@ -84,8 +86,13 @@ func (strategy) PrepareForUpdate(ctx context.Context, obj, old runtime.Object) {
 	}
 }
 
-func (strategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
-	return validateSpec(&obj.(*sdn.RouteTable).Spec, field.NewPath("spec"))
+func (s strategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
+	o := obj.(*sdn.RouteTable)
+	errs := validateSpec(&o.Spec, field.NewPath("spec"))
+	if err := s.vlan.Refuse(ctx, o.Namespace, o.Spec.VPCRef.Name, field.NewPath("spec", "vpcRef"), "RouteTable"); err != nil {
+		errs = append(errs, err)
+	}
+	return errs
 }
 
 func (strategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {

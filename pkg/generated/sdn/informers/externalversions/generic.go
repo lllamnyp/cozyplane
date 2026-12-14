@@ -63,6 +63,8 @@ func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Sdn().V1alpha1().Ports().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("portclaims"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Sdn().V1alpha1().PortClaims().Informer()}, nil
+	case v1alpha1.SchemeGroupVersion.WithResource("providernetworks"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Sdn().V1alpha1().ProviderNetworks().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("routes"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Sdn().V1alpha1().Routes().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("routetables"):
