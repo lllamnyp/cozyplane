@@ -296,7 +296,7 @@ The CNI natively understands **multiple attachments per pod**:
   additional interfaces by the single CNI — no meta-CNI, no `net-attach-def`
   chaining. Multus goes away.
 
-Until that lands, a cluster that already runs Multus (Cozystack does, and KubeVirt describes a VM's second NIC only as a Multus network) delegates each secondary interface to cozyplane with a VPC named in the network configuration — see [secondary-attachments.md](secondary-attachments.md). The tenant-facing shape does not change when native multi-attach replaces it.
+The first step is in: cozyplane serves the multi-network contract KubeVirt uses — a pod's `k8s.v1.cni.cncf.io/networks` selection of `NetworkAttachmentDefinition`s, answered with `k8s.v1.cni.cncf.io/network-status` — itself, so a VM's secondary NICs need no meta-plugin; a cluster that keeps one runs cozyplane in delegate mode. See [secondary-attachments.md](secondary-attachments.md).
 
 ## 10. Controlled doors: Services, DNS, metadata, egress
 

@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
@@ -313,7 +314,7 @@ func TestWriteCNIConfRemovesARenamedConflist(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := writeCNIConfIn(dir, "05-cozyplane.conflist", 1400); err != nil {
+	if err := writeCNIConfIn(dir, "05-cozyplane.conflist", 1400, "delegate"); err != nil {
 		t.Fatalf("writeCNIConfIn: %v", err)
 	}
 	entries, err := os.ReadDir(dir)
@@ -327,5 +328,30 @@ func TestWriteCNIConfRemovesARenamedConflist(t *testing.T) {
 	want := []string{"00-multus.conf", "05-cilium.conflist", "05-cozyplane.conflist"}
 	if !slices.Equal(got, want) {
 		t.Errorf("files = %v, want %v", got, want)
+	}
+}
+
+// The conflist tells the plugin who serves a pod's network selection, and must stay valid JSON.
+func TestWriteCNIConfCarriesTheMultiNetworkMode(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeCNIConfIn(dir, "00-cozyplane.conflist", 1400, "native"); err != nil {
+		t.Fatalf("writeCNIConfIn: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "00-cozyplane.conflist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var conf struct {
+		Plugins []struct {
+			Type         string `json:"type"`
+			MTU          int    `json:"mtu"`
+			MultiNetwork string `json:"multiNetwork"`
+		} `json:"plugins"`
+	}
+	if err := json.Unmarshal(raw, &conf); err != nil {
+		t.Fatalf("conflist is not JSON: %v\n%s", err, raw)
+	}
+	if len(conf.Plugins) != 1 || conf.Plugins[0].Type != "cozyplane" || conf.Plugins[0].MTU != 1400 || conf.Plugins[0].MultiNetwork != "native" {
+		t.Errorf("plugins = %+v", conf.Plugins)
 	}
 }

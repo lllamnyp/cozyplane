@@ -119,9 +119,22 @@ func podGateway(ip net.IP) net.IP {
 type NetConf struct {
 	types.NetConf
 	MTU int `json:"mtu,omitempty"`
-	// VPC names the VPC a secondary attachment joins, in the AnnotationVPC syntax. Read only when the
-	// runtime asks for an interface other than eth0 (a Multus NetworkAttachmentDefinition delegating to cozyplane).
+	// VPC names the VPC a secondary attachment joins, in the AnnotationVPC syntax. It is read from the
+	// NetworkAttachmentDefinition the pod selects: by cozyplane itself in native mode, or by a meta-plugin
+	// such as Multus that delegates an interface other than eth0 to cozyplane.
 	VPC string `json:"vpc,omitempty"`
+	// MultiNetwork says who serves the pod's k8s.v1.cni.cncf.io/networks selection. "native" (the default)
+	// has the primary ADD attach every selected network and write k8s.v1.cni.cncf.io/network-status itself;
+	// "delegate" leaves both to a meta-plugin in front of cozyplane, which would otherwise attach them twice.
+	MultiNetwork string `json:"multiNetwork,omitempty"`
+}
+
+// multiNetworkDelegate is the MultiNetwork mode that leaves the pod's network selection to a meta-plugin.
+const multiNetworkDelegate = "delegate"
+
+// nativeMultiNetwork reports whether cozyplane serves the pod's secondary networks itself.
+func (c *NetConf) nativeMultiNetwork() bool {
+	return c.MultiNetwork != multiNetworkDelegate
 }
 
 // k8sArgs are the Kubernetes-specific CNI_ARGS passed by kubelet.
@@ -223,10 +236,11 @@ func cmdAdd(args *skel.CmdArgs) error {
 
 	// Resolve VPC membership from the pod annotations (best-effort: if the API
 	// is unreachable, fall back to the default network).
-	vpcAnno, gwAnno, claimName, podLabels, routeTable := "", "", "", "", ""
+	vpcAnno, gwAnno, claimName, podLabels, routeTable, networks := "", "", "", "", "", ""
 	if core, e := coreClient(); e == nil && podNS != "" && podName != "" {
 		if pod, e := core.CoreV1().Pods(podNS).Get(ctx, podName, metav1.GetOptions{}); e == nil {
 			vpcAnno = pod.Annotations[vpcAnnotation]
+			networks = pod.Annotations[networksAnnotation]
 			gwAnno = pod.Annotations[gatewayAnnotation]
 			// The pod chooses its route table (docs/vpc-egress.md §2.4).
 			routeTable = pod.Annotations[sdnv1alpha1.AnnotationRouteTable]
@@ -262,7 +276,11 @@ func cmdAdd(args *skel.CmdArgs) error {
 					podNS, claimName, ref.Namespace, ref.Name, vpcNS, vpcName)
 			}
 		}
-		return addVPC(ctx, args, conf, vpcNS, vpcName, podNS, podName, podUID, claim, podLabels, routeTable)
+		result, err := addVPC(ctx, args, conf, vpcNS, vpcName, podNS, podName, podUID, claim, podLabels, routeTable)
+		if err != nil {
+			return err
+		}
+		return finishAdd(ctx, args, conf, result, networks, podNS, podName, podUID)
 	}
 	result, err := addDefault(ctx, args, conf)
 	if err != nil {
@@ -272,6 +290,17 @@ func cmdAdd(args *skel.CmdArgs) error {
 		// A gateway pod is a default-network pod with a second leg into the VPC.
 		vpcNS, vpcName := parseVPCRef(gwAnno, podNS)
 		if err := addGatewayLeg(ctx, args, conf, vpcNS, vpcName, podNS, podName, podUID); err != nil {
+			return err
+		}
+	}
+	return finishAdd(ctx, args, conf, result, networks, podNS, podName, podUID)
+}
+
+// finishAdd attaches the secondary networks the pod asks for, when cozyplane serves them itself, and
+// prints the primary interface's result: the runtime only ever learns about eth0.
+func finishAdd(ctx context.Context, args *skel.CmdArgs, conf *NetConf, result *current.Result, networks, podNS, podName, podUID string) error {
+	if conf.nativeMultiNetwork() && networks != "" {
+		if err := addPodNetworks(ctx, args, conf, result, networks, podNS, podName, podUID); err != nil {
 			return err
 		}
 	}
@@ -370,28 +399,28 @@ func hostIPNet(ip net.IP) *net.IPNet {
 // addVPC attaches the pod to a VPC using the dual-address bridge: the pod's
 // interface gets the VPC (tenant) IP, while status.podIP is a unique fabric IP
 // from the node pod CIDR that the bridge DNATs to the VPC IP.
-func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcName, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim, podLabels, routeTable string) (err error) {
+func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcName, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim, podLabels, routeTable string) (result *current.Result, err error) {
 	client, err := sdnClient()
 	if err != nil {
-		return fmt.Errorf("sdn client: %w", err)
+		return nil, fmt.Errorf("sdn client: %w", err)
 	}
 
 	// Authorization (default-deny): a VPCBinding in the pod's namespace must
 	// permit attaching to this VPC. Ownership (the VPC's namespace) is not
 	// enough — use is granted by a binding even within the owner's namespace.
 	if err := requireVPCBinding(ctx, client, podNS, vpcNS, vpcName); err != nil {
-		return err
+		return nil, err
 	}
 
 	vpc, err := client.SdnV1alpha1().VPCs(vpcNS).Get(ctx, vpcName, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("get vpc %s/%s: %w", vpcNS, vpcName, err)
+		return nil, fmt.Errorf("get vpc %s/%s: %w", vpcNS, vpcName, err)
 	}
 	if vpc.Status.VNI == 0 {
-		return fmt.Errorf("vpc %s/%s is not ready (no VNI assigned yet)", vpcNS, vpcName)
+		return nil, fmt.Errorf("vpc %s/%s is not ready (no VNI assigned yet)", vpcNS, vpcName)
 	}
 	if len(vpc.Spec.CIDRs) == 0 {
-		return fmt.Errorf("vpc %s/%s has no CIDR", vpcNS, vpcName)
+		return nil, fmt.Errorf("vpc %s/%s has no CIDR", vpcNS, vpcName)
 	}
 	// A VLAN-backed VPC (docs/vlan-vpc.md): bound, and carried by this node.
 	var (
@@ -400,14 +429,14 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 	)
 	if vpc.Spec.ProviderNetworkRef != nil {
 		if vlan, err = resolveVLAN(ctx, client, vpc); err != nil {
-			return err
+			return nil, err
 		}
 		network = vlan.network
 	}
 
 	state, err := datapath.LoadAgentState()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	mtu := conf.MTU
 	if mtu == 0 {
@@ -431,16 +460,16 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 	// VPC IP.
 	wantV6, err := cidrIsV6(vpc.Spec.CIDRs[0])
 	if err != nil {
-		return fmt.Errorf("vpc CIDR: %w", err)
+		return nil, fmt.Errorf("vpc CIDR: %w", err)
 	}
 	lc, err := localClient()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	fabricIPs, err := claimFabricIPs(ctx, lc, poolOfFamily(poolFor(state), wantV6),
 		state.NodeName, podNS, podName, podUID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
 		if err != nil {
@@ -460,7 +489,7 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 	// bound: the Port pre-existed, so never delete it on our error.
 	vpcIP, pinnedMAC, port, bound, err := attachPort(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, claim, podLabels, routeTable, network)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
 		if err != nil && !bound {
@@ -478,9 +507,10 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 		rawNet |= datapath.PortVLANFlag
 		iface = &vlan.iface
 	}
-	result, podMAC, err := setupVeth(args, conf.CNIVersion, []net.IP{vpcIP}, pinnedMAC, mtu, rawNet, iface)
+	var podMAC net.HardwareAddr
+	result, podMAC, err = setupVeth(args, conf.CNIVersion, []net.IP{vpcIP}, pinnedMAC, mtu, rawNet, iface)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// A VLAN Port is a switch port: the L2 table and the link's unicast filter
 	// learn its MAC (docs/vlan-vpc.md §5.1, §5.10). A migration target is
@@ -489,16 +519,16 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 		staged := bound && port.Spec.Node != "" && port.Spec.Node != state.NodeName
 		hv, lerr := netlink.LinkByName(hostVethNameFor(args.ContainerID))
 		if lerr != nil {
-			return fmt.Errorf("host veth: %w", lerr)
+			return nil, fmt.Errorf("host veth: %w", lerr)
 		}
 		if err = datapath.SetVLANPort(uint32(vpc.Status.VNI), podMAC, vpcIP, hv.Attrs().Index, staged); err != nil {
-			return err
+			return nil, err
 		}
 		if err = datapath.AddUnicastFilter(vlan.linkIfindex, podMAC); err != nil {
-			return err
+			return nil, err
 		}
 		if err = datapath.AddVLANFloodPort(uint32(vpc.Status.VNI), hv.Attrs().Index); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
@@ -521,13 +551,13 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 	// (kubelet probes, the DNS resolver's replies) dies in FAILED resolution
 	// before it can even reach to_pod's DNAT.
 	if err = datapath.AddBridge(fabricIP.String(), vpcIP.String(), hostVethNameFor(args.ContainerID), uint32(vpc.Status.VNI), podMAC); err != nil {
-		return err
+		return nil, err
 	}
 
 	// A migration target stages without local delivery until cutover (docs/live-migration.md).
 	if bound && port.Spec.Node != "" && port.Spec.Node != state.NodeName {
 		if err = datapath.DelLocal(uint32(vpc.Status.VNI), vpcIP); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
@@ -536,7 +566,7 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 		Interface: current.Int(0),
 		Address:   net.IPNet{IP: fabricIP, Mask: hostMask(fabricIP)},
 	}}
-	return types.PrintResult(result, conf.CNIVersion)
+	return result, nil
 }
 
 // addGatewayLeg gives a (default-network) gateway pod a second interface into
@@ -1075,7 +1105,7 @@ func setupVeth(args *skel.CmdArgs, cniVersion string, podIPs []net.IP, pinnedMAC
 
 	return &current.Result{
 		CNIVersion: cniVersion,
-		Interfaces: []*current.Interface{{Name: contVethName, Sandbox: args.Netns}},
+		Interfaces: []*current.Interface{{Name: contVethName, Mac: podMAC.String(), Sandbox: args.Netns}},
 	}, podMAC, nil
 }
 
@@ -1342,6 +1372,11 @@ func cmdDel(args *skel.CmdArgs) error {
 		if lc, e := localClient(); e == nil {
 			releaseFabricIPs(ctx, lc, podUID)
 		}
+	}
+
+	// Kubelet issues one DEL, for eth0, so the secondary interfaces cozyplane attached itself go with it.
+	if conf, e := loadConf(args.StdinData); e == nil && conf.nativeMultiNetwork() {
+		delPodNetworks(ctx, args, podNS, podName, podUID)
 	}
 
 	if args.Netns == "" {
