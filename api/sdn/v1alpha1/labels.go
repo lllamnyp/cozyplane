@@ -42,6 +42,12 @@ const (
 	AnnotationVPCIP = "sdn.cozystack.io/vpc-ip"
 	// AnnotationVPCMAC is an annotation key holding a copy of the pod's VPC MAC.
 	AnnotationVPCMAC = "sdn.cozystack.io/vpc-mac"
+	// AnnotationVPCIPs on a pod maps each VPC the pod has an interface in to that interface's address, as a
+	// JSON object keyed in the AnnotationVPC syntax ("<vpc>" in the pod's namespace, "<owner-ns>/<vpc>"
+	// otherwise): {"vpc-a":"10.0.0.5","vpc-b":"10.1.0.7"}. The CNI plugin writes it for the primary and every
+	// secondary interface, so a consumer that targets one interface, such as a floating IP on a VM's second
+	// NIC, can read its address. It is a copy for readers; the Port stays the source of truth.
+	AnnotationVPCIPs = "sdn.cozystack.io/vpc-ips"
 
 	// LabelVPC is the referenced VPC's name.
 	LabelVPC = "sdn.cozystack.io/vpc"
