@@ -16,12 +16,14 @@ limitations under the License.
 
 package main
 
-// Secondary attachments (docs/secondary-attachments.md): a meta-plugin such as
-// Multus delegates an interface other than eth0 to cozyplane, with the VPC named
-// in the network configuration. The interface carries only a VPC address: no
+// Secondary attachments (docs/secondary-attachments.md): an interface other than
+// eth0 joins the VPC its NetworkAttachmentDefinition names. Cozyplane attaches it
+// itself from the pod's network selection (multinet.go) or, in delegate mode, when
+// a meta-plugin such as Multus asks for it. The interface carries only a VPC address: no
 // fabric IP and no bridge — kubelet, Services and the underlay keep using eth0.
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
@@ -60,19 +62,31 @@ func secondaryHostVethName(containerID, ifName string) string {
 	return fmt.Sprintf("cph%sx%04x", id, h.Sum32()&0xffff)
 }
 
-// addSecondary attaches the interface args.IfName to the VPC the network configuration names.
-func addSecondary(ctx context.Context, args *skel.CmdArgs, conf *NetConf, podNS, podName, podUID string) (err error) {
-	if conf.VPC == "" {
-		return fmt.Errorf("interface %s: the network configuration names no vpc; cozyplane serves a secondary interface only as a VPC attachment", args.IfName)
+// addSecondary attaches the interface a meta-plugin delegates, args.IfName, to the VPC the network
+// configuration names.
+func addSecondary(ctx context.Context, args *skel.CmdArgs, conf *NetConf, podNS, podName, podUID string) error {
+	result, err := attachSecondary(ctx, args, conf, conf.VPC, nil, podNS, podName, podUID)
+	if err != nil {
+		return err
 	}
-	vpcNS, vpcName := parseVPCRef(conf.VPC, podNS)
+	return types.PrintResult(result, conf.CNIVersion)
+}
+
+// attachSecondary attaches the interface args.IfName to the VPC vpcRef names (AnnotationVPC syntax).
+// requestedMAC, when set, is the MAC the pod's network selection asks for; a PortClaim that pins
+// another one wins the argument by refusing it.
+func attachSecondary(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcRef string, requestedMAC net.HardwareAddr, podNS, podName, podUID string) (result *current.Result, err error) {
+	if vpcRef == "" {
+		return nil, fmt.Errorf("interface %s: the network configuration names no vpc; cozyplane serves a secondary interface only as a VPC attachment", args.IfName)
+	}
+	vpcNS, vpcName := parseVPCRef(vpcRef, podNS)
 
 	client, err := sdnClient()
 	if err != nil {
-		return fmt.Errorf("sdn client: %w", err)
+		return nil, fmt.Errorf("sdn client: %w", err)
 	}
 	if err := requireVPCBinding(ctx, client, podNS, vpcNS, vpcName); err != nil {
-		return err
+		return nil, err
 	}
 
 	claimNames, primaryClaim, podLabels := "", "", ""
@@ -83,39 +97,39 @@ func addSecondary(ctx context.Context, args *skel.CmdArgs, conf *NetConf, podNS,
 	}
 	claim, err := secondaryClaim(ctx, client, podNS, claimNames, vpcNS, vpcName)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if claim == nil && primaryClaim != "" {
 		if claim, err = secondaryClaimOfPrimary(ctx, client, podNS, primaryClaim, vpcNS, vpcName); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	vpc, err := client.SdnV1alpha1().VPCs(vpcNS).Get(ctx, vpcName, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("get vpc %s/%s: %w", vpcNS, vpcName, err)
+		return nil, fmt.Errorf("get vpc %s/%s: %w", vpcNS, vpcName, err)
 	}
 	if vpc.Status.VNI == 0 {
-		return fmt.Errorf("vpc %s/%s is not ready (no VNI assigned yet)", vpcNS, vpcName)
+		return nil, fmt.Errorf("vpc %s/%s is not ready (no VNI assigned yet)", vpcNS, vpcName)
 	}
 	if len(vpc.Spec.CIDRs) == 0 {
-		return fmt.Errorf("vpc %s/%s has no CIDR", vpcNS, vpcName)
+		return nil, fmt.Errorf("vpc %s/%s has no CIDR", vpcNS, vpcName)
 	}
 	_, ipnet, err := net.ParseCIDR(vpc.Spec.CIDRs[0])
 	if err != nil {
-		return fmt.Errorf("parse vpc CIDR: %w", err)
+		return nil, fmt.Errorf("parse vpc CIDR: %w", err)
 	}
 
 	state, err := datapath.LoadAgentState()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	mtu := cmp.Or(conf.MTU, int(vpc.Spec.MTU), state.MTU)
 
 	// The route table is a property of the pod's primary attachment; a secondary one routes by the VPC's default table.
 	vpcIP, pinnedMAC, port, bound, err := attachPortOn(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, args.IfName, claim, podLabels, "")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
 		if err != nil && !bound {
@@ -125,18 +139,25 @@ func addSecondary(ctx context.Context, args *skel.CmdArgs, conf *NetConf, podNS,
 		}
 	}()
 
-	result, err := setupSecondaryVeth(args, conf.CNIVersion, vpcIP, ipnet, pinnedMAC, mtu, uint32(vpc.Status.VNI))
+	mac := pinnedMAC
+	if len(requestedMAC) > 0 {
+		if len(pinnedMAC) > 0 && !bytes.Equal(pinnedMAC, requestedMAC) {
+			return nil, fmt.Errorf("interface %s: the pod asks for MAC %s, but its PortClaim pins %s", args.IfName, requestedMAC, pinnedMAC)
+		}
+		mac = requestedMAC
+	}
+	result, err = setupSecondaryVeth(args, conf.CNIVersion, vpcIP, ipnet, mac, mtu, uint32(vpc.Status.VNI))
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// A migration target stages without local delivery until cutover, exactly as the primary interface does.
 	if bound && port.Spec.Node != "" && port.Spec.Node != state.NodeName {
 		if err = datapath.DelLocal(uint32(vpc.Status.VNI), vpcIP); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return types.PrintResult(result, conf.CNIVersion)
+	return result, nil
 }
 
 // secondaryClaim returns the PortClaim, among the comma-separated names, whose VPC is vpcNS/vpcName;
