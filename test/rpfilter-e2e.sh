@@ -94,6 +94,7 @@ pod tenant v1 "$W" v; pod tenant v2 "$W2" v
 for p in d1 d2; do $K wait --for=condition=Ready pod/$p --timeout=180s >/dev/null || exit 1; done
 for p in v1 v2; do $K -n tenant wait --for=condition=Ready pod/$p --timeout=180s >/dev/null || exit 1; done
 D1="$($K get pod d1 -o jsonpath='{.status.podIP}')"
+D2="$($K get pod d2 -o jsonpath='{.status.podIP}')"
 
 V2="$($K get ports -o jsonpath="{range .items[*]}{.spec.podName}{' '}{.spec.ip}{'\n'}{end}" | awk '$1=="v2"{print $2}')"
 
@@ -116,6 +117,21 @@ for n in $(nodes); do
   after="$(rpf_drops "$n")"
   [ "$after" = "${before[$n]}" ] && ok "$n counted no reverse-path drops" || bad "$n reverse-path drops ${before[$n]} -> $after"
 done
+
+echo "== assertions (the gateway MAC) =="
+# vethof <node> <pod IP>: the host veth the node routes the pod through.
+vethof() { docker exec "$1" ip -o route get "$2" | sed -n 's/.* dev \([^ ]*\).*/\1/p'; }
+VD1="$(vethof "$W" "$D1")"; VD2="$(vethof "$W2" "$D2")"
+M1="$(docker exec "$W" cat "/sys/class/net/$VD1/address")"; M2="$(docker exec "$W2" cat "/sys/class/net/$VD2/address")"
+[ -n "$M1" ] && [ "$M1" = "$M2" ] && ok "host veths on both nodes hold one gateway MAC ($M1)" || bad "host veth MACs differ: $M1 / $M2"
+# 3 is NET_ADDR_SET: udev's MACAddressPolicy=persistent replaces only a random MAC.
+[ "$(docker exec "$W" cat "/sys/class/net/$VD1/addr_assign_type")" = "3" ] && ok "the host veth's MAC is set, not random" || bad "the host veth's MAC is not marked as set"
+[ "$($K exec d1 -- ip neigh show 169.254.1.1 | awk '{print $5}')" = "$M1" ] && ok "d1 resolves its gateway to that MAC" || bad "d1's gateway neighbour is not $M1"
+check_ok "node -> its own pod ($W -> d1)" docker exec "$W" curl -sf -m4 "http://$D1/"
+# The pod keeps addressing the gateway MAC; the veth no longer holds it.
+docker exec "$W" ip link set dev "$VD1" address 02:00:00:00:00:99
+check_ok "node -> its own pod after the host veth's MAC changed" docker exec "$W" curl -sf -m4 "http://$D1/"
+check_ok "pod -> node after the host veth's MAC changed (d1 -> apiserver $CPIP:6443)" $K exec d1 -- nc -z -w4 "$CPIP" 6443
 
 echo "== result: $pass passed, $fail failed =="
 [ "$fail" -eq 0 ]

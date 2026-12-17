@@ -85,7 +85,6 @@ maps and one program.
 | `networks` | LPM trie | {scope net, CIDR} → dst net id | agent (VPCs + VPCPeerings) |
 | `ports` | hash | veth ifindex → network id (bit 31 = gateway leg) | plugin (per pod) |
 | `locals` | hash | {net id, pod IP} → {veth ifindex, pod MAC} | plugin (per pod) |
-| `veth_macs` | hash | host veth ifindex → that veth's own MAC (the ARP answer for `169.254.1.1`) | plugin (per pod); agent at startup |
 | `peers` | hash | {src net id, dst net id} → 1 | agent (VPCPeerings) |
 | `gateways` | hash | net id → {gateway .1 IP, node IP (0=local)} | agent (gateway Ports) |
 | `bridges` | hash | fabric IP → {net id, VPC IP} | plugin (per VPC pod) |
@@ -170,10 +169,12 @@ short-lived CNI plugin.
 
 **`cozyplane_from_pod`** — the egress hook. Attached at the **ingress of every
 pod's host-side veth** (a pod's egress) and at the **egress of the node uplink**
-(host-originated traffic). A non-IP frame is an ARP request for the pod's
-gateway `169.254.1.1` or goes to the kernel: the request is answered in place
-with the host veth's MAC (`veth_macs`) and sent back out the veth, so no pod
-depends on the kernel's proxy ARP. For each IPv4 packet:
+(host-originated traffic). It first marks a frame the kernel classified as
+another host's (`PACKET_OTHERHOST`) as this host's: the veth is point-to-point,
+so the destination MAC decides nothing (§ "The gateway MAC"). A non-IP frame is
+an ARP request for the pod's gateway `169.254.1.1` or goes to the kernel: the
+request is answered in place with the gateway MAC and sent back out the veth, so
+no pod depends on the kernel's proxy ARP. For each IPv4 packet:
 
 1. exempt traffic to the link-local gateway `169.254.1.1` (replies to bridged
    node→pod traffic; the host stack/conntrack handles them);
@@ -790,12 +791,12 @@ retry, and the default-deny check.)
 
 Both paths finish in `setupVeth` → `configurePodIface` (pod side: `/32` address,
 link-local `169.254.1.1` default route) and `configureHostVeth` (host side:
-`proxy_arp`, `/32` route to the pod, attach the classifier, write `ports` and
-`veth_macs`).
+`proxy_arp`, `/32` route to the pod, attach the classifier, write `ports`).
+`createVeth` creates the pair with the gateway MAC on the host end.
 
 ### CNI DEL
 
-Clear `ports[ifindex]` and `veth_macs[ifindex]`; delete the pod's `Port`(s) (found by the pod-identifying
+Clear `ports[ifindex]`; delete the pod's `Port`(s) (found by the pod-identifying
 labels); release host-local IPAM (no-op for VPC pods); delete the veth (which
 also removes the tc filter).
 
@@ -887,6 +888,31 @@ used to reach that check, and each is closed:
   reaches the host stack.
 - A VPC pod's ARP for `169.254.1.1` carries its VPC IP, which no host route
   reaches; `from_pod` answers it, so the kernel's proxy ARP never validates it.
+
+**The gateway MAC** ([#96](../../issues/96)). Every host veth on every node has
+the same MAC, `02:43:5a:50:4c:4e` (`GatewayMAC` / `GATEWAY_MAC`: `02` then ASCII
+`CZPLN`), and it is the
+answer to every pod's ARP for `169.254.1.1`; the kernel answers NDP for
+`fe80::1` with the same address. A PortClaim cannot request it as `spec.mac`.
+Two properties follow:
+
+- **The gateway looks the same from every node.** A live-migrated guest keeps
+  its neighbour entry for the gateway across the move, and it stays correct.
+- **The CNI sets the MAC in the request that creates the veth**, so the kernel
+  marks it set, not random. systemd-udevd's default `MACAddressPolicy=persistent`
+  replaces a random MAC shortly after the interface appears and leaves a set
+  one alone.
+
+Delivery does not depend on either. `from_pod` marks every frame from the pod
+as addressed to this host before anything else, so a packet handed to the host
+stack is accepted whatever MAC the pod sent it to, and a veth whose MAC was
+changed after creation keeps working.
+
+Upgrading from v0.1.6 or earlier needs no step for traffic: pods that exist keep
+their old host-veth MAC, and the mark makes that harmless. Two things are left
+behind and are the operator's to clear: the `veth_macs` pin
+(`rm /sys/fs/bpf/cozyplane/veth_macs` on each node), and the old MACs, which go
+as pods are recreated.
 
 Every other path passes on its own: a default-network pod's source has its
 `/32` through its veth, and the north-south bridge's reply leaves `from_pod`

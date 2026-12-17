@@ -16,11 +16,27 @@ limitations under the License.
 
 package datapath
 
-import "net"
+import (
+	"net"
+
+	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
+)
 
 // OverlayMAC is the fixed MAC shared by every node's Geneve device. It must
 // match OVERLAY_DMAC in bpf/overlay.c.
 var OverlayMAC = net.HardwareAddr{0x02, 0xcf, 0xcf, 0xcf, 0xcf, 0xcf}
+
+// GatewayMAC is the MAC of every host veth on every node, the pod's gateway. It
+// must match GATEWAY_MAC in bpf/overlay.c.
+var GatewayMAC = mustParseMAC(sdnv1alpha1.GatewayMAC)
+
+func mustParseMAC(s string) net.HardwareAddr {
+	mac, err := net.ParseMAC(s)
+	if err != nil {
+		panic(err)
+	}
+	return mac
+}
 
 const (
 	// PinRoot is the bpffs directory where the datapath program and maps are

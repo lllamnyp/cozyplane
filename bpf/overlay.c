@@ -34,6 +34,7 @@
 #define AF_INET 2 // for bpf_redir_neigh.nh_family (vmlinux.h carries no macros)
 #define TC_ACT_OK 0
 #define TC_ACT_SHOT 2
+#define PACKET_HOST      0 // skb->pkt_type: addressed to this host
 #define PACKET_OTHERHOST 3 // skb->pkt_type: addressed to another host's MAC
 #define LINK_LOCAL_GW 0xA9FE0101 // 169.254.1.1 (host order)
 
@@ -178,6 +179,8 @@ struct sg_geneve_opt {
 // kernel forwards it to the local pod. VPC frames are redirected by
 // from_overlay before the kernel routes them, so the MAC is immaterial there.
 #define OVERLAY_DMAC { 0x02, 0xcf, 0xcf, 0xcf, 0xcf, 0xcf }
+// GATEWAY_MAC is the MAC of every host veth; it must match GatewayMAC in api/sdn/v1alpha1.
+#define GATEWAY_MAC { 0x02, 0x43, 0x5a, 0x50, 0x4c, 0x4e }
 // Source MAC of host-routed overlay frames: geneve_rx drops a frame sourced from its own (shared) MAC.
 #define OVERLAY_HOST_MACS { 0x02, 0xcf, 0xcf, 0xcf, 0xcf, 0xcf, 0x02, 0xcf, 0xcf, 0xcf, 0xcf, 0xce }
 
@@ -914,15 +917,6 @@ struct {
 	__uint(max_entries, 1);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } float_uplink_mac SEC(".maps");
-
-// veth_macs: host veth ifindex -> its own MAC, the ARP answer for 169.254.1.1.
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__type(key, __u32);
-	__type(value, struct cozy_mac);
-	__uint(max_entries, 65536);
-	__uint(pinning, LIBBPF_PIN_BY_NAME);
-} veth_macs SEC(".maps");
 
 // float_net: the floating uplink's v4 subnet (base and mask, network order).
 // VESTIGIAL: no program reads it. ext_egress.base/mask carry the same on- vs
@@ -2263,7 +2257,7 @@ static __always_inline int deliver_local(struct __sk_buff *skb, struct endpoint 
 	return bpf_redirect(ep->ifindex, 0);
 }
 
-// arp_gateway answers a pod's ARP request for 169.254.1.1 with the host veth's MAC.
+// arp_gateway answers a pod's ARP request for 169.254.1.1 with GATEWAY_MAC.
 static __always_inline int arp_gateway(struct __sk_buff *skb)
 {
 	void *data = (void *)(long)skb->data;
@@ -2278,18 +2272,15 @@ static __always_inline int arp_gateway(struct __sk_buff *skb)
 		return TC_ACT_OK;
 	if (a->tip != bpf_htonl(LINK_LOCAL_GW) || a->sip == 0)
 		return TC_ACT_OK;
-	__u32 ifindex = skb->ifindex;
-	struct cozy_mac *hm = bpf_map_lookup_elem(&veth_macs, &ifindex);
-	if (!hm)
-		return TC_ACT_OK;
+	__u8 gw[6] = GATEWAY_MAC;
 	__builtin_memcpy(eth->h_dest, a->sha, 6);
-	__builtin_memcpy(eth->h_source, hm->addr, 6);
+	__builtin_memcpy(eth->h_source, gw, 6);
 	__builtin_memcpy(a->tha, a->sha, 6);
-	__builtin_memcpy(a->sha, hm->addr, 6);
+	__builtin_memcpy(a->sha, gw, 6);
 	a->op = bpf_htons(ARPOP_REPLY);
 	a->tip = a->sip;
 	a->sip = bpf_htonl(LINK_LOCAL_GW);
-	return bpf_redirect(ifindex, 0);
+	return bpf_redirect(skb->ifindex, 0);
 }
 
 // encap sets the Geneve tunnel key and redirects to the Geneve device. tunnel_id
@@ -5274,6 +5265,10 @@ int cozyplane_vpc_egress(struct __sk_buff *skb)
 SEC("tc")
 int cozyplane_from_pod(struct __sk_buff *skb)
 {
+	// The veth is point-to-point: whatever MAC the pod addressed, the frame is the host's.
+	if (skb->pkt_type == PACKET_OTHERHOST)
+		bpf_skb_change_type(skb, PACKET_HOST);
+
 	struct pkt p;
 	if (parse_ip(skb, &p) < 0)
 		return arp_gateway(skb);

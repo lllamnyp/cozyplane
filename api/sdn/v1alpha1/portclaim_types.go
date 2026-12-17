@@ -23,6 +23,9 @@ import (
 // PortClaimConditionBound is True while a live pod holds the claim's Port.
 const PortClaimConditionBound = "Bound"
 
+// GatewayMAC is the MAC of every pod's gateway; a PortClaim cannot request it.
+const GatewayMAC = "02:43:5a:50:4c:4e"
+
 // PortClaimSpec requests an interface identity that outlives the pods binding it.
 type PortClaimSpec struct {
 	// VPCRef is the VPC the claim's Port lives in; empty namespace means the claim's namespace, and no VPCRef means the default network.

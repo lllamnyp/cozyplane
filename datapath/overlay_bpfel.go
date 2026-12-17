@@ -472,7 +472,6 @@ const (
 	overlayMapSvcRev                = "svc_rev"
 	overlayMapSvcVips               = "svc_vips"
 	overlayMapUplinkMac             = "uplink_mac"
-	overlayMapVethMacs              = "veth_macs"
 	overlayMapVpcCounters           = "vpc_counters"
 	overlayMapVpcIngress            = "vpc_ingress"
 	overlayMapVpcNat                = "vpc_nat"
@@ -608,7 +607,6 @@ type overlayMapSpecs struct {
 	SvcRev         *ebpf.MapSpec `ebpf:"svc_rev"`
 	SvcVips        *ebpf.MapSpec `ebpf:"svc_vips"`
 	UplinkMac      *ebpf.MapSpec `ebpf:"uplink_mac"`
-	VethMacs       *ebpf.MapSpec `ebpf:"veth_macs"`
 	VpcCounters    *ebpf.MapSpec `ebpf:"vpc_counters"`
 	VpcIngress     *ebpf.MapSpec `ebpf:"vpc_ingress"`
 	VpcNat         *ebpf.MapSpec `ebpf:"vpc_nat"`
@@ -700,7 +698,6 @@ type overlayMaps struct {
 	SvcRev         *ebpf.Map `ebpf:"svc_rev"`
 	SvcVips        *ebpf.Map `ebpf:"svc_vips"`
 	UplinkMac      *ebpf.Map `ebpf:"uplink_mac"`
-	VethMacs       *ebpf.Map `ebpf:"veth_macs"`
 	VpcCounters    *ebpf.Map `ebpf:"vpc_counters"`
 	VpcIngress     *ebpf.Map `ebpf:"vpc_ingress"`
 	VpcNat         *ebpf.Map `ebpf:"vpc_nat"`
@@ -768,7 +765,6 @@ func (m *overlayMaps) Close() error {
 		m.SvcRev,
 		m.SvcVips,
 		m.UplinkMac,
-		m.VethMacs,
 		m.VpcCounters,
 		m.VpcIngress,
 		m.VpcNat,
