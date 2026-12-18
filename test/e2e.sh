@@ -65,14 +65,14 @@ check_fail() {
 }
 
 httpid() { $K -n "$1" exec "$2" -- wget -qO- -T4 "http://$3/" 2>/dev/null; }
-fabric() { $K get ports -o jsonpath="{range .items[*]}{.spec.podName}{' '}{.spec.fabricIP}{'\n'}{end}" | awk -v p="$1" '$1==p{print $2}'; }
+fabric() { $K get fabricips -o jsonpath="{range .items[*]}{.spec.podName}{' '}{.spec.address}{'\n'}{end}" | awk -v p="$1" '$1==p{print $2}'; }
 vpcip()  { $K get ports -o jsonpath="{range .items[*]}{.spec.podName}{' '}{.spec.ip}{'\n'}{end}"       | awk -v p="$1" '$1==p{print $2}'; }
 
 SRV='mkdir -p /w && hostname > /w/index.html && httpd -f -p 80 -h /w'
 
-idpod() { # idpod <ns> <name> <node> [vpc-annotation]
+idpod() { # idpod <ns> <name> <node> [vpc-annotation [route-table]]
   local ann=""
-  [ -n "${4:-}" ] && ann="annotations: {sdn.cozystack.io/vpc: $4}"
+  [ -n "${4:-}" ] && ann="annotations: {sdn.cozystack.io/vpc: $4${5:+, sdn.cozystack.io/route-table: $5}}"
   $K apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: Pod
@@ -90,6 +90,15 @@ metadata: {name: $2, namespace: $1}
 spec: {cidrs: ["$3"]}
 EOF
 }
+# gateway <ns> <vpc>: open the VPC's boundary with NAT egress (docs/north-south.md).
+# kind assigns no LoadBalancer address, so egress rides the gateway pod.
+gateway() { $K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: VPCGateway
+metadata: {name: $2, namespace: $1}
+spec: {vpcRef: {name: $2}, nat: {enabled: true}}
+EOF
+}
 binding() { $K apply -f - >/dev/null <<EOF
 apiVersion: sdn.cozystack.io/v1alpha1
 kind: VPCBinding
@@ -98,16 +107,17 @@ spec: {vpcRef: {namespace: $1, name: $2}}
 EOF
 }
 
-# internet_table <ns> <vpc> <dst...>: give a VPC a default route table whose
+# internet_table <ns> <vpc> <dst...>: create the route table <vpc>-public, whose
 # routes send <dst> to the internet target, which a FloatingIP's egress (and
-# its replies to inbound clients) needs (docs/vpc-egress.md §3.2).
+# its replies to inbound clients) needs (docs/vpc-egress.md §3.2). A pod takes
+# the table by annotation; the VPC's default table keeps the gateway's egress.
 internet_table() {
   local ns="$1" v="$2"; shift 2
   $K apply -f - >/dev/null <<EOF
 apiVersion: sdn.cozystack.io/v1alpha1
 kind: RouteTable
 metadata: {name: $v-public, namespace: $ns}
-spec: {vpcRef: {name: $v}, default: true}
+spec: {vpcRef: {name: $v}}
 EOF
   local i=0
   for d in "$@"; do
@@ -193,7 +203,8 @@ vpc team-a vpc-c 10.1.0.0/24; binding team-a vpc-c
 vpc team-a vpc6a fd00:a::/64; binding team-a vpc6a
 vpc team-a vpc6b fd00:b::/64; binding team-a vpc6b
 # Colliding pods: a1 (vpc-a) and bw1 (vpc-b) both land .2 on the same node.
-idpod team-a a1  "$W"  vpc-a
+# a1 and v6a2 later hold FloatingIPs, so they name the table internet_table creates.
+idpod team-a a1  "$W"  vpc-a vpc-a-public
 idpod team-a a2  "$W2" vpc-a
 idpod team-b bw1 "$W"  vpc-b
 idpod team-b bw2 "$W"  vpc-b
@@ -201,7 +212,7 @@ idpod team-a c1  "$W2" vpc-c
 # v6 pods: v6a1/v6a2 in vpc6a on different nodes (cross-node overlay), v6b1 in
 # vpc6b (isolation, then peering).
 idpod team-a v6a1 "$W"  vpc6a
-idpod team-a v6a2 "$W2" vpc6a
+idpod team-a v6a2 "$W2" vpc6a vpc6a-public
 idpod team-a v6b1 "$W2" vpc6b
 # cli is pinned to W2, AWAY from the W-pinned VPC pods it probes: the v6
 # north-south reply rides the kernel FORWARD path only cross-node, and an
@@ -316,7 +327,7 @@ check_ok "cli(default) -> v6a1 v6 fabric ping (north-south ICMPv6)" \
   $K exec cli -- ping -c2 -W3 "$V6AFAB"
 
 phase "egress via per-VPC gateway"
-$K -n team-a patch vpc vpc-a --type=merge -p '{"spec":{"egress":{"natGateway":true}}}' >/dev/null
+gateway team-a vpc-a
 $K -n kube-system wait --for=condition=Ready pod -l app=cozyplane-gateway --timeout=120s >/dev/null 2>&1 || sleep 15
 check "a1(vpc-a, egress on) -> internet 1.1.1.1" "" bash -c "$K -n team-a exec a1 -- ping -c2 -W3 1.1.1.1 >/dev/null 2>&1 && echo"
 check_fail "bw1(vpc-b, no egress) -> internet 1.1.1.1" bash -c "$K -n team-b exec bw1 -- ping -c1 -W2 1.1.1.1 >/dev/null 2>&1"
@@ -327,7 +338,7 @@ check_fail "bw1(vpc-b, no egress) -> internet 1.1.1.1" bash -c "$K -n team-b exe
 # itself carries no v6 gateway address to ping).
 docker run -d --rm --name v6tgt --network kind busybox:1.36 sleep 900 >/dev/null 2>&1
 EGW6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' v6tgt 2>/dev/null)
-$K -n team-a patch vpc vpc6a --type=merge -p '{"spec":{"egress":{"natGateway":true}}}' >/dev/null
+gateway team-a vpc6a
 $K -n kube-system wait --for=condition=Ready pod -l "app=cozyplane-gateway,sdn.cozystack.io/vpc=vpc6a" --timeout=120s >/dev/null 2>&1 || sleep 15
 check_ok "v6a1(vpc6a, egress on) -> off-cluster v6 $EGW6 (gateway + masq6)" \
   $K -n team-a exec v6a1 -- ping -6 -c3 -W3 "$EGW6"
@@ -386,7 +397,7 @@ spec:
   podName: cozyplane-gateway-dead-beef
   gateway: true
 EOF
-$K -n team-a patch vpc vpc-c --type=merge -p '{"spec":{"egress":{"natGateway":true}}}' >/dev/null
+gateway team-a vpc-c
 check_ok "vpc-c gateway Ready despite the stale .1 claim (GC freed it)" \
   $K -n kube-system wait --for=condition=Ready pod -l "app=cozyplane-gateway,sdn.cozystack.io/vpc=vpc-c" --timeout=120s
 check "c1(vpc-c, egress on) -> internet 1.1.1.1" "" bash -c "$K -n team-a exec c1 -- ping -c2 -W3 1.1.1.1 >/dev/null 2>&1 && echo"
@@ -701,7 +712,7 @@ got=""; for _ in $(seq 1 8); do $K -n team-a exec v6ra -- ip -6 route show defau
 # renders the address long-form, so install the lease and let the kernel
 # canonicalize before comparing (a real guest's client installs it the same
 # way).
-$K -n team-a exec v6ra -- sh -c 'printf "#!/bin/sh\nset > /tmp/env6\n" > /tmp/s6.sh && chmod +x /tmp/s6.sh && ip -6 addr flush dev eth0 scope global && udhcpc6 -i eth0 -n -q -t 5 -T 2 -s /tmp/s6.sh >/dev/null 2>&1; leased=$(grep -oE "fd00[0-9a-f:]+" /tmp/env6 | head -1); [ -n "$leased" ] && ip -6 addr add "$leased/128" dev eth0 2>/dev/null' 
+$K -n team-a exec v6ra -- sh -c 'printf "#!/bin/sh\nset > /tmp/env6\n" > /tmp/s6.sh && chmod +x /tmp/s6.sh && ip -6 addr flush dev eth0 scope global && udhcpc6 -i eth0 -n -q -t 5 -T 2 -s /tmp/s6.sh >/dev/null 2>&1; leased=$(grep "^ipv6=" /tmp/env6 | grep -oE "fd00[0-9a-f:]+" | head -1); [ -n "$leased" ] && ip -6 addr add "$leased/128" dev eth0 2>/dev/null' 
 check "DHCPv6 leased the pinned address $V6RAIP" "ok" \
   bash -c "$K -n team-a exec v6ra -- ip -6 addr show dev eth0 2>/dev/null | grep -q '$V6RAIP/128' && echo ok"
 sleep 2
@@ -1225,6 +1236,8 @@ spec:
   ports: [{port: 80, targetPort: 8080}]
 EOF
 $K -n team-a wait --for=condition=Ready pod/lbvpc --timeout=120s >/dev/null 2>&1
+# A Service reaches VPC pods only through a gateway that admits LoadBalancer traffic.
+$K -n team-a patch vpcgateway vpc-a --type=merge -p '{"spec":{"ingress":{"loadBalancer":true}}}' >/dev/null
 $K -n team-a patch svc lbvpc --subresource=status --type=merge \
   -p "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"$LBIP2\"}]}}}" >/dev/null
 docker exec lbcli ip route add "$LBIP2/32" via "$WIP" >/dev/null 2>&1
@@ -1282,10 +1295,11 @@ got=$(docker exec lbcli curl -s -m3 "http://$LBIP3/" 2>/dev/null | tr -d '\r')
 $K -n kube-system set env ds/cozyplane-kpr -c kpr CLUSTER_DSR=true >/dev/null
 $K -n kube-system rollout status ds/cozyplane-kpr --timeout=180s >/dev/null 2>&1 \
   || fail "cozyplane-kpr rollout after CLUSTER_DSR=true"
+# Until the restarted kpr has programmed DSR, kube-proxy answers with the node as the source.
 got=""
 for _ in $(seq 1 10); do
   got=$(docker exec lbcli curl -s -m3 "http://$LBIP3/" 2>/dev/null | tr -d '\r')
-  echo "$got" | grep -q "saw" && break
+  [ "$got" = "saw $LBCLIP" ] && break
   sleep 2
 done
 [ "$got" = "saw $LBCLIP" ] && pass "etp Cluster via the backend-less node: DSR to the backend, source preserved" \
