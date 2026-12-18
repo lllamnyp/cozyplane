@@ -176,6 +176,8 @@ never by its VPC.
   guest's announcement of the interface's first address.
 - Deleting a secondary address's claim, or its Port, stops delivery of that
   address only; the interface and its other addresses stay in service.
+- A secondary address whose parent is deleted, or is named by no pod, is bound
+  nowhere; its claim keeps the address pinned.
 
 ## Teardown
 
