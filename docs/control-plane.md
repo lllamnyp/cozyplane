@@ -214,7 +214,8 @@ Two tiers: **declarative** (authored by tenants/operators, desired state) and
 > **Built vs sketched.** This section predates the implementation and still carries
 > shapes that were never built. **`Subnet`, `NetworkAttachment` and `GatewayPolicy`
 > do not exist** — a VPC carries its CIDRs directly, a pod attaches by annotation +
-> `VPCBinding`, and the VPC's door is the shipped **`VPCGateway`**. Treat the
+> `VPCBinding` (secondary interfaces too:
+> [secondary-interfaces.md](secondary-interfaces.md)), and the VPC's door is the shipped **`VPCGateway`**. Treat the
 > unbuilt three as vocabulary from `design.md` §10, not as API.
 
 ### Declarative
@@ -227,9 +228,9 @@ Two tiers: **declarative** (authored by tenants/operators, desired state) and
 - **`Subnet`** *(not built)* — `{ vpcRef, cidr, gateway, allocRanges[], dns }`.
 - **`SecurityGroup`** — `{ selector (labels, VPC-scoped), ingress[], egress[] }`;
   rules reference other SGs / FQDNs / external CIDRs — never internal IPs.
-- **`NetworkAttachment`** — binds a workload class to `{ vpcRef, subnetRef,
-  securityGroups[] }`. The Multus replacement; referenced from a pod by
-  annotation. A pod may reference several.
+- **`NetworkAttachment`** *(not built, not planned)* — binds a workload class to
+  `{ vpcRef, subnetRef, securityGroups[] }`. Secondary interfaces are declared
+  in `k8s.v1.cni.cncf.io/networks` instead.
 - **`VPCPeering`**, **`GatewayPolicy`** — cross-VPC and the controlled doors
   (DNS/metadata/API/egress) from `design.md` §10.
 - **`VPCGateway`** — `{ vpcRef, loadBalancerClass?, nat.enabled, ingress.loadBalancer }`.

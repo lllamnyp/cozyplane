@@ -216,8 +216,10 @@ func cmdAdd(args *skel.CmdArgs) error {
 		return err
 	}
 
-	// The pod's annotations choose its network; an unreadable pod fails ADD rather than landing on the default network.
+	// The pod's annotations choose its networks; an unreadable pod fails ADD rather than landing on the default network.
 	vpcAnno, gwAnno, claimName, podLabels, routeTable := "", "", "", "", ""
+	var selections []networkSelection
+	secondaryClaims := ""
 	if podNS != "" && podName != "" {
 		core, err := coreClient()
 		if err != nil {
@@ -232,6 +234,10 @@ func cmdAdd(args *skel.CmdArgs) error {
 		// The pod chooses its route table (docs/vpc-egress.md §2.4).
 		routeTable = pod.Annotations[sdnv1alpha1.AnnotationRouteTable]
 		claimName = pod.Annotations[sdnv1alpha1.AnnotationPortClaim]
+		secondaryClaims = pod.Annotations[sdnv1alpha1.AnnotationPortClaims]
+		if selections, err = parseNetworkSelections(pod.Annotations[networksAnnotation], podNS); err != nil {
+			return fmt.Errorf("pod %s/%s: %s: %w", podNS, podName, networksAnnotation, err)
+		}
 		// Snapshot the pod's labels for SecurityGroup membership: the
 		// controller resolves Port.status.groups from this claim-time copy.
 		if len(pod.Labels) > 0 {
@@ -241,56 +247,83 @@ func cmdAdd(args *skel.CmdArgs) error {
 		}
 	}
 
-	if claimName != "" || vpcAnno != "" {
-		if gwAnno != "" {
-			return fmt.Errorf("%s and %s are mutually exclusive: a gateway pod lives on the default network", vpcAnnotation, gatewayAnnotation)
-		}
-		var claim *sdnv1alpha1.PortClaim
-		var vpcNS, vpcName string
-		if vpcAnno != "" {
-			vpcNS, vpcName = parseVPCRef(vpcAnno, podNS)
-		}
-		if claimName != "" {
-			client, err := sdnClient()
-			if err != nil {
-				return fmt.Errorf("sdn client: %w", err)
-			}
-			if claim, err = getPortClaim(ctx, client, podNS, claimName); err != nil {
-				return err
-			}
-			ref := claim.Spec.VPCRef
-			if ref == nil {
-				if vpcAnno != "" {
-					return fmt.Errorf("PortClaim %s/%s is for the default network, but the pod attaches to %s/%s",
-						podNS, claimName, vpcNS, vpcName)
-				}
-				result, err := addDefault(ctx, args, conf, claim)
-				if err != nil {
-					return err
-				}
-				return types.PrintResult(result, conf.CNIVersion)
-			}
-			if vpcAnno == "" {
-				vpcNS, vpcName = ref.Namespace, ref.Name
-			} else if ref.Namespace != vpcNS || ref.Name != vpcName {
-				return fmt.Errorf("PortClaim %s/%s is for VPC %s/%s, but the pod attaches to %s/%s",
-					podNS, claimName, ref.Namespace, ref.Name, vpcNS, vpcName)
-			}
-		}
-		return addVPC(ctx, args, conf, vpcNS, vpcName, podNS, podName, podUID, claim, podLabels, routeTable)
-	}
-	result, err := addDefault(ctx, args, conf, nil)
+	vpcNS, vpcName, claim, err := primaryNetwork(ctx, podNS, vpcAnno, gwAnno, claimName)
 	if err != nil {
 		return err
 	}
-	if gwAnno != "" {
-		// A gateway pod is a default-network pod with a second leg into the VPC.
-		vpcNS, vpcName := parseVPCRef(gwAnno, podNS)
-		if err := addGatewayLeg(ctx, args, conf, vpcNS, vpcName, podNS, podName, podUID); err != nil {
+
+	// Secondary interfaces are resolved before anything is attached, so a refusal leaves nothing behind.
+	var secondaries []secondaryAttachment
+	if len(selections) > 0 || secondaryClaims != "" {
+		if gwAnno != "" {
+			return fmt.Errorf("%s and %s are mutually exclusive: a gateway pod takes no secondary interfaces", networksAnnotation, gatewayAnnotation)
+		}
+		client, err := sdnClient()
+		if err != nil {
+			return fmt.Errorf("sdn client: %w", err)
+		}
+		if secondaries, err = resolveSecondaries(ctx, client, selections, podNS, vpcNS, vpcName, secondaryClaims); err != nil {
+			return err
+		}
+	}
+
+	var result *current.Result
+	if vpcName != "" {
+		result, err = addVPC(ctx, args, conf, vpcNS, vpcName, podNS, podName, podUID, claim, podLabels, routeTable)
+	} else {
+		result, err = addDefault(ctx, args, conf, claim)
+		if err == nil && gwAnno != "" {
+			// A gateway pod is a default-network pod with a second leg into the VPC.
+			gwNS, gwName := parseVPCRef(gwAnno, podNS)
+			err = addGatewayLeg(ctx, args, conf, gwNS, gwName, podNS, podName, podUID)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if len(secondaries) > 0 {
+		if err := addSecondaries(ctx, args, conf, secondaries, podNS, podName, podUID, podLabels, result); err != nil {
 			return err
 		}
 	}
 	return types.PrintResult(result, conf.CNIVersion)
+}
+
+// primaryNetwork resolves the pod's primary network from its annotations: the VPC it joins (empty for the default network) and its PortClaim, if any.
+func primaryNetwork(ctx context.Context, podNS, vpcAnno, gwAnno, claimName string) (vpcNS, vpcName string, claim *sdnv1alpha1.PortClaim, err error) {
+	if claimName == "" && vpcAnno == "" {
+		return "", "", nil, nil
+	}
+	if gwAnno != "" {
+		return "", "", nil, fmt.Errorf("%s and %s are mutually exclusive: a gateway pod lives on the default network", vpcAnnotation, gatewayAnnotation)
+	}
+	if vpcAnno != "" {
+		vpcNS, vpcName = parseVPCRef(vpcAnno, podNS)
+	}
+	if claimName == "" {
+		return vpcNS, vpcName, nil, nil
+	}
+	client, err := sdnClient()
+	if err != nil {
+		return "", "", nil, fmt.Errorf("sdn client: %w", err)
+	}
+	if claim, err = getPortClaim(ctx, client, podNS, claimName); err != nil {
+		return "", "", nil, err
+	}
+	ref := claim.Spec.VPCRef
+	switch {
+	case ref == nil && vpcAnno != "":
+		return "", "", nil, fmt.Errorf("PortClaim %s/%s is for the default network, but the pod attaches to %s/%s",
+			podNS, claimName, vpcNS, vpcName)
+	case ref == nil:
+		return "", "", claim, nil
+	case vpcAnno == "":
+		return ref.Namespace, ref.Name, claim, nil
+	case ref.Namespace != vpcNS || ref.Name != vpcName:
+		return "", "", nil, fmt.Errorf("PortClaim %s/%s is for VPC %s/%s, but the pod attaches to %s/%s",
+			podNS, claimName, ref.Namespace, ref.Name, vpcNS, vpcName)
+	}
+	return vpcNS, vpcName, claim, nil
 }
 
 // parseVPCRef splits the vpc annotation value into (owner namespace, name). The
@@ -407,33 +440,33 @@ func hostIPNet(ip net.IP) *net.IPNet {
 // addVPC attaches the pod to a VPC using the dual-address bridge: the pod's
 // interface gets the VPC (tenant) IP, while status.podIP is a unique fabric IP
 // from the node pod CIDR that the bridge DNATs to the VPC IP.
-func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcName, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim, podLabels, routeTable string) (err error) {
+func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcName, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim, podLabels, routeTable string) (_ *current.Result, err error) {
 	client, err := sdnClient()
 	if err != nil {
-		return fmt.Errorf("sdn client: %w", err)
+		return nil, fmt.Errorf("sdn client: %w", err)
 	}
 
 	// Authorization (default-deny): a VPCBinding in the pod's namespace must
 	// permit attaching to this VPC. Ownership (the VPC's namespace) is not
 	// enough — use is granted by a binding even within the owner's namespace.
 	if err := requireVPCBinding(ctx, client, podNS, vpcNS, vpcName); err != nil {
-		return err
+		return nil, err
 	}
 
 	vpc, err := client.SdnV1alpha1().VPCs(vpcNS).Get(ctx, vpcName, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("get vpc %s/%s: %w", vpcNS, vpcName, err)
+		return nil, fmt.Errorf("get vpc %s/%s: %w", vpcNS, vpcName, err)
 	}
 	if vpc.Status.VNI == 0 {
-		return fmt.Errorf("vpc %s/%s is not ready (no VNI assigned yet)", vpcNS, vpcName)
+		return nil, fmt.Errorf("vpc %s/%s is not ready (no VNI assigned yet)", vpcNS, vpcName)
 	}
 	if len(vpc.Spec.CIDRs) == 0 {
-		return fmt.Errorf("vpc %s/%s has no CIDR", vpcNS, vpcName)
+		return nil, fmt.Errorf("vpc %s/%s has no CIDR", vpcNS, vpcName)
 	}
 
 	state, err := datapath.LoadAgentState()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	mtu := conf.MTU
 	if mtu == 0 {
@@ -452,16 +485,16 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 	// VPC IP.
 	wantV6, err := cidrIsV6(vpc.Spec.CIDRs[0])
 	if err != nil {
-		return fmt.Errorf("vpc CIDR: %w", err)
+		return nil, fmt.Errorf("vpc CIDR: %w", err)
 	}
 	lc, err := localClient()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	fabricIPs, err := claimFabricIPs(ctx, lc, poolOfFamily(poolFor(state), wantV6),
 		state.NodeName, podNS, podName, podUID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
 		if err != nil {
@@ -481,7 +514,7 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 	// bound: the Port pre-existed, so never delete it on our error.
 	vpcIP, pinnedMAC, port, bound, err := attachPort(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, claim, podLabels, routeTable)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
 		if err != nil && !bound {
@@ -495,7 +528,7 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 	// tag the veth with the VPC net id.
 	result, podMAC, err := setupVeth(args, conf.CNIVersion, []net.IP{vpcIP}, pinnedMAC, mtu, uint32(vpc.Status.VNI))
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// R1 (docs/multitenancy.md): stamp the workload with the identity we just gave
@@ -517,13 +550,13 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 	// (kubelet probes, the DNS resolver's replies) dies in FAILED resolution
 	// before it can even reach to_pod's DNAT.
 	if err = datapath.AddBridge(fabricIP.String(), vpcIP.String(), hostVethNameFor(args.ContainerID), uint32(vpc.Status.VNI), podMAC); err != nil {
-		return err
+		return nil, err
 	}
 
 	// A migration target stages without local delivery until cutover (docs/live-migration.md).
 	if bound && port.Spec.Node != "" && port.Spec.Node != state.NodeName {
 		if err = datapath.DelLocal(uint32(vpc.Status.VNI), vpcIP); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
@@ -532,7 +565,7 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 		Interface: current.Int(0),
 		Address:   net.IPNet{IP: fabricIP, Mask: hostMask(fabricIP)},
 	}}
-	return types.PrintResult(result, conf.CNIVersion)
+	return result, nil
 }
 
 // addGatewayLeg gives a (default-network) gateway pod a second interface into
@@ -713,10 +746,11 @@ func requireVPCBinding(ctx context.Context, client sdnclientset.Interface, podNS
 }
 
 // rebindPodIdentity points a claimed Port at the pod binding it now, and at node/nodeIP when set.
-func rebindPodIdentity(ctx context.Context, client sdnclientset.Interface, p *sdnv1alpha1.Port, podNS, podName, podUID, podLabels, routeTable, node, nodeIP string) error {
+func rebindPodIdentity(ctx context.Context, client sdnclientset.Interface, p *sdnv1alpha1.Port, podNS, podName, podUID, iface, podLabels, routeTable, node, nodeIP string) error {
 	if p.Labels[sdnv1alpha1.LabelPodNamespace] == podNS &&
 		p.Labels[sdnv1alpha1.LabelPodName] == podName &&
 		p.Labels[sdnv1alpha1.LabelPodUID] == podUID &&
+		p.Labels[sdnv1alpha1.LabelPodInterface] == iface &&
 		p.Spec.RouteTable == routeTable &&
 		(node == "" || (p.Spec.Node == node && p.Spec.NodeIP == nodeIP)) &&
 		(podLabels == "" || p.Annotations[sdnv1alpha1.AnnotationPodLabels] == podLabels) {
@@ -731,15 +765,18 @@ func rebindPodIdentity(ctx context.Context, client sdnclientset.Interface, p *sd
 		spec["node"] = node
 		spec["nodeIP"] = nodeIP
 	}
+	labels := map[string]any{
+		sdnv1alpha1.LabelPodNamespace: podNS,
+		sdnv1alpha1.LabelPodName:      podName,
+		sdnv1alpha1.LabelPodUID:       podUID,
+		sdnv1alpha1.LabelPodInterface: nil,
+	}
+	if iface != "" {
+		labels[sdnv1alpha1.LabelPodInterface] = iface
+	}
 	patch := map[string]any{
-		"metadata": map[string]any{
-			"labels": map[string]string{
-				sdnv1alpha1.LabelPodNamespace: podNS,
-				sdnv1alpha1.LabelPodName:      podName,
-				sdnv1alpha1.LabelPodUID:       podUID,
-			},
-		},
-		"spec": spec,
+		"metadata": map[string]any{"labels": labels},
+		"spec":     spec,
 	}
 	if podLabels != "" {
 		patch["metadata"].(map[string]any)["annotations"] = map[string]string{
@@ -761,6 +798,11 @@ func rebindPodIdentity(ctx context.Context, client sdnclientset.Interface, p *sd
 
 // attachPort returns a pod's VPC IP, pinned MAC (nil without a PortClaim), Port, and whether the Port pre-existed.
 func attachPort(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim, podLabels, routeTable string) (net.IP, net.HardwareAddr, *sdnv1alpha1.Port, bool, error) {
+	return attachPortOn(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, "", claim, podLabels, routeTable)
+}
+
+// attachPortOn is attachPort for the pod interface iface; empty means the primary interface.
+func attachPortOn(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID, iface string, claim *sdnv1alpha1.PortClaim, podLabels, routeTable string) (net.IP, net.HardwareAddr, *sdnv1alpha1.Port, bool, error) {
 	_, ipnet, err := net.ParseCIDR(vpc.Spec.CIDRs[0])
 	if err != nil {
 		return nil, nil, nil, false, fmt.Errorf("parse vpc CIDR: %w", err)
@@ -772,7 +814,7 @@ func attachPort(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1al
 			return nil, nil, nil, false, err
 		}
 		if p != nil {
-			ip, mac, err := bindClaimedPort(ctx, client, p, vpc, vpcNS, state, podNS, podName, podUID, podLabels, routeTable)
+			ip, mac, err := bindClaimedPort(ctx, client, p, vpc, vpcNS, state, podNS, podName, podUID, iface, podLabels, routeTable)
 			return ip, mac, p, err == nil, err
 		}
 	}
@@ -836,6 +878,9 @@ func attachPort(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1al
 			labelPodNS:        podNS,
 			labelPodName:      podName,
 			labelPodUID:       podUID,
+		}
+		if iface != "" {
+			labels[sdnv1alpha1.LabelPodInterface] = iface
 		}
 		spec := sdnv1alpha1.PortSpec{
 			VPCRef: sdnv1alpha1.VPCRef{Namespace: vpcNS, Name: vpc.Name},
@@ -916,7 +961,7 @@ func claimedPort(ctx context.Context, client sdnclientset.Interface, claim *sdnv
 }
 
 // bindClaimedPort binds the pod to its claim's Port, taking it over when no other live pod holds it.
-func bindClaimedPort(ctx context.Context, client sdnclientset.Interface, p *sdnv1alpha1.Port, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID, podLabels, routeTable string) (net.IP, net.HardwareAddr, error) {
+func bindClaimedPort(ctx context.Context, client sdnclientset.Interface, p *sdnv1alpha1.Port, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID, iface, podLabels, routeTable string) (net.IP, net.HardwareAddr, error) {
 	if p.Spec.VPCRef.Namespace != vpcNS || p.Spec.VPCRef.Name != vpc.Name {
 		return nil, nil, fmt.Errorf("Port %s of the pod's PortClaim is in VPC %s/%s, not %s/%s",
 			p.Name, p.Spec.VPCRef.Namespace, p.Spec.VPCRef.Name, vpcNS, vpc.Name)
@@ -934,7 +979,7 @@ func bindClaimedPort(ctx context.Context, client sdnclientset.Interface, p *sdnv
 	if p.Spec.Node == "" || !holderLive(ctx, p, podUID) {
 		node, nodeIP = state.NodeName, state.NodeIP
 	}
-	if err := rebindPodIdentity(ctx, client, p, podNS, podName, podUID, podLabels, routeTable, node, nodeIP); err != nil {
+	if err := rebindPodIdentity(ctx, client, p, podNS, podName, podUID, iface, podLabels, routeTable, node, nodeIP); err != nil {
 		if node != "" {
 			return nil, nil, fmt.Errorf("take over claimed port %s: %w", p.Name, err)
 		}
@@ -1273,6 +1318,11 @@ func cmdDel(args *skel.CmdArgs) error {
 			_ = datapath.DelPortNet(hv.Attrs().Index)
 			_ = datapath.DetachVeth(hv.Attrs().Index)
 		}
+	}
+
+	// Secondary interfaces are found by their host veths, not by the pod's annotations: the pod may be gone.
+	if err := datapath.ReleaseSecondaryVeths(args.ContainerID); err != nil {
+		fmt.Fprintf(os.Stderr, "cozyplane: release secondary interfaces: %v\n", err)
 	}
 
 	podNS, podName, podUID, _ := podIdentity(args)

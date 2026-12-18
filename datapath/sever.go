@@ -54,7 +54,8 @@ func SeverLocal(net_ uint32, vpcIP net.IP, fabricIP string) (bool, error) {
 	if err := DelLocal(net_, vpcIP); err != nil {
 		return false, fmt.Errorf("remove local: %w", err)
 	}
-	if fabricIP != "" {
+	// The pod's bridge leads to its primary interface; a secondary Port leaves it alone.
+	if fabricIP != "" && bridgeLeadsTo(fabricIP, net_, vpcIP) {
 		if link, e := netlink.LinkByIndex(ifindex); e == nil {
 			_ = DelBridge(fabricIP, link.Attrs().Name)
 		}

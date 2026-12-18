@@ -361,3 +361,40 @@ func TestMapPodToClaimFollowsPreClaimPod(t *testing.T) {
 		t.Errorf("finished pre-claim pod enqueued %v, want [%v]", reqs, want)
 	}
 }
+
+// A launcher names the claim of a secondary interface in the list annotation; the claim's Port follows it like a primary one.
+func TestPortClaimCutoverOfASecondaryInterface(t *testing.T) {
+	secondary := func(name, uid, node string) *corev1.Pod {
+		p := claimPod(name, uid, node, corev1.PodRunning)
+		p.Annotations = map[string]string{
+			sdnv1alpha1.AnnotationPortClaim:  "vm1-primary",
+			sdnv1alpha1.AnnotationPortClaims: "vm1-other, vm1",
+		}
+		return p
+	}
+	source, target := secondary("launcher-a", "uid-a", "node-a"), secondary("launcher-b", "uid-b", "node-b")
+	r := newPCReconciler(t, newPortClaim("vm1", "uid-1"), claimedPortOn("vm1", "uid-1", "node-a", "uid-a"), source, target)
+
+	reconcileClaim(t, r, "vm1")
+	if p := getClaimPort(t, r); p.Spec.Node != "node-a" {
+		t.Fatalf("with both launchers live the Port moved to %q", p.Spec.Node)
+	}
+	if err := r.Delete(context.Background(), source); err != nil {
+		t.Fatal(err)
+	}
+	reconcileClaim(t, r, "vm1")
+	p := getClaimPort(t, r)
+	if p.Spec.Node != "node-b" || p.Labels[sdnv1alpha1.LabelPodUID] != "uid-b" {
+		t.Errorf("after the source went, Port is on %q for pod %q", p.Spec.Node, p.Labels[sdnv1alpha1.LabelPodUID])
+	}
+
+	reqs := r.mapPodToClaim(context.Background(), target)
+	var names []string
+	for _, q := range reqs {
+		names = append(names, q.Name)
+	}
+	slices.Sort(names)
+	if want := []string{"vm1", "vm1-other", "vm1-primary"}; !slices.Equal(names, want) {
+		t.Errorf("pod enqueues claims %v, want %v", names, want)
+	}
+}

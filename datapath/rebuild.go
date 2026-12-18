@@ -48,6 +48,12 @@ const (
 	gwVethPrefix  = "cpg"
 )
 
+// isPortVeth reports whether name is a cozyplane host veth: a pod's primary, a gateway leg, or a secondary interface.
+func isPortVeth(name string) bool {
+	return strings.HasPrefix(name, podVethPrefix) || strings.HasPrefix(name, gwVethPrefix) ||
+		strings.HasPrefix(name, SecondaryVethPrefix)
+}
+
 // FormatVethAlias renders the rebuild record for a pod's host veth. rawNet is
 // the ports-map value: the network id, with PortGatewayFlag set for a gateway
 // VPC leg.
@@ -149,7 +155,7 @@ func vethsForAddr(net_ uint32, ip net.IP) ([]LocalPortVeth, error) {
 	var out []LocalPortVeth
 	for _, l := range links {
 		name := l.Attrs().Name
-		if !strings.HasPrefix(name, podVethPrefix) && !strings.HasPrefix(name, gwVethPrefix) {
+		if !isPortVeth(name) {
 			continue
 		}
 		rawNet, ips, amac, aok := parseVethAlias(l.Attrs().Alias)
@@ -231,7 +237,7 @@ func (m *Manager) RebuildLocalState() (RebuildStats, error) {
 	var errs []error
 	for _, l := range links {
 		name := l.Attrs().Name
-		if !strings.HasPrefix(name, podVethPrefix) && !strings.HasPrefix(name, gwVethPrefix) {
+		if !isPortVeth(name) {
 			continue
 		}
 		idx := l.Attrs().Index
@@ -394,7 +400,7 @@ func cozyVethByIndex(ifindex int) netlink.Link {
 		return nil
 	}
 	name := l.Attrs().Name
-	if !strings.HasPrefix(name, podVethPrefix) && !strings.HasPrefix(name, gwVethPrefix) {
+	if !isPortVeth(name) {
 		return nil
 	}
 	return l
@@ -449,9 +455,11 @@ func rebuildVeth(l netlink.Link, idx int, rawNet uint32, ips []net.IP, mac net.H
 			return err
 		}
 	}
-	// Only a plain VPC pod has a fabric bridge (default pods are their fabric
-	// identity; a gateway VPC leg has none), and it has exactly one VPC IP.
-	if PortNet(rawNet) == 0 || rawNet&PortGatewayFlag != 0 || len(ips) != 1 {
+	// Only a plain VPC pod's primary veth has a fabric bridge (default pods are
+	// their fabric identity; a gateway VPC leg and a secondary interface have
+	// none), and it has exactly one VPC IP.
+	if PortNet(rawNet) == 0 || rawNet&PortGatewayFlag != 0 || len(ips) != 1 ||
+		strings.HasPrefix(l.Attrs().Name, SecondaryVethPrefix) {
 		return nil
 	}
 	fabric, err := fabricRouteIP(l, ips)
