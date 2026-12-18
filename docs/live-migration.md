@@ -292,11 +292,15 @@ What a KubeVirt integration sets, per VirtualMachine NIC on a VPC:
    release; an adapter controller would create the claim with an ownerReference
    to the VirtualMachine.
 
+A VM with [secondary interfaces](secondary-interfaces.md) additionally sets, per
+secondary NIC, a `PortClaim` in that NIC's VPC and lists the claims in
+`sdn.cozystack.io/port-claims`. Each secondary interface is staged and cut over
+on its own guest announcement, like the primary.
+
 ## Scope
 
 - Bridge-binding VMs on the pod network (KubeVirt's primary network), in a VPC
-  or on the default network, matching KubeVirt's "only primary networks are
-  live-migratable".
+  or on the default network, and their secondary interfaces in further VPCs.
 - IP + MAC preserved across migration, restart and VMI recreation. In a VPC the
   fabric IP (and thus `status.podIP`) changes per pod; on the default network it
   is the pinned address.

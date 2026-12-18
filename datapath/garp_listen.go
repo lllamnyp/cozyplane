@@ -21,7 +21,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
-	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -56,7 +55,7 @@ func ListLocalPortVeths() ([]LocalPortVeth, error) {
 	var out []LocalPortVeth
 	for _, l := range links {
 		name := l.Attrs().Name
-		if !strings.HasPrefix(name, podVethPrefix) && !strings.HasPrefix(name, gwVethPrefix) {
+		if !isPortVeth(name) {
 			continue
 		}
 		rawNet, ips, mac, ok := parseVethAlias(l.Attrs().Alias)

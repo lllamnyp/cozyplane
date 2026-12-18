@@ -147,11 +147,10 @@ if [ "${REUSE:-0}" != "1" ]; then
   # no CRDs (docs/api-groups.md) — so the suite runs the real server. It
   # self-signs and uses a single ephemeral etcd (deploy/apiserver.yaml), so this
   # needs neither cert-manager nor the etcd operator.
-  sed "s#ghcr.io/lllamnyp/cozyplane:dev#${IMAGE}#g" "$ROOT/deploy/apiserver.yaml" | $K apply -f - >/dev/null
+  # The apiserver is a pod-network pod: it cannot start until the agents have installed the CNI.
+  for f in apiserver agent controller authz; do sed "s#ghcr.io/lllamnyp/cozyplane:dev#${IMAGE}#g" "$ROOT/deploy/$f.yaml" | $K apply -f - >/dev/null; done
   $K -n kube-system rollout status deploy/cozyplane-apiserver --timeout=180s || exit 1
   for _ in $(seq 1 30); do $K get vpcs.sdn.cozystack.io >/dev/null 2>&1 && break; sleep 2; done
-  # Point every image reference at the e2e image.
-  for f in agent controller authz; do sed "s#ghcr.io/lllamnyp/cozyplane:dev#${IMAGE}#g" "$ROOT/deploy/$f.yaml" | $K apply -f - >/dev/null; done
   $K -n kube-system rollout status ds/cozyplane-agent --timeout=180s || exit 1
   $K -n kube-system rollout status deploy/cozyplane-controller --timeout=120s || exit 1
 fi
@@ -791,6 +790,113 @@ docker rm -f eipcap >/dev/null 2>&1
 extlast=$(docker run --rm --network kind nicolaka/netshoot traceroute -q1 -w3 -m6 "$FIP" 2>/dev/null | tail -1)
 if echo "$extlast" | grep -q "$FIP"; then pass "external UDP-traceroute reaches $FIP (floating error rewrite)"; else fail "external UDP-traceroute reaches $FIP (last hop: $extlast)"; fi
 
+phase "secondary interfaces: one pod in two VPCs (secondary-interfaces.md)"
+mhpod() { # mhpod <name> <node> <primary vpc> <networks> [port-claims]
+  $K apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $1
+  namespace: team-a
+  annotations:
+    sdn.cozystack.io/vpc: "$3"
+    k8s.v1.cni.cncf.io/networks: '$4'
+    sdn.cozystack.io/port-claims: "${5:-}"
+spec:
+  nodeName: $2
+  containers: [{name: c, image: busybox:1.36, command: ["sh","-c","$SRV"]}]
+EOF
+}
+ifip()  { $K -n team-a exec "$1" -- ip -4 -o addr show dev "$2" 2>/dev/null | awk '{print $4}' | cut -d/ -f1; }
+ifmac() { $K -n team-a exec "$1" -- cat "/sys/class/net/$2/address" 2>/dev/null; }
+hasstatus() { $K -n team-a get pod "$1" -o jsonpath='{.metadata.annotations.k8s\.v1\.cni\.cncf\.io/network-status}' | grep -q "$2" "$3"; }
+claimport() { $K get ports -l "sdn.cozystack.io/claim-namespace=$1,sdn.cozystack.io/claim-name=$2" -o jsonpath="{.items[*].$3}"; }
+podports()  { $K get ports -l "sdn.cozystack.io/pod-name in ($1),!sdn.cozystack.io/claim-uid" -o jsonpath='{.items[*].metadata.name}'; }
+# refused_with <pod> <fragment>: the pod's sandbox creation fails with a message containing fragment.
+refused_with() {
+  for _ in $(seq 1 30); do
+    $K -n team-a get events --field-selector "involvedObject.name=$1" \
+      -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' 2>/dev/null | grep -qF "$2" && return 0
+    sleep 2
+  done
+  return 1
+}
+secveths() { for n in $(kind get nodes --name "$CLUSTER" 2>/dev/null); do docker exec "$n" ip -o link; done | grep -c ': cps'; }
+MH_C1=$($K -n team-a get pod c1 -o jsonpath='{.metadata.annotations.sdn\.cozystack\.io/vpc-ip}')
+MH_A2=$($K -n team-a get pod a2 -o jsonpath='{.metadata.annotations.sdn\.cozystack\.io/vpc-ip}')
+
+mhpod mh "$W" vpc-a vpc-c
+$K -n team-a wait --for=condition=Ready pod/mh --timeout=120s >/dev/null
+MH_A=$(ifip mh eth0); MH_C=$(ifip mh net1)
+check "mh's secondary interface is addressed in vpc-c" "10.1.0" bash -c "echo $MH_C | cut -d. -f1-3"
+check "mh's primary interface stays in vpc-a" "10.0.0" bash -c "echo $MH_A | cut -d. -f1-3"
+check "mh's default route stays on eth0" "eth0" \
+  bash -c "$K -n team-a exec mh -- ip -4 route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p'"
+check "mh -> c1 leaves through the secondary interface" "c1" httpid team-a mh "$MH_C1"
+check "c1 -> $MH_C reaches mh on its secondary interface (cross-node)" "mh" httpid team-a c1 "$MH_C"
+check "mh -> a2 still works on the primary interface" "a2" httpid team-a mh "$MH_A2"
+check "a2 -> $MH_A reaches mh on its primary interface" "mh" httpid team-a a2 "$MH_A"
+check_fail "c1 (vpc-c) cannot reach mh's vpc-a address" bash -c "$K -n team-a exec c1 -- wget -qO- -T3 http://$MH_A/ | grep -q mh"
+check "cli -> mh's fabric IP reaches mh" "mh" \
+  bash -c "$K exec cli -- wget -qO- -T4 http://$($K -n team-a get pod mh -o jsonpath='{.status.podIP}')/ 2>/dev/null"
+check_ok "network-status reports the secondary interface" \
+  hasstatus mh -F "\"name\":\"team-a/vpc-c\",\"interface\":\"net1\",\"ips\":[\"$MH_C\"]"
+check_ok "network-status marks eth0 as the default" hasstatus mh -E '"interface":"eth0".*"default":true'
+check "the secondary Port is labelled with its interface" "$MH_C" \
+  $K get ports -l sdn.cozystack.io/pod-name=mh,sdn.cozystack.io/pod-interface=net1 -o jsonpath='{.items[*].spec.ip}'
+
+vpc team-a vpc-o 10.0.0.128/25; binding team-a vpc-o
+mhpod mhsame "$W" vpc-a vpc-a
+mhpod mhover "$W" vpc-a vpc-o
+mhpod mhdeny "$W" vpc-a team-b/vpc-b
+mhpod mhips  "$W" vpc-a '[{"name":"vpc-c","ips":["10.1.0.77"]}]'
+check_ok "a second interface in the primary's VPC is refused" refused_with mhsame "through one interface"
+check_ok "a secondary VPC overlapping the primary's is refused" refused_with mhover "overlaps"
+check_ok "a secondary VPC without a VPCBinding is refused" refused_with mhdeny "no VPCBinding"
+check_ok "a requested address is refused, not ignored" refused_with mhips "ips"
+check "a refused pod leaves no Port behind" "" podports "mhsame,mhover,mhdeny,mhips"
+$K -n team-a delete pod mhsame mhover mhdeny mhips --wait=false >/dev/null 2>&1
+$K -n team-a delete vpcbinding vpc-o >/dev/null 2>&1; $K -n team-a delete vpc vpc-o >/dev/null 2>&1
+
+# A claimed secondary interface: same address and MAC for a migration target, cut over by the guest's announcement.
+$K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: pcs, namespace: team-a}
+spec: {vpcRef: {name: vpc-c}}
+EOF
+mhpod mhc "$W" vpc-a vpc-c pcs
+$K -n team-a wait --for=condition=Ready pod/mhc --timeout=120s >/dev/null
+S_IP=$(ifip mhc net1); S_MAC=$(ifmac mhc net1)
+check "the PortClaim's status pins the secondary interface's identity" "$S_IP/$S_MAC" \
+  bash -c "$K -n team-a get portclaim pcs -o jsonpath='{.status.ip}/{.status.mac}'"
+check "c1 -> $S_IP reaches mhc" "mhc" httpid team-a c1 "$S_IP"
+mhpod mhd "$W2" vpc-a vpc-c pcs
+$K -n team-a wait --for=condition=Ready pod/mhd --timeout=120s >/dev/null
+check "a staged target's secondary interface has the same address and MAC" "$S_IP/$S_MAC" \
+  bash -c "echo $(ifip mhd net1)/$(ifmac mhd net1)"
+check "while both run, $S_IP still reaches mhc (c1 shares mhd's node)" "mhc" httpid team-a c1 "$S_IP"
+$K -n team-a exec mhd -- arping -U -c 3 -I net1 "$S_IP" >/dev/null 2>&1
+for _ in $(seq 1 20); do [ "$(httpid team-a c1 "$S_IP")" = "mhd" ] && break; sleep 1; done
+check "the target's announcement on its secondary interface moves $S_IP to mhd" "mhd" httpid team-a c1 "$S_IP"
+check "the claimed Port follows to the target's node" "$W2" claimport team-a pcs spec.node
+$K -n team-a delete pod mhc --wait=true >/dev/null
+check "the source's exit leaves $S_IP with mhd" "mhd" httpid team-a c1 "$S_IP"
+
+# Forced deletion removes the pod object before the CNI DEL runs. mh stays for the map-recreation phase.
+$K -n team-a delete pod mhd --force --grace-period=0 >/dev/null 2>&1
+for _ in $(seq 1 30); do [ -z "$(podports mhc)$(claimport team-a pcs spec.node)" ] && break; sleep 2; done
+check "teardown deletes the unclaimed Ports of both pods" "" podports "mhc,mhd"
+check "the claimed secondary Port survives its pods, detached" "$S_IP|" \
+  bash -c "echo \"$(claimport team-a pcs spec.ip)|$(claimport team-a pcs spec.node)\""
+if ext; then
+  for _ in $(seq 1 30); do [ "$(secveths)" = "1" ] && break; sleep 2; done
+  check "only mh's secondary host veth is left on the nodes" "1" secveths
+else
+  skip "secondary host veth cleanup"
+fi
+$K -n team-a delete portclaim pcs --wait=true --timeout=60s >/dev/null
+
 phase "map recreation: agent restart heals existing pods (no reboot)"
 # Simulate the effect of a map-ABI upgrade: remove the CNI-written pinned maps
 # (exactly what reconcilePins does to incompatible pins — the load then creates
@@ -813,6 +919,9 @@ check "a1 -> $WEB after map recreation (rebuilt fabric_of, DNS steering intact)"
   bash -c "$K -n team-a exec a1 -- wget -qO- -T4 http://$WEB/ 2>/dev/null | grep -qE '^dns[12]\$' && echo ok"
 check "a1 -> vipsvc after map recreation (agents re-sync svc_vips)" "ok" \
   bash -c "$K -n team-a exec a1 -- wget -qO- -T4 http://vipsvc.team-a.svc.cluster.local/ 2>/dev/null | grep -qE '^dns[12]\$' && echo ok"
+check "c1 -> $MH_C after map recreation (secondary veth rebuilt without a fabric route)" "mh" httpid team-a c1 "$MH_C"
+check "mh -> c1 after map recreation (secondary interface egress)" "c1" httpid team-a mh "$MH_C1"
+check "a2 -> $MH_A after map recreation (the two-homed pod's primary intact)" "mh" httpid team-a a2 "$MH_A"
 check_fail "cli(default) -> VPC IP still blocked after map recreation" \
   bash -c "$K exec cli -- wget -qO- -T3 http://10.0.0.2/ 2>/dev/null | grep -q ."
 
@@ -1940,7 +2049,6 @@ spec:
 EOF
 }
 podanno()   { $K -n "$1" get pod "$2" -o jsonpath="{.metadata.annotations.sdn\.cozystack\.io/$3}"; }
-claimport() { $K get ports -l "sdn.cozystack.io/claim-namespace=$1,sdn.cozystack.io/claim-name=$2" -o jsonpath="{.items[*].$3}"; }
 $K apply -f - >/dev/null <<EOF
 apiVersion: sdn.cozystack.io/v1alpha1
 kind: PortClaim
