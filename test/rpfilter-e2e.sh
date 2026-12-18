@@ -40,8 +40,7 @@ docker build -q -t cozyplane-kpr:dev -f "$ROOT/kpr/Dockerfile" "$ROOT/kpr" >/dev
 
 echo "== kind cluster (kubeProxyMode: none) =="
 kind delete cluster --name "$CLUSTER" >/dev/null 2>&1
-sed 's/^networking:/networking:\n  kubeProxyMode: none/' "$ROOT/test/kind.yaml" > "${TMPDIR:-/tmp}/$CLUSTER.yaml"
-kind create cluster --name "$CLUSTER" --config "${TMPDIR:-/tmp}/$CLUSTER.yaml" >/dev/null || exit 1
+kind create cluster --name "$CLUSTER" --config "$ROOT/test/kind.yaml" >/dev/null || exit 1
 for img in "$IMAGE" cozyplane-kpr:dev; do kind load docker-image "$img" --name "$CLUSTER" >/dev/null || exit 1; done
 CP="${CLUSTER}-control-plane"; W="${CLUSTER}-worker"; W2="${CLUSTER}-worker2"
 CPIP="$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "$CP")"
