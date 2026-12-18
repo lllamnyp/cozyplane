@@ -32,6 +32,7 @@
 #define ARPOP_REQUEST 1
 #define ARPOP_REPLY   2
 #define AF_INET 2 // for bpf_redir_neigh.nh_family (vmlinux.h carries no macros)
+#define AF_INET6 10
 #define TC_ACT_OK 0
 #define TC_ACT_SHOT 2
 #define PACKET_HOST      0 // skb->pkt_type: addressed to this host
@@ -2257,6 +2258,20 @@ static __always_inline int deliver_local(struct __sk_buff *skb, struct endpoint 
 	return bpf_redirect(ep->ifindex, 0);
 }
 
+// deliver_resolved redirects into a local default-network endpoint, the MACs from the veth's neighbour entry for ip.
+static __always_inline int deliver_resolved(struct __sk_buff *skb, struct endpoint *ep, const struct addr128 *ip)
+{
+	struct bpf_redir_neigh nh = {};
+	if (skb->protocol == bpf_htons(ETH_P_IPV6)) {
+		nh.nh_family = AF_INET6;
+		__builtin_memcpy(nh.ipv6_nh, ip->b, 16);
+	} else {
+		nh.nh_family = AF_INET;
+		nh.ipv4_nh = v4_of_128(ip);
+	}
+	return bpf_redirect_neigh(ep->ifindex, &nh, sizeof(nh), 0);
+}
+
 // arp_gateway answers a pod's ARP request for 169.254.1.1 with GATEWAY_MAC.
 static __always_inline int arp_gateway(struct __sk_buff *skb)
 {
@@ -2873,7 +2888,7 @@ static __always_inline int deliver_net0(struct __sk_buff *skb, struct addr128 ds
 {
 	struct endpoint *l = local_of(0, dst);
 	if (l)
-		return deliver_local(skb, l);
+		return deliver_resolved(skb, l, &dst);
 	__u32 *node_ip = remote_of(0, dst);
 	if (node_ip)
 		return encap(skb, 0, *node_ip, 0);
@@ -3952,7 +3967,7 @@ static __always_inline int svc_hairpin_reverse(struct __sk_buff *skb, struct pkt
 	struct endpoint *l = local_of(srcnet, client);
 	if (!l)
 		return TC_ACT_SHOT;
-	return deliver_local(skb, l);
+	return srcnet ? deliver_local(skb, l) : deliver_resolved(skb, l, &client);
 }
 
 // lb_return: the reply half of LoadBalancer/NodePort ingress
@@ -4276,7 +4291,7 @@ int cozyplane_lb_ingress(struct __sk_buff *skb)
 	}
 	if (be)
 		return l ? deliver_local(skb, l) : TC_ACT_OK;
-	return l ? deliver_local(skb, l) : deliver_net0(skb, s->dst);
+	return l ? deliver_resolved(skb, l, &s->dst) : deliver_net0(skb, s->dst);
 
 miss:
 	// No LB row claimed it: this is host-destined (or transit) traffic on
@@ -4533,8 +4548,9 @@ int cozyplane_lb_dsr(struct __sk_buff *skb)
 		} else {
 			nat_addr(skb, p.proto, IP_DADDR_OFF, v4_of_128(&p.dst), v4_of_128(&s->dst));
 		}
+		return l ? deliver_local(skb, l) : TC_ACT_OK;
 	}
-	return l ? deliver_local(skb, l) : TC_ACT_OK;
+	return l ? deliver_resolved(skb, l, &s->dst) : TC_ACT_OK;
 }
 
 // ---- VPC DNS steering (split-horizon resolver) ----------------------------
@@ -5905,7 +5921,7 @@ int cozyplane_from_overlay(struct __sk_buff *skb)
 		if (cfg(CFG_NET0_DIRECT)) {
 			struct endpoint *l0 = local_of(0, p.dst);
 			if (l0)
-				return deliver_local(skb, l0);
+				return deliver_resolved(skb, l0, &p.dst);
 		}
 		// Handed to the kernel. Cross-node pod→node (the node_remotes
 		// encap) exits here — if it is addressed to this node itself, the
