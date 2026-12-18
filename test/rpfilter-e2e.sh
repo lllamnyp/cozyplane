@@ -22,7 +22,7 @@ ok()  { echo "  ok   - $*"; pass=$((pass + 1)); }
 bad() { echo "  FAIL - $*"; fail=$((fail + 1)); }
 check_ok() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 
-cleanup() { [ "${KEEP:-0}" = "1" ] || kind delete cluster --name "$CLUSTER" >/dev/null 2>&1; }
+cleanup() { docker rm -f "$CLUSTER-lbcli" >/dev/null 2>&1; [ "${KEEP:-0}" = "1" ] || kind delete cluster --name "$CLUSTER" >/dev/null 2>&1; }
 trap cleanup EXIT
 
 nodes() { kind get nodes --name "$CLUSTER"; }
@@ -90,8 +90,21 @@ metadata: {name: v, namespace: tenant}
 spec: {vpcRef: {namespace: tenant, name: v}}
 EOF
 pod default d1 "$W"; pod default d2 "$W2"
+# bvm stands in for a KubeVirt VM with bridge binding: rebuilt below so its address lives behind a bridge under another MAC.
+$K apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: bvm, namespace: default, labels: {app: bvm}}
+spec:
+  nodeName: $W
+  containers:
+    - name: c
+      image: nicolaka/netshoot
+      command: [sh, -c, "mkdir -p /w && hostname > /w/index.html && cd /w && exec python3 -m http.server 80"]
+      securityContext: {capabilities: {add: [NET_ADMIN]}}
+EOF
 pod tenant v1 "$W" v; pod tenant v2 "$W2" v
-for p in d1 d2; do $K wait --for=condition=Ready pod/$p --timeout=180s >/dev/null || exit 1; done
+for p in d1 d2 bvm; do $K wait --for=condition=Ready pod/$p --timeout=180s >/dev/null || exit 1; done
 for p in v1 v2; do $K -n tenant wait --for=condition=Ready pod/$p --timeout=180s >/dev/null || exit 1; done
 D1="$($K get pod d1 -o jsonpath='{.status.podIP}')"
 D2="$($K get pod d2 -o jsonpath='{.status.podIP}')"
@@ -132,6 +145,61 @@ check_ok "node -> its own pod ($W -> d1)" docker exec "$W" curl -sf -m4 "http://
 docker exec "$W" ip link set dev "$VD1" address 02:00:00:00:00:99
 check_ok "node -> its own pod after the host veth's MAC changed" docker exec "$W" curl -sf -m4 "http://$D1/"
 check_ok "pod -> node after the host veth's MAC changed (d1 -> apiserver $CPIP:6443)" $K exec d1 -- nc -z -w4 "$CPIP" 6443
+
+echo "== assertions (a guest behind a bridge, as with KubeVirt's bridge binding) =="
+# KubeVirt moves the pod interface's MAC aside and the guest answers for the pod IP under its own MAC.
+# Delivery must find that MAC, not use the one CNI ADD recorded (#101).
+BVM="$($K get pod bvm -o jsonpath='{.status.podIP}')"
+$K exec bvm -- sh -c '
+  set -e
+  ip=$(ip -4 -o addr show dev eth0 | awk "{print \$4}")
+  ip link set eth0 down
+  ip link set eth0 address 02:00:00:00:00:0b
+  ip link add k6t-eth0 type bridge forward_delay 0
+  ip link set k6t-eth0 address 02:00:00:00:00:0c
+  ip addr del "$ip" dev eth0
+  ip link set eth0 master k6t-eth0
+  ip link set eth0 up
+  ip link set k6t-eth0 up
+  ip addr add "$ip" dev k6t-eth0
+  ip route add 169.254.1.1 dev k6t-eth0 scope link
+  ip route replace default via 169.254.1.1 dev k6t-eth0' || bad "rebuild bvm's interface as a bridge"
+check_ok "remote pod -> a guest whose MAC is not the one CNI ADD recorded (d2 -> bvm)" $K exec d2 -- wget -qO- -T4 "http://$BVM/"
+check_ok "remote node -> that guest ($CP -> bvm)" docker exec "$CP" curl -sf -m4 "http://$BVM/"
+check_ok "same node -> that guest ($W -> bvm)" docker exec "$W" curl -sf -m4 "http://$BVM/"
+V1F="$($K -n tenant get pod v1 -o jsonpath='{.status.podIP}')"
+check_ok "that guest -> a VPC pod's fabric IP on its node, the bridge reply delivered back (bvm -> v1)" $K exec bvm -- curl -sf -m4 "http://$V1F/"
+# A LoadBalancer IP the client routes via the guest's node; lb_ingress delivers it to the local backend.
+LBIP=198.51.100.7
+$K apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: bvm, namespace: default}
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector: {app: bvm}
+  ports: [{port: 80, targetPort: 80}]
+EOF
+$K patch svc bvm --subresource=status --type=merge -p "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"$LBIP\"}]}}}" >/dev/null
+WIP="$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "$W")"
+docker rm -f "$CLUSTER-lbcli" >/dev/null 2>&1
+docker run -d --rm --name "$CLUSTER-lbcli" --cap-add NET_ADMIN --network kind nicolaka/netshoot sleep 900 >/dev/null
+docker exec "$CLUSTER-lbcli" ip route replace "$LBIP/32" via "$WIP"
+lb=0; for _ in $(seq 1 15); do docker exec "$CLUSTER-lbcli" curl -sf -m3 "http://$LBIP/" >/dev/null 2>&1 && { lb=1; break; }; sleep 2; done
+[ "$lb" = 1 ] && ok "external client -> LoadBalancer IP -> that guest (lb_ingress)" || bad "external client -> LoadBalancer IP -> that guest (lb_ingress)"
+# The neighbour-resolved redirect still passes through to_pod: a default-deny policy refuses the remote pod.
+$K apply -f - >/dev/null <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: bvm-deny, namespace: default}
+spec: {podSelector: {matchLabels: {app: bvm}}, policyTypes: [Ingress]}
+EOF
+refused=0; for _ in $(seq 1 10); do $K exec d2 -- wget -qO- -T3 "http://$BVM/" >/dev/null 2>&1 || { refused=1; break; }; sleep 2; done
+[ "$refused" = 1 ] && ok "a default-deny policy on that guest refuses the remote pod" || bad "the remote pod still reaches the guest under a default-deny policy"
+$K delete networkpolicy bvm-deny >/dev/null
+served=0; for _ in $(seq 1 10); do $K exec d2 -- wget -qO- -T3 "http://$BVM/" >/dev/null 2>&1 && { served=1; break; }; sleep 2; done
+[ "$served" = 1 ] && ok "removing the policy lets the remote pod back in" || bad "the remote pod stays refused after the policy is removed"
 
 echo "== result: $pass passed, $fail failed =="
 [ "$fail" -eq 0 ]

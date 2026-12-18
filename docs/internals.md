@@ -84,7 +84,7 @@ maps and one program.
 | `remotes` | LPM trie | {scope net, dst IP/CIDR} → remote node IP | agent (Nodes + Ports) |
 | `networks` | LPM trie | {scope net, CIDR} → dst net id | agent (VPCs + VPCPeerings) |
 | `ports` | hash | veth ifindex → network id (bit 31 = gateway leg) | plugin (per pod) |
-| `locals` | hash | {net id, pod IP} → {veth ifindex, pod MAC} | plugin (per pod) |
+| `locals` | hash | {net id, pod IP} → {veth ifindex, pod MAC} | plugin (per pod); the MAC is authoritative only in a VPC net (see below) |
 | `peers` | hash | {src net id, dst net id} → 1 | agent (VPCPeerings) |
 | `gateways` | hash | net id → {gateway .1 IP, node IP (0=local)} | agent (gateway Ports) |
 | `bridges` | hash | fabric IP → {net id, VPC IP} | plugin (per VPC pod) |
@@ -228,6 +228,17 @@ Gateway plumbing only; everything else passes through untouched:
    kube-proxy needs its conntrack to see the packet (see "Trick 2"). With a
    kube-proxy present it goes to the kernel instead.
 
+**Which MAC a local delivery uses.** A VPC delivery (`deliver_local`) writes the
+MAC in `locals`: the Port pins it, and the interface keeps it. A
+default-network delivery (`deliver_resolved`: the `from_overlay` redirect
+above, `lb_ingress`/`lb_dsr` to a local backend, and the bridge and ServiceVIP
+hairpin replies to a local net-0 client) redirects with `bpf_redirect_neigh`
+and the pod's address as next hop, so the host veth's neighbour entry supplies
+the MAC, as the kernel's own routing did. The MAC CNI ADD recorded is not the
+one that answers when KubeVirt's bridge binding moves the pod interface's MAC
+aside and the guest holds its own ([#101](../../issues/101)). Both helpers
+leave through the veth's egress, so `to_pod` runs either way.
+
 **`cozyplane_to_overlay`** — attached at the **egress of the Geneve device**.
 A packet an encap redirect already keyed passes; anything else is the host
 stack's own, routed to a remote default-network pod by the agent's cluster-CIDR
@@ -295,8 +306,9 @@ ingress → `from_pod` (srcnet 0, dstnet 0, allowed) → `remotes` hit at scope 
 (B's node) → inner MAC rewritten, tunnel key {vni=1, N2}, redirect to Geneve →
 out the uplink as Geneve/UDP 6081 → N2 receives, kernel decaps (frame addressed
 to N2's Geneve MAC), `from_overlay` sees the default VNI and redirects it into
-B's veth (no kube-proxy) or passes it to the kernel, which routes it to B via
-B's `/32` (kube-proxy present) → B. Reply retraces it.
+B's veth with B's MAC from the neighbour table (no kube-proxy) or passes it to
+the kernel, which routes it to B via B's `/32` (kube-proxy present) → B. Reply
+retraces it.
 
 **Node → remote pod:** the agent routes the cluster CIDR (`--cluster-cidr`, each
 family) via `cozyplane0` at the pod MTU (`--mtu`), sourced from the node's
