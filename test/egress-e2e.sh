@@ -102,10 +102,12 @@ for p in p1 p2 pf pn; do $K -n $NS wait --for=condition=Ready pod/$p --timeout=1
 docker run -d --rm --name egtgt --network kind busybox:1.36 \
   sh -c 'mkdir -p /w && echo tgt > /w/index.html && httpd -f -p 80 -h /w' >/dev/null
 docker run -d --rm --name egcap --net container:egtgt nicolaka/netshoot \
-  sh -c 'tcpdump -lnni eth0 "tcp port 80 or icmp" > /tmp/cap.txt 2>&1' >/dev/null
+  sh -c 'tcpdump -lnni eth0 "tcp port 80 or icmp" >> /tmp/cap.txt 2>&1' >/dev/null
 TGT=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' egtgt)
 sleep 3
 get() { $K -n $NS exec "$1" -- wget -qO- -T3 "http://$TGT/" 2>/dev/null | grep -q tgt; }
+# The capture is truncated between checks, so tcpdump appends; it flushes a
+# packet up to a second after the wire saw it, so callers retry.
 seen() { docker exec egcap grep -q "IP $1\." /tmp/cap.txt; }
 
 phase "no route table: no internet"
@@ -140,7 +142,7 @@ EOF
 check_ok "the default route is Active" retry 15 bash -c "[ \"\$($K -n $NS get route default -o jsonpath='{.status.state}')\" = Active ]"
 check_ok "p1 (node $W) reaches the target through the NAT gateway" retry 20 get p1
 check_ok "p2 (node $W2) reaches the target through the NAT gateway" retry 20 get p2
-check_ok "the target saw the NAT gateway address $NATIP as the source" seen "$NATIP"
+check_ok "the target saw the NAT gateway address $NATIP as the source" retry 5 seen "$NATIP"
 check_ok "p1 pings the target through the NAT gateway (ICMP echo)" $K -n $NS exec p1 -- ping -c2 -W2 "$TGT"
 LEASES=$($K get natportblocks -o jsonpath='{range .items[*]}{.spec.node}{" "}{.status.acks[*].node}{"\n"}{end}' 2>/dev/null)
 echo "$LEASES" | grep -q "^$W " && echo "$LEASES" | grep -q "^$W2 " \
@@ -197,7 +199,7 @@ spec: {routeTableRef: {name: public}, destination: 0.0.0.0/0, target: {internet:
 EOF
 docker exec egcap sh -c ': > /tmp/cap.txt'
 check_ok "pf reaches the target through the internet route" retry 20 get pf
-check_ok "the target saw the FloatingIP $FIP as pf's source" seen "$FIP"
+check_ok "the target saw the FloatingIP $FIP as pf's source" retry 5 seen "$FIP"
 check_ok "an external client reaches pf on its FloatingIP" retry 10 \
   bash -c "docker run --rm --network kind busybox:1.36 ping -c1 -W2 $FIP"
 # The partner case: pf leaves as its FloatingIP in general, as the NAT gateway
@@ -211,7 +213,7 @@ EOF
 check_ok "the partner route is Active" retry 15 bash -c "[ \"\$($K -n $NS get route partner -o jsonpath='{.status.state}')\" = Active ]"
 docker exec egcap sh -c ': > /tmp/cap.txt'
 check_ok "pf reaches the target through the partner route" retry 20 get pf
-check_ok "toward the partner prefix pf's source is the NAT gateway $NATIP" seen "$NATIP"
+check_ok "toward the partner prefix pf's source is the NAT gateway $NATIP" retry 5 seen "$NATIP"
 
 phase "VPCGateway transition"
 $K apply -f - >/dev/null <<EOF
@@ -250,7 +252,7 @@ check_ok "the transition created the default route" retry 20 bash -c "[ \"\$($K 
 check_ok "VPCGateway status mirrors $NATIP2" retry 15 bash -c "[ \"\$($K -n $NS get vpcgateway door -o jsonpath='{.status.natAddress}')\" = $NATIP2 ]"
 docker exec egcap sh -c ': > /tmp/cap.txt'
 check_ok "pl (VPCGateway VPC) reaches the target" retry 20 get pl
-check_ok "pl's source is the transition's NAT gateway $NATIP2" seen "$NATIP2"
+check_ok "pl's source is the transition's NAT gateway $NATIP2" retry 5 seen "$NATIP2"
 
 echo
 if [ "$FAILED" = 0 ]; then echo "ALL ${CHECKS} CHECKS PASSED"; else echo "SOME CHECKS FAILED"; fi
