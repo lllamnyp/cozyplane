@@ -177,3 +177,23 @@ reference here. KubeVirt 1.9 looks the name up as a
 `NetworkAttachmentDefinition` unless its `ExternalNetResourceInjection` feature
 gate is enabled; setting that, and rendering PortClaims and the annotations for
 a VM, belongs to the platform that deploys KubeVirt, not to cozyplane.
+
+A VM NIC in a second VPC, with its identity pinned:
+
+```yaml
+spec:
+  template:
+    metadata:
+      annotations:
+        sdn.cozystack.io/port-claim: vm1          # PortClaim in the primary VPC
+        sdn.cozystack.io/port-claims: vm1-back    # PortClaim in VPC "back"
+    spec:
+      domain:
+        devices:
+          interfaces:
+          - {name: default, bridge: {}}
+          - {name: back, bridge: {}}
+      networks:
+      - {name: default, pod: {}}
+      - {name: back, multus: {networkName: back}}   # a VPC in the VM's namespace
+```

@@ -811,7 +811,7 @@ ifip()  { $K -n team-a exec "$1" -- ip -4 -o addr show dev "$2" 2>/dev/null | aw
 ifmac() { $K -n team-a exec "$1" -- cat "/sys/class/net/$2/address" 2>/dev/null; }
 hasstatus() { $K -n team-a get pod "$1" -o jsonpath='{.metadata.annotations.k8s\.v1\.cni\.cncf\.io/network-status}' | grep -q "$2" "$3"; }
 claimport() { $K get ports -l "sdn.cozystack.io/claim-namespace=$1,sdn.cozystack.io/claim-name=$2" -o jsonpath="{.items[*].$3}"; }
-podports()  { $K get ports -l "sdn.cozystack.io/pod-name in ($1)" -o jsonpath='{.items[*].metadata.name}'; }
+podports()  { $K get ports -l "sdn.cozystack.io/pod-name in ($1),!sdn.cozystack.io/claim-uid" -o jsonpath='{.items[*].metadata.name}'; }
 # refused_with <pod> <fragment>: the pod's sandbox creation fails with a message containing fragment.
 refused_with() {
   for _ in $(seq 1 30); do
