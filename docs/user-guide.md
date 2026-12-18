@@ -278,6 +278,27 @@ spec: {}
 EOF
 ```
 
+## Attach a pod to more than one VPC
+
+A pod's primary interface, `eth0`, is in the VPC of its `sdn.cozystack.io/vpc`
+annotation (or on the default network). List further VPCs in
+`k8s.v1.cni.cncf.io/networks` and the pod gets one more interface in each:
+
+```bash
+kubectl -n team-a run two-homed --image=busybox:1.36 \
+  --annotations=sdn.cozystack.io/vpc=vpc-a \
+  --annotations=k8s.v1.cni.cncf.io/networks=vpc-b -- sleep 3600
+kubectl -n team-a exec two-homed -- ip -4 addr show dev net1
+```
+
+Each listed VPC needs a `VPCBinding` in the pod's namespace. A secondary
+interface has an address and a route to its own VPC's range, nothing else: the
+default route, `status.podIP`, Services and probes stay on `eth0`, and routing
+beyond that is the guest's. The pod's VPCs must be distinct and must not
+overlap. To pin a secondary interface's address and MAC, list a `PortClaim` in
+its VPC in `sdn.cozystack.io/port-claims`. Full contract and limits:
+[secondary-interfaces.md](secondary-interfaces.md).
+
 ## Peer two VPCs
 
 A `VPCPeering` connects two VPCs — including two owned by different tenants —
