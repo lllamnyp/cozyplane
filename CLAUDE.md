@@ -88,7 +88,8 @@ change is — resolve that first, in writing.
 
 ## Testing
 
-- e2e: `test/e2e.sh` on kind (`test/kind.yaml`, dual-stack). Real-cluster behaviour
+- e2e: `test/e2e.sh` on kind (`test/kind.yaml`, dual-stack, no kube-proxy:
+  `cozyplane-kpr` is the service proxy). Real-cluster behaviour
   (KubeVirt migration, IPv6) is validated on a real cluster (Talos, multi-NIC
   OCI nodes, KubeVirt) before a feature is called done.
 - Don't write tests that grep source, chart templates, or rendered manifests as

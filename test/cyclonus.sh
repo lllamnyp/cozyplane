@@ -46,33 +46,8 @@ if [ "${REUSE:-0}" != "1" ]; then
     echo "== building image =="
     docker build -t "$IMAGE" "$ROOT" >/dev/null || exit 1
   fi
-  echo "== creating kind cluster =="
-  kind create cluster --name "$CLUSTER" --config "$ROOT/test/kind.yaml" >/dev/null || exit 1
-  kind load docker-image "$IMAGE" --name "$CLUSTER" >/dev/null || exit 1
-  # Under a kube-proxy, cozyplane leaves default-network delivery to the kernel
-  # and the host must hold rp_filter=0 (docs/internals.md); kind nodes boot strict.
-  for n in $(kind get nodes --name "$CLUSTER"); do
-    docker exec "$n" sh -c 'echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter; echo 0 > /proc/sys/net/ipv4/conf/default/rp_filter' || exit 1
-  done
-
-  echo "== installing cozyplane =="
-  # The CNI first: until the agent runs, every node is tainted not-ready and
-  # the aggregated apiserver cannot schedule. The agent and the controller wait
-  # for the sdn group on their own.
-  $K apply -f "$ROOT/config/crd/" >/dev/null
-  for f in agent controller authz; do
-    sed "s#ghcr.io/lllamnyp/cozyplane:dev#${IMAGE}#g" "$ROOT/deploy/$f.yaml" | $K apply -f - >/dev/null
-  done
-  $K -n kube-system rollout status ds/cozyplane-agent --timeout=180s || exit 1
-  # The tenant kinds are served ONLY by the aggregated apiserver — they have
-  # no CRDs (docs/api-groups.md) — so the suite runs the real server. It
-  # self-signs and uses a single ephemeral etcd (deploy/apiserver.yaml), so this
-  # needs neither cert-manager nor the etcd operator.
-  sed "s#ghcr.io/lllamnyp/cozyplane:dev#${IMAGE}#g" "$ROOT/deploy/apiserver.yaml" | $K apply -f - >/dev/null
-  $K -n kube-system rollout status deploy/cozyplane-apiserver --timeout=180s || exit 1
-  for _ in $(seq 1 30); do $K get vpcs.sdn.cozystack.io >/dev/null 2>&1 && break; sleep 2; done
-  $K get vpcs.sdn.cozystack.io >/dev/null || { echo "the sdn.cozystack.io group is not served"; exit 1; }
-  $K -n kube-system rollout status deploy/cozyplane-controller --timeout=120s || exit 1
+  . "$ROOT/test/kind-up.sh"
+  kind_up || exit 1
 fi
 
 echo "== running cyclonus =="

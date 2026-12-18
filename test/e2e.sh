@@ -9,6 +9,7 @@
 # Usage:
 #   test/e2e.sh                 # build image, create kind, run, tear down
 #   IMAGE=... test/e2e.sh       # use a prebuilt image (skip docker build)
+#   KPR_IMAGE=... test/e2e.sh   # use a prebuilt cozyplane-kpr image
 #   KEEP=1 test/e2e.sh          # leave the cluster up on exit
 #   REUSE=1 test/e2e.sh         # use the current cluster/install as-is
 set -uo pipefail
@@ -136,7 +137,7 @@ EOF
 }
 
 cleanup() {
-  docker rm -f v6tgt >/dev/null 2>&1
+  docker rm -f exttgt >/dev/null 2>&1
   [ "${KEEP:-0}" = "1" ] || kind delete cluster --name "$CLUSTER" >/dev/null 2>&1
 }
 
@@ -147,31 +148,8 @@ if [ "${REUSE:-0}" != "1" ]; then
     echo "== building image =="
     docker build -t "$IMAGE" "$ROOT" >/dev/null || exit 1
   fi
-  echo "== creating kind cluster =="
-  kind create cluster --name "$CLUSTER" --config "$ROOT/test/kind.yaml" >/dev/null || exit 1
-  kind load docker-image "$IMAGE" --name "$CLUSTER" >/dev/null || exit 1
-  # Under a kube-proxy, cozyplane leaves default-network delivery to the kernel
-  # and the host must hold rp_filter=0 (docs/internals.md); kind nodes boot strict.
-  for n in $(kind get nodes --name "$CLUSTER"); do
-    docker exec "$n" sh -c 'echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter; echo 0 > /proc/sys/net/ipv4/conf/default/rp_filter' || exit 1
-  done
-
-  echo "== installing cozyplane =="
-  # The CNI first: until the agent runs, every node is tainted not-ready and
-  # the aggregated apiserver cannot schedule. The agent and the controller wait
-  # for the sdn group on their own.
-  $K apply -f "$ROOT/config/crd/" >/dev/null
-  for f in agent controller authz; do sed "s#ghcr.io/lllamnyp/cozyplane:dev#${IMAGE}#g" "$ROOT/deploy/$f.yaml" | $K apply -f - >/dev/null; done
-  $K -n kube-system rollout status ds/cozyplane-agent --timeout=180s || exit 1
-  # The tenant kinds are served ONLY by the aggregated apiserver — they have
-  # no CRDs (docs/api-groups.md) — so the suite runs the real server. It
-  # self-signs and uses a single ephemeral etcd (deploy/apiserver.yaml), so this
-  # needs neither cert-manager nor the etcd operator.
-  sed "s#ghcr.io/lllamnyp/cozyplane:dev#${IMAGE}#g" "$ROOT/deploy/apiserver.yaml" | $K apply -f - >/dev/null
-  $K -n kube-system rollout status deploy/cozyplane-apiserver --timeout=180s || exit 1
-  for _ in $(seq 1 30); do $K get vpcs.sdn.cozystack.io >/dev/null 2>&1 && break; sleep 2; done
-  $K get vpcs.sdn.cozystack.io >/dev/null || { echo "the sdn.cozystack.io group is not served"; exit 1; }
-  $K -n kube-system rollout status deploy/cozyplane-controller --timeout=120s || exit 1
+  . "$ROOT/test/kind-up.sh"
+  kind_up || exit 1
 fi
 
 # Nodes: the kind naming when we made the cluster, else the first two Ready
@@ -327,17 +305,22 @@ check_ok "cli(default) -> v6a1 v6 fabric ping (north-south ICMPv6)" \
   $K exec cli -- ping -c2 -W3 "$V6AFAB"
 
 phase "egress via per-VPC gateway"
+# The off-cluster target is a container on the kind network: foreign to the
+# cluster, and reachable without the internet.
+docker run -d --rm --name exttgt --network kind busybox:1.36 \
+  sh -c 'mkdir -p /w && echo exttgt > /w/index.html && httpd -f -p 80 -h /w' >/dev/null 2>&1
+EXT4=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' exttgt 2>/dev/null)
+EGW6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' exttgt 2>/dev/null)
 gateway team-a vpc-a
 $K -n kube-system wait --for=condition=Ready pod -l app=cozyplane-gateway --timeout=120s >/dev/null 2>&1 || sleep 15
-check "a1(vpc-a, egress on) -> internet 1.1.1.1" "" bash -c "$K -n team-a exec a1 -- ping -c2 -W3 1.1.1.1 >/dev/null 2>&1 && echo"
-check_fail "bw1(vpc-b, no egress) -> internet 1.1.1.1" bash -c "$K -n team-b exec bw1 -- ping -c1 -W2 1.1.1.1 >/dev/null 2>&1"
+check_ok "a2(vpc-a, egress on) -> off-cluster $EXT4 (gateway + masq)" \
+  $K -n team-a exec a2 -- ping -c2 -W3 "$EXT4"
+check_fail "bw1(vpc-b, no egress) -> off-cluster $EXT4" bash -c "$K -n team-b exec bw1 -- ping -c1 -W2 $EXT4 >/dev/null 2>&1"
 # v6 gateway egress: a v6 VPC's off-net traffic exits via its gateway pod
 # (v6 .1 leg, ip6tables masquerade in the pod) and then the node's v6 bpf
 # masquerade — the pod ULA is no more routable outside than the v4 pod CIDR.
-# The target is an external container's ULA on the kind L2 (the docker bridge
+# The target is the external container's ULA on the kind L2 (the docker bridge
 # itself carries no v6 gateway address to ping).
-docker run -d --rm --name v6tgt --network kind busybox:1.36 sleep 900 >/dev/null 2>&1
-EGW6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' v6tgt 2>/dev/null)
 gateway team-a vpc6a
 $K -n kube-system wait --for=condition=Ready pod -l "app=cozyplane-gateway,sdn.cozystack.io/vpc=vpc6a" --timeout=120s >/dev/null 2>&1 || sleep 15
 check_ok "v6a1(vpc6a, egress on) -> off-cluster v6 $EGW6 (gateway + masq6)" \
@@ -352,17 +335,18 @@ phase "bpf cluster-egress masquerade (#10): netfilter does no NAT"
 # ICMP-error path: traceroute's hop 2 is the docker gateway, whose
 # time-exceeded arrives at the NODE address and must be un-SNAT'd (embedded
 # header included) back to the pod.
+# The traceroute aims at TEST-NET-1: only the docker gateway has to answer.
 for n in $(kind get nodes --name "$CLUSTER" 2>/dev/null); do
   check_fail "no COZYPLANE-MASQ nat rule on $n" \
     bash -c "docker exec $n iptables -t nat -S 2>/dev/null | grep -q COZYPLANE-MASQ"
 done
-check_ok "cli -> internet ping (bpf masq, ICMP echo)" $K exec cli -- ping -c2 -W3 1.1.1.1
-check_ok "cli -> internet TCP connect (bpf masq)" \
-  bash -c "$K exec cli -- sh -c 'nc -w3 1.1.1.1 80 </dev/null'"
+check_ok "cli -> off-cluster $EXT4 ping (bpf masq, ICMP echo)" $K exec cli -- ping -c2 -W3 "$EXT4"
+check "cli -> off-cluster $EXT4 TCP (bpf masq)" "exttgt" \
+  bash -c "$K exec cli -- wget -qO- -T4 http://$EXT4/ 2>/dev/null"
 MKNET=$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Subnet}}{{"\n"}}{{end}}' 2>/dev/null | grep -v : | head -1)
 MKGW="$(echo "${MKNET:-172.18.0.0/16}" | cut -d. -f1-2).0.1"
 check "cli traceroute hop2 = docker gw $MKGW (masq ICMP-error un-SNAT)" "ok" \
-  bash -c "$K exec cli -- traceroute -q1 -w3 -m2 1.1.1.1 2>/dev/null | grep -q \"($MKGW)\" && echo ok"
+  bash -c "$K exec cli -- traceroute -q1 -w3 -m2 192.0.2.1 2>/dev/null | grep -q \"($MKGW)\" && echo ok"
 # The v6 twin: a default pod's off-cluster v6 egress rides masq_snat6 to the
 # node's v6 address (pod ULAs are unroutable outside), and the reply
 # un-SNATs through masq_reverse6. Same external container as the gateway test.
@@ -400,7 +384,8 @@ EOF
 gateway team-a vpc-c
 check_ok "vpc-c gateway Ready despite the stale .1 claim (GC freed it)" \
   $K -n kube-system wait --for=condition=Ready pod -l "app=cozyplane-gateway,sdn.cozystack.io/vpc=vpc-c" --timeout=120s
-check "c1(vpc-c, egress on) -> internet 1.1.1.1" "" bash -c "$K -n team-a exec c1 -- ping -c2 -W3 1.1.1.1 >/dev/null 2>&1 && echo"
+check_ok "c1(vpc-c, egress on) -> off-cluster $EXT4 (gateway + masq)" \
+  $K -n team-a exec c1 -- ping -c2 -W3 "$EXT4"
 
 phase "v6 floating IP: NDP advertisement, stateless DNAT, EIP egress"
 # The v6 twin of the floating phase: the address sits inside the kind network's
@@ -515,8 +500,8 @@ check_fail "a1 cannot resolve the unannotated plainsvc (nothing auto-projects)" 
 check_fail "a1 cannot resolve kube-dns.kube-system (cluster domain is authoritative, never forwarded)" \
   bash -c "$K -n team-a exec a1 -- nslookup kube-dns.kube-system.svc.cluster.local >/dev/null 2>&1"
 # Non-cluster names defer upstream (the node's own resolv.conf). Must be a
-# dotted name: busybox nslookup never queries a bare single-label name. The
-# suite already requires internet (image pulls, the 1.1.1.1 egress checks).
+# dotted name: busybox nslookup never queries a bare single-label name. This
+# check needs the internet.
 check_ok "a1 resolves the off-cluster name example.com (upstream forwarder)" \
   $K -n team-a exec a1 -- nslookup example.com
 # Steering matches only the cluster DNS address: a tenant's own :53 (here an
@@ -623,12 +608,11 @@ $K patch service vipsvc -n team-a --type=merge -p '{"spec":{"sessionAffinity":"N
 phase "net-0 ClusterIP DNAT (kube-proxy-replacement.md, increment 3 Half A)"
 # svc_forward/svc_return un-gated for net 0 serve default-network ClusterIPs
 # per-packet — the path a bridge-bound VM guest takes (its traffic never makes
-# a host socket syscall, so socket-LB can't rewrite it; this harness attaches
-# no socket-LB at all, so a plain wget models it exactly). Isolation from the
-# kube-proxy that runs here: the VIP under test is OUTSIDE the service CIDR and
-# fed straight into the pinned svc_vips map at net 0 (as cozyplane-kpr does in
-# production) — kube-proxy knows nothing of it and no route delivers it, so a
-# response can only be the eBPF DNAT, in both directions.
+# a host socket syscall, so socket-LB can't rewrite it). Isolation from kpr's
+# socket-LB: the VIP under test is OUTSIDE the service CIDR and fed straight
+# into the pinned svc_vips map at net 0 — no Service carries it, so socket-LB
+# never rewrites the connect and no route delivers it; a response can only be
+# the eBPF DNAT, in both directions.
 idpod default n0web "$W"      # default-network backend (no vpc annotation)
 $K wait --for=condition=Ready pod/n0web --timeout=120s >/dev/null
 N0IP=$($K get pod n0web -o jsonpath='{.status.podIP}')
@@ -648,7 +632,7 @@ KEYHEX="00 00 00 00 $(nat64hex "$FAKEVIP") 06 00 00 50"
 VALHEX="01 00 00 00 00 00 00 00 $(nat64hex "$N0IP") 00 50 00 00 $(printf '00 %.0s' $(seq 1 300))"
 docker exec "$W2" /bpftool map update pinned /sys/fs/bpf/cozyplane/svc_vips key hex $KEYHEX value hex $VALHEX any
 
-check "net-0 client -> fake ClusterIP $FAKEVIP (svc_forward DNAT + svc_return un-DNAT; kube-proxy blind to it)" "n0web" \
+check "net-0 client -> fake ClusterIP $FAKEVIP (svc_forward DNAT + svc_return un-DNAT; no Service behind it)" "n0web" \
   bash -c "$K exec cli -- wget -qO- -T4 http://$FAKEVIP/ 2>/dev/null"
 docker exec "$W2" /bpftool map delete pinned /sys/fs/bpf/cozyplane/svc_vips key hex $KEYHEX
 check_fail "the fake VIP goes dark once its net-0 svc_vips entry is removed (it WAS the eBPF path)" \
@@ -919,8 +903,8 @@ phase "security groups: north-south egress to.cidr (v2)"
 # lands on the gateway pod's veth with a non-VPC destination, and without the
 # fix the east-west egress check dropped it (grouped source -> ungrouped dst) —
 # breaking all TCP/UDP north-south egress. TCP, not ICMP: ICMP is never gated.
-check_fail "sgcli -> 1.1.1.1:80 TCP with no egress cidr rule (north-south default-deny)" \
-  bash -c "$K -n team-a exec sgcli -- nc -w3 1.1.1.1 80 </dev/null"
+check_fail "sgcli -> off-cluster $EXT4:80 TCP with no egress cidr rule (north-south default-deny)" \
+  bash -c "$K -n team-a exec sgcli -- nc -w3 $EXT4 80 </dev/null"
 # Open external egress for the client group with a to:{cidr} rule.
 $K apply -f - >/dev/null <<EOF
 apiVersion: sdn.cozystack.io/v1alpha1
@@ -934,8 +918,8 @@ spec:
   - {to: {cidr: 0.0.0.0/0}, ports: [{protocol: TCP, port: 80}]}
 EOF
 sleep 3
-check_ok "sgcli -> 1.1.1.1:80 TCP after to:{cidr:0.0.0.0/0} (north-south egress opens)" \
-  bash -c "$K -n team-a exec sgcli -- nc -w3 1.1.1.1 80 </dev/null"
+check_ok "sgcli -> off-cluster $EXT4:80 TCP after to:{cidr:0.0.0.0/0} (north-south egress opens)" \
+  bash -c "$K -n team-a exec sgcli -- nc -w3 $EXT4 80 </dev/null"
 # Restore client to east-west-only egress for the assertions that follow.
 $K apply -f - >/dev/null <<EOF
 apiVersion: sdn.cozystack.io/v1alpha1
@@ -1060,18 +1044,7 @@ phase "LoadBalancer ingress: delivery for a status LB IP (lb-ingress.md)"
 # hand, simulating ANY provider (CCM, MetalLB, a human with a console) — and
 # delivers per externalTrafficPolicy: Local at from_uplink, client source
 # preserved end to end. The backend echoes the peer address it saw, so source
-# preservation is a body assertion. kpr feeds the per-node local-backend rows;
-# deployed late in the suite so its socket-LB can't perturb earlier checks.
-if [ -z "${KPR_IMAGE:-}" ]; then
-  echo "== building cozyplane-kpr =="
-  (cd "$ROOT" && CGO_ENABLED=0 go -C kpr build -o cozyplane-kpr . \
-    && docker build -q -t cozyplane-kpr:dev -f kpr/Dockerfile kpr >/dev/null) \
-    || fail "cozyplane-kpr image build"
-  KPR_IMAGE=cozyplane-kpr:dev
-fi
-kind load docker-image "$KPR_IMAGE" --name "$CLUSTER" >/dev/null 2>&1
-sed "s#image: cozyplane-kpr:dev#image: ${KPR_IMAGE}#" "$ROOT/deploy/kpr-daemonset.yaml" | $K apply -f - >/dev/null
-$K -n kube-system rollout status ds/cozyplane-kpr --timeout=180s >/dev/null 2>&1 || fail "cozyplane-kpr rollout"
+# preservation is a body assertion. kpr feeds the per-node local-backend rows.
 
 # TEST-NET-2: deliberately NOT on the kind L2 — nothing ARPs for it; the
 # client routes it via a node, exactly what a provider's attraction does.
@@ -1142,18 +1115,11 @@ check_fail "sourceRanges drops an undeclared client" \
 $K -n default patch svc lbweb --type=json -p '[{"op":"remove","path":"/spec/loadBalancerSourceRanges"}]' >/dev/null
 sleep 3
 
-# External NodePort: the same rows keyed by the node's own address. The
-# kube-proxy NODEPORTS counter must stay flat — tc runs before netfilter, so
-# a served curl that leaves it unmoved was served by cozyplane.
+# External NodePort: the same rows keyed by the node's own address.
 NP=$($K -n default get svc lbweb -o jsonpath='{.spec.ports[0].nodePort}')
-npcount() { docker exec "$W" iptables -t nat -L KUBE-NODEPORTS -v -x 2>/dev/null | awk 'NR>2{n+=$1}END{print n+0}'; }
-np0=$(npcount)
 got=$(docker exec lbcli curl -s -m3 "http://$WIP:$NP/" 2>/dev/null | tr -d '\r')
 [ "$got" = "saw $LBCLIP" ] && pass "external NodePort $WIP:$NP served, source preserved" \
   || fail "external NodePort $WIP:$NP served, source preserved (got '$got')"
-np1=$(npcount)
-[ "$np0" = "$np1" ] && pass "kube-proxy KUBE-NODEPORTS counter flat: cozyplane served it" \
-  || fail "kube-proxy KUBE-NODEPORTS counter moved ($np0 -> $np1): kube-proxy served it"
 check_fail "NodePort on the backend-less node does not serve (etp: Local)" \
   docker exec lbcli curl -s -m3 "http://$W2IP:$NP/"
 
@@ -1284,10 +1250,7 @@ $K -n default patch svc lbclu --subresource=status --type=merge \
 docker exec lbcli ip route add "$LBIP3/32" via "$W2IP" >/dev/null 2>&1
 # DSR is strictly opt-in and the DS ships CLUSTER_DSR=false: while gated
 # off, cozyplane writes no row on the backend-less node, so no
-# source-preserving delivery can happen. (This kind cluster still runs
-# kube-proxy, so the un-intercepted traffic falls through to its iptables
-# — served, but masqueraded. The preserved client source is DSR's
-# unforgeable signature; on a cozyplane-only cluster the node refuses.)
+# source-preserving delivery can happen.
 sleep 5
 got=$(docker exec lbcli curl -s -m3 "http://$LBIP3/" 2>/dev/null | tr -d '\r')
 [ "$got" = "saw $LBCLIP" ] && fail "etp Cluster gated off, yet delivery preserved the source (DSR leaked past the gate)" \
@@ -1295,7 +1258,7 @@ got=$(docker exec lbcli curl -s -m3 "http://$LBIP3/" 2>/dev/null | tr -d '\r')
 $K -n kube-system set env ds/cozyplane-kpr -c kpr CLUSTER_DSR=true >/dev/null
 $K -n kube-system rollout status ds/cozyplane-kpr --timeout=180s >/dev/null 2>&1 \
   || fail "cozyplane-kpr rollout after CLUSTER_DSR=true"
-# Until the restarted kpr has programmed DSR, kube-proxy answers with the node as the source.
+# The restarted kpr takes a moment to program DSR.
 got=""
 for _ in $(seq 1 10); do
   got=$(docker exec lbcli curl -s -m3 "http://$LBIP3/" 2>/dev/null | tr -d '\r')
