@@ -20,9 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"path/filepath"
 
-	"github.com/cilium/ebpf"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -102,35 +100,4 @@ func overlayRoutes(ifindex int, cidrs []string, src4, src6 net.IP, mtu int) ([]n
 		})
 	}
 	return out, nil
-}
-
-// SetVethMAC records a host veth's own MAC in the veth_macs map.
-func SetVethMAC(ifindex int, mac net.HardwareAddr) error {
-	if len(mac) != 6 {
-		return fmt.Errorf("veth MAC %q is not 6 bytes", mac)
-	}
-	m, err := ebpf.LoadPinnedMap(filepath.Join(PinRoot, "veth_macs"), nil)
-	if err != nil {
-		return fmt.Errorf("open pinned veth_macs map: %w", err)
-	}
-	defer m.Close()
-	var v overlayCozyMac
-	copy(v.Addr[:], mac)
-	if err := m.Put(uint32(ifindex), &v); err != nil {
-		return fmt.Errorf("set veth mac: %w", err)
-	}
-	return nil
-}
-
-// DelVethMAC removes a host veth from the veth_macs map.
-func DelVethMAC(ifindex int) error {
-	m, err := ebpf.LoadPinnedMap(filepath.Join(PinRoot, "veth_macs"), nil)
-	if err != nil {
-		return fmt.Errorf("open pinned veth_macs map: %w", err)
-	}
-	defer m.Close()
-	if err := m.Delete(uint32(ifindex)); err != nil && !isNotExist(err) {
-		return fmt.Errorf("del veth mac: %w", err)
-	}
-	return nil
 }

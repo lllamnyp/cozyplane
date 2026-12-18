@@ -138,6 +138,8 @@ func ValidateMAC(mac string) string {
 		return "must be a unicast address"
 	case slices.Equal(hw, make(net.HardwareAddr, 6)):
 		return "must not be all zeros"
+	case mac == sdnv1alpha1.GatewayMAC:
+		return "is reserved for the pod's gateway"
 	}
 	return ""
 }

@@ -76,6 +76,7 @@ func TestValidate(t *testing.T) {
 		{"upper-case mac", claimWith("02:AA:00:00:00:01", ""), true},
 		{"multicast mac", claimWith("03:00:00:00:00:01", ""), true},
 		{"zero mac", claimWith("00:00:00:00:00:00", ""), true},
+		{"gateway mac", claimWith(sdnv1alpha1.GatewayMAC, ""), true},
 		{"eui-64", claimWith("02:00:00:00:00:00:00:01", ""), true},
 		{"non-canonical ip", claimWith("", "fd00:0::9"), true},
 		{"not an ip", claimWith("", "vm1"), true},

@@ -90,9 +90,10 @@ pod interface MAC set to it, a fresh fabric IP. If the Port is detached
 over immediately (`spec.node` = this node). If another live pod still holds it,
 this pod is a **migration target**: it stages (below) and waits for cutover.
 
-The pod interface MAC is pinned because KubeVirt copies it to the guest; the
-host-veth MAC (used only for same-node redirect delivery) stays per-pod and is
-re-learned in `locals` on each bind — internal, never guest-visible.
+The pod interface MAC is pinned because KubeVirt copies it to the guest. The
+host-veth MAC is the guest's gateway MAC and is the same on every node, so the
+guest's neighbour entry for the gateway survives the move
+([internals.md](internals.md) § "The gateway MAC").
 
 ## Cutover: the guest decides, the pods confirm
 

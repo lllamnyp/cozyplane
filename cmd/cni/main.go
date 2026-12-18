@@ -636,11 +636,10 @@ func addGatewayLeg(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS
 	var hostVethName string
 	var podMAC net.HardwareAddr
 	if err = ns.WithNetNSPath(args.Netns, func(ns.NetNS) error {
-		hostVeth, _, e := ip.SetupVethWithName(gwVethName, gwHostVethNameFor(args.ContainerID), mtu, "", hostNS)
-		if e != nil {
+		hostVethName = gwHostVethNameFor(args.ContainerID)
+		if e := createVeth(gwVethName, hostVethName, mtu, hostNS); e != nil {
 			return e
 		}
-		hostVethName = hostVeth.Name
 		link, e := netlink.LinkByName(gwVethName)
 		if e != nil {
 			return e
@@ -1043,11 +1042,10 @@ func setupVeth(args *skel.CmdArgs, cniVersion string, podIPs []net.IP, pinnedMAC
 	var hostVethName string
 	var podMAC net.HardwareAddr
 	if err := ns.WithNetNSPath(args.Netns, func(ns.NetNS) error {
-		hostVeth, _, e := ip.SetupVethWithName(contVethName, hostVethNameFor(args.ContainerID), mtu, "", hostNS)
-		if e != nil {
+		hostVethName = hostVethNameFor(args.ContainerID)
+		if e := createVeth(contVethName, hostVethName, mtu, hostNS); e != nil {
 			return e
 		}
-		hostVethName = hostVeth.Name
 		mac, e := configurePodIface(podIPs, pinnedMAC)
 		podMAC = mac
 		return e
@@ -1063,6 +1061,32 @@ func setupVeth(args *skel.CmdArgs, cniVersion string, podIPs []net.IP, pinnedMAC
 		CNIVersion: cniVersion,
 		Interfaces: []*current.Interface{{Name: contVethName, Sandbox: args.Netns}},
 	}, podMAC, nil
+}
+
+// createVeth, called inside the pod netns, creates a veth whose host end in hostNS has datapath.GatewayMAC.
+func createVeth(contName, hostName string, mtu int, hostNS ns.NetNS) error {
+	attrs := netlink.NewLinkAttrs()
+	attrs.Name, attrs.MTU = contName, mtu
+	veth := &netlink.Veth{
+		LinkAttrs:        attrs,
+		PeerName:         hostName,
+		PeerNamespace:    netlink.NsFd(int(hostNS.Fd())),
+		PeerHardwareAddr: datapath.GatewayMAC,
+	}
+	if err := netlink.LinkAdd(veth); err != nil {
+		return fmt.Errorf("create veth %s: %w", hostName, err)
+	}
+	return hostNS.Do(func(ns.NetNS) error {
+		hv, err := netlink.LinkByName(hostName)
+		if err != nil {
+			return fmt.Errorf("look up %s: %w", hostName, err)
+		}
+		if err := netlink.LinkSetUp(hv); err != nil {
+			return fmt.Errorf("set %s up: %w", hostName, err)
+		}
+		_ = datapath.WriteProcSys(fmt.Sprintf("net/ipv6/conf/%s/accept_ra", hostName), "0")
+		return nil
+	})
 }
 
 // configurePodIface configures eth0 inside the pod netns, applying pinnedMAC when
@@ -1218,8 +1242,6 @@ func configureHostVeth(name string, podIPs []net.IP, netID uint32, podMAC net.Ha
 	if err := datapath.SetPortNet(idx, netID); err != nil {
 		return err
 	}
-	// Best effort: the agent also records every veth's MAC at startup.
-	_ = datapath.SetVethMAC(idx, hv.Attrs().HardwareAddr)
 	// Record a local endpoint per address (keyed by network id, so overlapping
 	// VPCs stay distinct) for eBPF-redirect delivery through to_pod.
 	for _, podIP := range podIPs {
@@ -1249,7 +1271,6 @@ func cmdDel(args *skel.CmdArgs) error {
 				}
 			}
 			_ = datapath.DelPortNet(hv.Attrs().Index)
-			_ = datapath.DelVethMAC(hv.Attrs().Index)
 			_ = datapath.DetachVeth(hv.Attrs().Index)
 		}
 	}
