@@ -244,7 +244,7 @@ Two tiers: **declarative** (authored by tenants/operators, desired state) and
   exactly one boundary (the oldest gateway wins). See [north-south.md](north-south.md).
   (`ExternalPool`, the old admin-defined CIDR list both this and FloatingIP drew
   from, is **deleted** — external-addresses.md §9.)
-- **`PortClaim`** — `{ vpcRef?, mac?, ip? }`, status `{ ip, ips, mac, Bound }`.
+- **`PortClaim`** — `{ vpcRef?, mac?, ip?, parentRef? }`, status `{ ip, ips, mac, Bound }`.
   A namespaced claim on one interface identity, the PersistentVolumeClaim to the
   Port's PersistentVolume: a pod names it with `sdn.cozystack.io/port-claim`, its
   Port lives as long as the claim, and its status publishes the pinned IP and MAC

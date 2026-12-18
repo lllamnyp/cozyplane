@@ -445,9 +445,14 @@ func (r *PortClaimReconciler) adopt(ctx context.Context, claim *sdnv1alpha1.Port
 
 // bind points the Port at the claim's active pod or detaches it, and returns the pod holding it.
 func (r *PortClaimReconciler) bind(ctx context.Context, claim *sdnv1alpha1.PortClaim, port *sdnv1alpha1.Port) (*corev1.Pod, error) {
+	// A secondary address is held by the pods that name its parent.
+	named := claim.Name
+	if claim.Spec.ParentRef != nil {
+		named = claim.Spec.ParentRef.Name
+	}
 	var pods corev1.PodList
 	if err := r.List(ctx, &pods, client.InNamespace(claim.Namespace),
-		client.MatchingFields{PodPortClaimIndex: claim.Name}); err != nil {
+		client.MatchingFields{PodPortClaimIndex: named}); err != nil {
 		return nil, fmt.Errorf("list pods of portclaim %s/%s: %w", claim.Namespace, claim.Name, err)
 	}
 	candidates := pods.Items
@@ -625,6 +630,16 @@ func (r *PortClaimReconciler) mapPodToClaim(ctx context.Context, obj client.Obje
 		reqs := make([]ctrl.Request, 0, len(names))
 		for _, name := range names {
 			reqs = append(reqs, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: name}})
+		}
+		// Their secondary addresses move with them.
+		var claims sdnv1alpha1.PortClaimList
+		if err := r.List(ctx, &claims, client.InNamespace(obj.GetNamespace())); err != nil {
+			return reqs
+		}
+		for i := range claims.Items {
+			if ref := claims.Items[i].Spec.ParentRef; ref != nil && slices.Contains(names, ref.Name) {
+				reqs = append(reqs, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&claims.Items[i])})
+			}
 		}
 		return reqs
 	}

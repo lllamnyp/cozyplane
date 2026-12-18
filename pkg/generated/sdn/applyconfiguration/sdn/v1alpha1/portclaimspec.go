@@ -20,8 +20,6 @@ package v1alpha1
 
 // PortClaimSpecApplyConfiguration represents a declarative configuration of the PortClaimSpec type for use
 // with apply.
-//
-// PortClaimSpec requests an interface identity that outlives the pods binding it.
 type PortClaimSpecApplyConfiguration struct {
 	// VPCRef is the VPC the claim's Port lives in; empty namespace means the claim's namespace, and no VPCRef means the default network.
 	VPCRef *VPCRefApplyConfiguration `json:"vpcRef,omitempty"`
@@ -29,6 +27,8 @@ type PortClaimSpecApplyConfiguration struct {
 	MAC *string `json:"mac,omitempty"`
 	// IP is the requested VPC address; empty means one is allocated at first bind. Refused on the default network.
 	IP *string `json:"ip,omitempty"`
+	// ParentRef makes the claim a secondary address of the interface that the named PortClaim, in the same VPC, pins.
+	ParentRef *LocalPortClaimRefApplyConfiguration `json:"parentRef,omitempty"`
 }
 
 // PortClaimSpecApplyConfiguration constructs a declarative configuration of the PortClaimSpec type for use with
@@ -58,5 +58,13 @@ func (b *PortClaimSpecApplyConfiguration) WithMAC(value string) *PortClaimSpecAp
 // If called multiple times, the IP field is set to the value of the last call.
 func (b *PortClaimSpecApplyConfiguration) WithIP(value string) *PortClaimSpecApplyConfiguration {
 	b.IP = &value
+	return b
+}
+
+// WithParentRef sets the ParentRef field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ParentRef field is set to the value of the last call.
+func (b *PortClaimSpecApplyConfiguration) WithParentRef(value *LocalPortClaimRefApplyConfiguration) *PortClaimSpecApplyConfiguration {
+	b.ParentRef = value
 	return b
 }
