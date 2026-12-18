@@ -808,6 +808,7 @@ spec:
 EOF
 }
 ifip()  { $K -n team-a exec "$1" -- ip -4 -o addr show dev "$2" 2>/dev/null | awk '{print $4}' | cut -d/ -f1; }
+ifips() { $K -n team-a exec "$1" -- ip -4 -o addr show dev "$2" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort; }
 ifmac() { $K -n team-a exec "$1" -- cat "/sys/class/net/$2/address" 2>/dev/null; }
 hasstatus() { $K -n team-a get pod "$1" -o jsonpath='{.metadata.annotations.k8s\.v1\.cni\.cncf\.io/network-status}' | grep -q "$2" "$3"; }
 claimport() { $K get ports -l "sdn.cozystack.io/claim-namespace=$1,sdn.cozystack.io/claim-name=$2" -o jsonpath="{.items[*].$3}"; }
@@ -864,22 +865,31 @@ apiVersion: sdn.cozystack.io/v1alpha1
 kind: PortClaim
 metadata: {name: pcs, namespace: team-a}
 spec: {vpcRef: {name: vpc-c}}
+---
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: pcs2, namespace: team-a}
+spec: {vpcRef: {name: vpc-c}, parentRef: {name: pcs}}
 EOF
 mhpod mhc "$W" vpc-a vpc-c pcs
 $K -n team-a wait --for=condition=Ready pod/mhc --timeout=120s >/dev/null
-S_IP=$(ifip mhc net1); S_MAC=$(ifmac mhc net1)
+S_IP=$(claimport team-a pcs spec.ip); S2_IP=$(claimport team-a pcs2 spec.ip); S_MAC=$(ifmac mhc net1)
+check "the claimed secondary interface carries its address and the secondary address hung off it" \
+  "$(printf '%s\n' "$S_IP" "$S2_IP" | sort | tr -d '[:space:]')" ifips mhc net1
+check "c1 -> $S2_IP reaches mhc on the secondary address of its secondary interface" "mhc" httpid team-a c1 "$S2_IP"
 check "the PortClaim's status pins the secondary interface's identity" "$S_IP/$S_MAC" \
   bash -c "$K -n team-a get portclaim pcs -o jsonpath='{.status.ip}/{.status.mac}'"
 check "c1 -> $S_IP reaches mhc" "mhc" httpid team-a c1 "$S_IP"
 mhpod mhd "$W2" vpc-a vpc-c pcs
 $K -n team-a wait --for=condition=Ready pod/mhd --timeout=120s >/dev/null
 check "a staged target's secondary interface has the same address and MAC" "$S_IP/$S_MAC" \
-  bash -c "echo $(ifip mhd net1)/$(ifmac mhd net1)"
+  bash -c "echo $(ifip mhd net1 | head -1)/$(ifmac mhd net1)"
 check "while both run, $S_IP still reaches mhc (c1 shares mhd's node)" "mhc" httpid team-a c1 "$S_IP"
 $K -n team-a exec mhd -- arping -U -c 3 -I net1 "$S_IP" >/dev/null 2>&1
 for _ in $(seq 1 20); do [ "$(httpid team-a c1 "$S_IP")" = "mhd" ] && break; sleep 1; done
 check "the target's announcement on its secondary interface moves $S_IP to mhd" "mhd" httpid team-a c1 "$S_IP"
 check "the claimed Port follows to the target's node" "$W2" claimport team-a pcs spec.node
+check "the interface's secondary address moves with it" "mhd" httpid team-a c1 "$S2_IP"
 $K -n team-a delete pod mhc --wait=true >/dev/null
 check "the source's exit leaves $S_IP with mhd" "mhd" httpid team-a c1 "$S_IP"
 
@@ -895,7 +905,55 @@ if ext; then
 else
   skip "secondary host veth cleanup"
 fi
-$K -n team-a delete portclaim pcs --wait=true --timeout=60s >/dev/null
+$K -n team-a delete portclaim pcs2 pcs --wait=true --timeout=60s >/dev/null
+
+# Secondary addresses on the primary interface: a claim whose parentRef names the pod's claim.
+mapod() { # mapod <name> <node> <claim>
+  $K apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $1
+  namespace: team-a
+  annotations: {sdn.cozystack.io/port-claim: "$3"}
+spec:
+  nodeName: $2
+  containers: [{name: c, image: busybox:1.36, command: ["sh","-c","$SRV"]}]
+EOF
+}
+pclaim() { # pclaim <name> <spec>
+  $K apply -f - <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: $1, namespace: team-a}
+spec: $2
+EOF
+}
+pclaim pcp '{vpcRef: {name: vpc-c}}' >/dev/null
+pclaim pcx '{vpcRef: {name: vpc-c}, parentRef: {name: pcp}}' >/dev/null
+check_fail "a secondary address cannot set a MAC" pclaim pcbad '{vpcRef: {name: vpc-c}, parentRef: {name: pcp}, mac: "02:00:00:00:e2:e3"}'
+mapod ma "$W" pcp
+$K -n team-a wait --for=condition=Ready pod/ma --timeout=120s >/dev/null
+P_IP=$(claimport team-a pcp spec.ip); X_IP=$(claimport team-a pcx spec.ip)
+check "ma's eth0 carries its primary and its secondary address" "$(printf '%s\n' "$P_IP" "$X_IP" | sort | tr -d '[:space:]')" ifips ma eth0
+check "c1 -> $X_IP reaches ma on its secondary address" "ma" httpid team-a c1 "$X_IP"
+check "c1 -> $P_IP reaches ma on its primary address" "ma" httpid team-a c1 "$P_IP"
+check_ok "ma reaches c1 from its secondary address" $K -n team-a exec ma -- ping -c2 -W2 -I "$X_IP" "$MH_C1"
+mapod mb "$W2" pcp
+$K -n team-a wait --for=condition=Ready pod/mb --timeout=120s >/dev/null
+check "while both run, $X_IP still reaches ma" "ma" httpid team-a c1 "$X_IP"
+$K -n team-a exec mb -- arping -U -c 3 -I eth0 "$P_IP" >/dev/null 2>&1
+for _ in $(seq 1 20); do [ "$(httpid team-a c1 "$X_IP")" = "mb" ] && break; sleep 1; done
+check "the target's announcement of its primary address moves the secondary address too" "mb" httpid team-a c1 "$X_IP"
+check "and the primary address" "mb" httpid team-a c1 "$P_IP"
+$K -n team-a delete pod ma --wait=true >/dev/null
+check "the source's exit leaves $X_IP with mb" "mb" httpid team-a c1 "$X_IP"
+$K -n team-a delete portclaim pcx --wait=false >/dev/null
+for _ in $(seq 1 20); do [ -z "$(httpid team-a c1 "$X_IP")" ] && break; sleep 1; done
+check_fail "a deleted claim's secondary address stops being delivered" bash -c "$K -n team-a exec c1 -- wget -qO- -T3 http://$X_IP/ | grep -q mb"
+check "the primary address outlives the secondary address's claim" "mb" httpid team-a c1 "$P_IP"
+$K -n team-a delete pod mb --wait=true >/dev/null
+$K -n team-a delete portclaim pcp --wait=true --timeout=60s >/dev/null
 
 phase "map recreation: agent restart heals existing pods (no reboot)"
 # Simulate the effect of a map-ABI upgrade: remove the CNI-written pinned maps

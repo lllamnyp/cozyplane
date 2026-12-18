@@ -19,6 +19,8 @@ package datapath
 import (
 	"errors"
 	"fmt"
+	"net"
+	"slices"
 	"strings"
 
 	"github.com/vishvananda/netlink"
@@ -76,4 +78,61 @@ func ReleaseSecondaryVeths(containerID string) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// MaxSecondaryAddrs is how many secondary addresses one pod interface can carry.
+const MaxSecondaryAddrs = 8
+
+// VethRecord returns the index, network and pod MAC in hostVeth's rebuild record.
+func VethRecord(hostVeth string) (ifindex int, net_ uint32, mac net.HardwareAddr, err error) {
+	link, err := netlink.LinkByName(hostVeth)
+	if err != nil {
+		return 0, 0, nil, fmt.Errorf("look up %s: %w", hostVeth, err)
+	}
+	rawNet, _, mac, ok := parseVethAlias(link.Attrs().Alias)
+	if !ok {
+		return 0, 0, nil, fmt.Errorf("%s carries no rebuild record", hostVeth)
+	}
+	return link.Attrs().Index, PortNet(rawNet), mac, nil
+}
+
+// AddVethAddr records ip as a further address of the pod behind hostVeth in its rebuild record.
+func AddVethAddr(hostVeth string, ip net.IP) error {
+	link, err := netlink.LinkByName(hostVeth)
+	if err != nil {
+		return fmt.Errorf("look up %s: %w", hostVeth, err)
+	}
+	rawNet, ips, mac, ok := parseVethAlias(link.Attrs().Alias)
+	if !ok {
+		return fmt.Errorf("%s carries no rebuild record", hostVeth)
+	}
+	if slices.ContainsFunc(ips, ip.Equal) {
+		return nil
+	}
+	return SetVethAlias(link, rawNet, append(ips, ip), mac)
+}
+
+// ReleaseVethLocals removes the delivery entries of every address in the veth's rebuild record that still point at it.
+func ReleaseVethLocals(link netlink.Link) {
+	rawNet, ips, _, ok := parseVethAlias(link.Attrs().Alias)
+	if !ok {
+		return
+	}
+	for _, ip := range ips {
+		_ = DelLocalOn(PortNet(rawNet), ip, link.Attrs().Index)
+	}
+}
+
+// dropSecondaryAddr removes ip from the veth's rebuild record if it is a secondary address there, and reports whether it was.
+func dropSecondaryAddr(ifindex int, ip net.IP) bool {
+	link, err := netlink.LinkByIndex(ifindex)
+	if err != nil {
+		return false
+	}
+	rawNet, ips, mac, ok := parseVethAlias(link.Attrs().Alias)
+	if !ok || len(ips) < 2 || ips[0].Equal(ip) || !slices.ContainsFunc(ips, ip.Equal) {
+		return false
+	}
+	_ = SetVethAlias(link, rawNet, slices.DeleteFunc(ips, ip.Equal), mac)
+	return true
 }

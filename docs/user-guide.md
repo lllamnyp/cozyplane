@@ -296,7 +296,9 @@ interface has an address and a route to its own VPC's range, nothing else: the
 default route, `status.podIP`, Services and probes stay on `eth0`, and routing
 beyond that is the guest's. The pod's VPCs must be distinct and must not
 overlap. To pin a secondary interface's address and MAC, list a `PortClaim` in
-its VPC in `sdn.cozystack.io/port-claims`. Full contract and limits:
+its VPC in `sdn.cozystack.io/port-claims`. A PortClaim whose `spec.parentRef`
+names an interface's claim gives that interface a further address, which a
+`FloatingIP` can target. Full contract and limits:
 [secondary-interfaces.md](secondary-interfaces.md).
 
 ## Peer two VPCs

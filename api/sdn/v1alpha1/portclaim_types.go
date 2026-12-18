@@ -27,6 +27,12 @@ const PortClaimConditionBound = "Bound"
 const GatewayMAC = "02:43:5a:50:4c:4e"
 
 // PortClaimSpec requests an interface identity that outlives the pods binding it.
+// LocalPortClaimRef references a PortClaim in the referring object's namespace.
+type LocalPortClaimRef struct {
+	// Name is the PortClaim name.
+	Name string `json:"name"`
+}
+
 type PortClaimSpec struct {
 	// VPCRef is the VPC the claim's Port lives in; empty namespace means the claim's namespace, and no VPCRef means the default network.
 	// +optional
@@ -39,6 +45,10 @@ type PortClaimSpec struct {
 	// IP is the requested VPC address; empty means one is allocated at first bind. Refused on the default network.
 	// +optional
 	IP string `json:"ip,omitempty"`
+
+	// ParentRef makes the claim a secondary address of the interface that the named PortClaim, in the same VPC, pins.
+	// +optional
+	ParentRef *LocalPortClaimRef `json:"parentRef,omitempty"`
 }
 
 // PortClaimStatus is the identity pinned to the claim.

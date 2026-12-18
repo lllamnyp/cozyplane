@@ -457,8 +457,8 @@ func rebuildVeth(l netlink.Link, idx int, rawNet uint32, ips []net.IP, mac net.H
 	}
 	// Only a plain VPC pod's primary veth has a fabric bridge (default pods are
 	// their fabric identity; a gateway VPC leg and a secondary interface have
-	// none), and it has exactly one VPC IP.
-	if PortNet(rawNet) == 0 || rawNet&PortGatewayFlag != 0 || len(ips) != 1 ||
+	// none). It leads to the first address; the rest are secondary addresses.
+	if PortNet(rawNet) == 0 || rawNet&PortGatewayFlag != 0 || len(ips) == 0 ||
 		strings.HasPrefix(l.Attrs().Name, SecondaryVethPrefix) {
 		return nil
 	}

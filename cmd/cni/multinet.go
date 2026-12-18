@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 
 	"github.com/containernetworking/cni/pkg/skel"
@@ -187,6 +188,9 @@ func resolveSecondaries(ctx context.Context, client sdnclientset.Interface, sels
 		claim, err := getPortClaim(ctx, client, podNS, name)
 		if err != nil {
 			return nil, err
+		}
+		if claim.Spec.ParentRef != nil {
+			return nil, fmt.Errorf("PortClaim %s/%s is a secondary address; a pod lists the PortClaim of the interface, not of its secondary addresses", podNS, name)
 		}
 		sec := claimedSecondary(secs, claim)
 		if sec == nil {
@@ -368,4 +372,127 @@ func setupSecondaryVeth(args *skel.CmdArgs, index int, ifName string, vpcIP net.
 		return nil, err
 	}
 	return podMAC, nil
+}
+
+// addrParent is a pod interface pinned by a PortClaim, which secondary addresses can name as their parent.
+type addrParent struct {
+	claim      *sdnv1alpha1.PortClaim
+	ifName     string
+	hostVeth   string
+	routeTable string
+}
+
+// secondaryAddr is a PortClaim to bind as a further address of the interface its parent pins.
+type secondaryAddr struct {
+	claim  *sdnv1alpha1.PortClaim
+	parent addrParent
+}
+
+// resolveSecondaryAddrs finds the PortClaims in the pod's namespace whose parentRef names one of the pod's interface claims.
+func resolveSecondaryAddrs(ctx context.Context, client sdnclientset.Interface, podNS string, parents []addrParent) ([]secondaryAddr, error) {
+	if len(parents) == 0 {
+		return nil, nil
+	}
+	list, err := client.SdnV1alpha1().PortClaims(podNS).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list portclaims in %q: %w", podNS, err)
+	}
+	var addrs []secondaryAddr
+	count := map[string]int{}
+	for i := range list.Items {
+		claim := &list.Items[i]
+		if claim.Spec.ParentRef == nil || !claim.DeletionTimestamp.IsZero() {
+			continue
+		}
+		idx := slices.IndexFunc(parents, func(p addrParent) bool { return p.claim.Name == claim.Spec.ParentRef.Name })
+		if idx < 0 {
+			continue
+		}
+		parent := parents[idx]
+		pref, ref := parent.claim.Spec.VPCRef, claim.Spec.VPCRef
+		if pref == nil {
+			return nil, fmt.Errorf("PortClaim %s/%s: its parent %s is on the default network, which takes no secondary addresses", podNS, claim.Name, parent.claim.Name)
+		}
+		if ref == nil || ref.Name != pref.Name || cmp.Or(ref.Namespace, podNS) != cmp.Or(pref.Namespace, podNS) {
+			return nil, fmt.Errorf("PortClaim %s/%s is not in the VPC of its parent %s", podNS, claim.Name, parent.claim.Name)
+		}
+		if claim.Spec.MAC != "" {
+			return nil, fmt.Errorf("PortClaim %s/%s is a secondary address and cannot set spec.mac", podNS, claim.Name)
+		}
+		if count[parent.ifName]++; count[parent.ifName] > datapath.MaxSecondaryAddrs {
+			return nil, fmt.Errorf("interface %s: more than %d secondary addresses", parent.ifName, datapath.MaxSecondaryAddrs)
+		}
+		addrs = append(addrs, secondaryAddr{claim: claim, parent: parent})
+	}
+	return addrs, nil
+}
+
+// addSecondaryAddrs binds each claim's Port to the pod as a further address of its parent's interface; on failure it releases the Ports it created.
+func addSecondaryAddrs(ctx context.Context, args *skel.CmdArgs, addrs []secondaryAddr, podNS, podName, podUID, podLabels string) (err error) {
+	client, err := sdnClient()
+	if err != nil {
+		return fmt.Errorf("sdn client: %w", err)
+	}
+	state, err := datapath.LoadAgentState()
+	if err != nil {
+		return err
+	}
+	var created []string
+	defer func() {
+		if err == nil {
+			return
+		}
+		cctx, ccancel := cleanupContext(ctx)
+		defer ccancel()
+		for _, name := range created {
+			_ = client.SdnV1alpha1().Ports().Delete(cctx, name, metav1.DeleteOptions{})
+		}
+	}()
+
+	for _, a := range addrs {
+		ref := a.parent.claim.Spec.VPCRef
+		vpcNS := cmp.Or(ref.Namespace, podNS)
+		vpc, err := client.SdnV1alpha1().VPCs(vpcNS).Get(ctx, ref.Name, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("get vpc %s/%s: %w", vpcNS, ref.Name, err)
+		}
+		ifindex, vni, podMAC, err := datapath.VethRecord(a.parent.hostVeth)
+		if err != nil {
+			return err
+		}
+		// The address answers on its interface's MAC, which is what its Port records.
+		claim := a.claim.DeepCopy()
+		claim.Status.MAC = podMAC.String()
+		ip, _, port, bound, err := attachPortOn(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, a.parent.ifName, claim, podLabels, a.parent.routeTable)
+		if err != nil {
+			return fmt.Errorf("secondary address of PortClaim %s/%s: %w", podNS, claim.Name, err)
+		}
+		if !bound {
+			created = append(created, port.Name)
+		}
+		if err := ns.WithNetNSPath(args.Netns, func(ns.NetNS) error {
+			link, e := netlink.LinkByName(a.parent.ifName)
+			if e != nil {
+				return e
+			}
+			addr := &netlink.Addr{IPNet: hostIPNet(ip)}
+			if isV6(ip) {
+				addr.Flags = unix.IFA_F_NODAD
+			}
+			return netlink.AddrReplace(link, addr)
+		}); err != nil {
+			return fmt.Errorf("add secondary address %s to %s: %w", ip, a.parent.ifName, err)
+		}
+		if err := datapath.AddVethAddr(a.parent.hostVeth, ip); err != nil {
+			return err
+		}
+		// A migration target stages without local delivery until cutover (docs/live-migration.md).
+		if bound && port.Spec.Node != "" && port.Spec.Node != state.NodeName {
+			continue
+		}
+		if err := datapath.SetLocal(vni, ip, ifindex, podMAC); err != nil {
+			return err
+		}
+	}
+	return nil
 }

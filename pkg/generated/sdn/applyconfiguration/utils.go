@@ -54,6 +54,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &sdnv1alpha1.HostFirewallStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("LocalNATGatewayRef"):
 		return &sdnv1alpha1.LocalNATGatewayRefApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("LocalPortClaimRef"):
+		return &sdnv1alpha1.LocalPortClaimRefApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("LocalRouteTableRef"):
 		return &sdnv1alpha1.LocalRouteTableRefApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("LocalVPCRef"):

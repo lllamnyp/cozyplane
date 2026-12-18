@@ -890,7 +890,8 @@ func watchGuestAnnouncements(ctx context.Context, ports sdnv1alpha1listers.PortL
 		for _, v := range veths {
 			for _, ip := range v.IPs {
 				if p := portFor[fmt.Sprintf("%d|%s", v.Net, ip.String())]; p != nil {
-					out[p.Name] = announceTarget{ifindex: v.Ifindex, mac: v.MAC, ip: ip}
+					// Secondary addresses follow the announcement of the veth's first address.
+					out[p.Name] = announceTarget{ifindex: v.Ifindex, mac: v.MAC, ip: v.IPs[0]}
 				}
 			}
 		}
