@@ -16,9 +16,7 @@ limitations under the License.
 
 package main
 
-// Secondary interfaces (docs/secondary-interfaces.md): the pod's
-// k8s.v1.cni.cncf.io/networks annotation lists further networks, each read as a
-// VPC, and this plugin attaches them all inside the one ADD it gets.
+// Secondary interfaces: docs/secondary-interfaces.md.
 
 import (
 	"bytes"
@@ -138,8 +136,7 @@ func validSecondaryIfName(name string) error {
 	return nil
 }
 
-// resolveSecondaries authorizes and reads the VPC of every selection and matches the pod's secondary PortClaims to them.
-// A pod attaches to a VPC through one interface, and its VPCs' CIDRs must not overlap; primaryName is empty for a default-network pod.
+// resolveSecondaries authorizes each selection's VPC, refuses a repeated or overlapping VPC, and matches the pod's secondary PortClaims; primaryName is empty on the default network.
 func resolveSecondaries(ctx context.Context, client sdnclientset.Interface, sels []networkSelection, podNS, primaryNS, primaryName, claimNames string) ([]secondaryAttachment, error) {
 	type attached struct {
 		ref   string
@@ -222,8 +219,7 @@ func claimedSecondary(secs []secondaryAttachment, claim *sdnv1alpha1.PortClaim) 
 	return nil
 }
 
-// addSecondaries attaches every secondary interface and reports all the pod's interfaces in the network-status annotation.
-// On failure it releases what it attached; the primary interface is left to the DEL that follows a failed ADD.
+// addSecondaries attaches every secondary interface and writes the network-status annotation; on failure it releases the secondary interfaces it attached.
 func addSecondaries(ctx context.Context, args *skel.CmdArgs, conf *NetConf, secs []secondaryAttachment, podNS, podName, podUID, podLabels string, primary *current.Result) (err error) {
 	client, err := sdnClient()
 	if err != nil {
