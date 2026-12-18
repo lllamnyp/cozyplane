@@ -45,6 +45,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.HostFirewallSpec":        schema_cozyplane_api_sdn_v1alpha1_HostFirewallSpec(ref),
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.HostFirewallStatus":      schema_cozyplane_api_sdn_v1alpha1_HostFirewallStatus(ref),
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalNATGatewayRef":      schema_cozyplane_api_sdn_v1alpha1_LocalNATGatewayRef(ref),
+		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalPortClaimRef":       schema_cozyplane_api_sdn_v1alpha1_LocalPortClaimRef(ref),
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalRouteTableRef":      schema_cozyplane_api_sdn_v1alpha1_LocalRouteTableRef(ref),
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalVPCRef":             schema_cozyplane_api_sdn_v1alpha1_LocalVPCRef(ref),
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.NATGateway":              schema_cozyplane_api_sdn_v1alpha1_NATGateway(ref),
@@ -740,6 +741,28 @@ func schema_cozyplane_api_sdn_v1alpha1_LocalNATGatewayRef(ref common.ReferenceCa
 	}
 }
 
+func schema_cozyplane_api_sdn_v1alpha1_LocalPortClaimRef(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "PortClaimSpec requests an interface identity that outlives the pods binding it. LocalPortClaimRef references a PortClaim in the referring object's namespace.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name is the PortClaim name.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"name"},
+			},
+		},
+	}
+}
+
 func schema_cozyplane_api_sdn_v1alpha1_LocalRouteTableRef(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -1172,8 +1195,7 @@ func schema_cozyplane_api_sdn_v1alpha1_PortClaimSpec(ref common.ReferenceCallbac
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "PortClaimSpec requests an interface identity that outlives the pods binding it.",
-				Type:        []string{"object"},
+				Type: []string{"object"},
 				Properties: map[string]spec.Schema{
 					"vpcRef": {
 						SchemaProps: spec.SchemaProps{
@@ -1195,11 +1217,17 @@ func schema_cozyplane_api_sdn_v1alpha1_PortClaimSpec(ref common.ReferenceCallbac
 							Format:      "",
 						},
 					},
+					"parentRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ParentRef makes the claim a secondary address of the interface that the named PortClaim, in the same VPC, pins.",
+							Ref:         ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalPortClaimRef"),
+						},
+					},
 				},
 			},
 		},
 		Dependencies: []string{
-			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.VPCRef"},
+			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalPortClaimRef", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.VPCRef"},
 	}
 }
 

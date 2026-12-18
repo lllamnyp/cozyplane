@@ -781,6 +781,12 @@ type RouteList struct {
 }
 
 // PortClaimSpec requests an interface identity that outlives the pods binding it.
+// LocalPortClaimRef references a PortClaim in the referring object's namespace.
+type LocalPortClaimRef struct {
+	// Name is the PortClaim name.
+	Name string
+}
+
 type PortClaimSpec struct {
 	// VPCRef is the VPC the claim's Port lives in; empty namespace means the claim's namespace, and no VPCRef means the default network.
 	VPCRef *VPCRef
@@ -790,6 +796,9 @@ type PortClaimSpec struct {
 
 	// IP is the requested VPC address; empty means one is allocated at first bind. Refused on the default network.
 	IP string
+
+	// ParentRef makes the claim a secondary address of the interface that the named PortClaim, in the same VPC, pins.
+	ParentRef *LocalPortClaimRef
 }
 
 // PortClaimStatus is the identity pinned to the claim.

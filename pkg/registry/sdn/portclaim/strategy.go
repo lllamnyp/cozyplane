@@ -100,7 +100,12 @@ func (portClaimStrategy) PrepareForUpdate(ctx context.Context, obj, old runtime.
 }
 
 func (portClaimStrategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
-	return validateSpec(&obj.(*sdn.PortClaim).Spec)
+	pc := obj.(*sdn.PortClaim)
+	errs := validateSpec(&pc.Spec)
+	if ref := pc.Spec.ParentRef; ref != nil && ref.Name == pc.Name {
+		errs = append(errs, field.Invalid(field.NewPath("spec", "parentRef", "name"), ref.Name, "a claim cannot be its own parent"))
+	}
+	return errs
 }
 
 // validateSpec checks the VPC reference and the canonical form of a requested MAC and IP.
@@ -112,6 +117,18 @@ func validateSpec(spec *sdn.PortClaimSpec) field.ErrorList {
 	}
 	if spec.VPCRef == nil && spec.IP != "" {
 		errs = append(errs, field.Forbidden(p.Child("ip"), "a default-network claim takes its address from the cluster pool"))
+	}
+	if ref := spec.ParentRef; ref != nil {
+		pp := p.Child("parentRef")
+		if ref.Name == "" {
+			errs = append(errs, field.Required(pp.Child("name"), "the parent PortClaim name is required"))
+		}
+		if spec.VPCRef == nil {
+			errs = append(errs, field.Forbidden(pp, "a default-network claim cannot be a secondary address"))
+		}
+		if spec.MAC != "" {
+			errs = append(errs, field.Forbidden(p.Child("mac"), "a secondary address uses its interface's MAC"))
+		}
 	}
 	if spec.MAC != "" {
 		if msg := ValidateMAC(spec.MAC); msg != "" {
