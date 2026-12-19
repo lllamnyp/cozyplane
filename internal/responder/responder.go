@@ -148,6 +148,13 @@ func (r *Resolver) authoritative(req *dns.Msg, q dns.Question, qname string, por
 	}
 	svcVPC, attached := attachedVPC(svc)
 	if !attached {
+		// A Service its author did not annotate can still be attached by a
+		// ServiceVIPClaim (docs/service-publish.md). The ServiceVIP is the
+		// evidence: the controller materializes one only past the same
+		// VPCBinding gate, and only for a non-headless Service.
+		svcVPC, attached = r.claimedVPC(ns, svcName, port.Spec.VPCRef)
+	}
+	if !attached {
 		return r.nxdomain(m)
 	}
 	if svcVPC != port.Spec.VPCRef && !containsVPC(r.State.Peers(port.Spec.VPCRef), svcVPC) {
@@ -325,6 +332,17 @@ func attachedVPC(svc *corev1.Service) (sdnv1alpha1.VPCRef, bool) {
 		ns, name = owner, rest
 	}
 	return sdnv1alpha1.VPCRef{Namespace: ns, Name: name}, true
+}
+
+// claimedVPC finds a VIP of the Service in the querier's VPC or one actively
+// peered with it.
+func (r *Resolver) claimedVPC(ns, name string, querier sdnv1alpha1.VPCRef) (sdnv1alpha1.VPCRef, bool) {
+	for _, vpc := range append([]sdnv1alpha1.VPCRef{querier}, r.State.Peers(querier)...) {
+		if r.State.ServiceVIPFor(ns, name, vpc) != nil {
+			return vpc, true
+		}
+	}
+	return sdnv1alpha1.VPCRef{}, false
 }
 
 func containsVPC(refs []sdnv1alpha1.VPCRef, want sdnv1alpha1.VPCRef) bool {

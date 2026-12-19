@@ -39,6 +39,8 @@ type fakeState struct {
 	vpcOf map[string]sdnv1alpha1.VPCRef
 	peers map[sdnv1alpha1.VPCRef][]sdnv1alpha1.VPCRef
 	svips map[string]net.IP // ns/name -> VIP
+	// svipVPC places a VIP in one VPC; unset, a VIP answers for any VPC.
+	svipVPC map[string]sdnv1alpha1.VPCRef
 }
 
 func (f *fakeState) PortByFabricIP(ip string) *sdnv1alpha1.Port { return f.ports[ip] }
@@ -51,6 +53,9 @@ func (f *fakeState) Endpoints(ns, name string, vpc sdnv1alpha1.VPCRef) []Endpoin
 }
 func (f *fakeState) Peers(vpc sdnv1alpha1.VPCRef) []sdnv1alpha1.VPCRef { return f.peers[vpc] }
 func (f *fakeState) ServiceVIPFor(ns, name string, vpc sdnv1alpha1.VPCRef) net.IP {
+	if at, ok := f.svipVPC[ns+"/"+name]; ok && at != vpc {
+		return nil
+	}
 	return f.svips[ns+"/"+name]
 }
 
@@ -298,5 +303,34 @@ func TestPublishNotReady(t *testing.T) {
 	m := query(t, r, "10.244.1.5", "etcd.team-a.svc.cluster.local", dns.TypeA)
 	if got := answers(m); len(got) != 3 {
 		t.Fatalf("want 3 records with publishNotReadyAddresses, got %v", got)
+	}
+}
+
+// A Service with no annotation, published by a ServiceVIPClaim, resolves to
+// its VIP in the claimed VPC and stays NXDOMAIN everywhere else.
+func TestClaimedServiceResolves(t *testing.T) {
+	r := testResolver()
+	st := r.State.(*fakeState)
+	st.svcs["team-a/pg-rw"] = &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "pg-rw"},
+		Spec:       corev1.ServiceSpec{ClusterIP: "10.96.55.3", Ports: []corev1.ServicePort{{Name: "pg", Protocol: corev1.ProtocolTCP, Port: 5432}}},
+	}
+	st.svips = map[string]net.IP{"team-a/pg-rw": net.ParseIP("192.168.0.253")}
+	st.svipVPC = map[string]sdnv1alpha1.VPCRef{"team-a/pg-rw": vpcA}
+	m := query(t, r, "10.244.1.5", "pg-rw.team-a.svc.cluster.local", dns.TypeA)
+	if got := answers(m); len(got) != 1 || got[0] != "192.168.0.253" {
+		t.Fatalf("want the claimed VIP, got %v (rcode %v)", got, dns.RcodeToString[m.Rcode])
+	}
+
+	st.svipVPC["team-a/pg-rw"] = vpcB
+	m = query(t, r, "10.244.1.5", "pg-rw.team-a.svc.cluster.local", dns.TypeA)
+	if m.Rcode != dns.RcodeNameError {
+		t.Fatalf("a VIP in another VPC answered: rcode %v", dns.RcodeToString[m.Rcode])
+	}
+
+	st.peers = map[sdnv1alpha1.VPCRef][]sdnv1alpha1.VPCRef{vpcA: {vpcB}}
+	m = query(t, r, "10.244.1.5", "pg-rw.team-a.svc.cluster.local", dns.TypeA)
+	if got := answers(m); len(got) != 1 || got[0] != "192.168.0.253" {
+		t.Fatalf("want the peer's claimed VIP, got %v (rcode %v)", got, dns.RcodeToString[m.Rcode])
 	}
 }
