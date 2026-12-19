@@ -240,9 +240,11 @@ From there the kernel delivers it like any net-0 pod packet: to a local veth,
 or across the overlay. That is the path every net-0 flow takes, including the
 backend's NetworkPolicy at its `to_pod`.
 
-**Reverse**, `to_pod` on the client's veth: `svc_pub_return` runs right after
-`dns_return` and before the fabric bridge. Otherwise the reply, addressed to a
-VPC pod's fabric IP, would be masqueraded as a new north-south flow.
+**Reverse**, `to_pod` on the client's veth: `svc_pub_return` runs inside the
+fabric-bridge branch, before the bridge rewrites anything. Otherwise the reply,
+addressed to a VPC pod's fabric IP, would be masqueraded as a new north-south
+flow. Only packets to a fabric IP pay its lookup; ordinary VPC traffic does
+not.
 
 - On a `svc_pub_rev` hit it rewrites `backend:tport → vip:vport` and
   `fabric → the client's VPC IP` (`bridge_of`), then delivers.
@@ -259,8 +261,11 @@ callees. Its key lives in its own frame.
 ## 7. DNS
 
 The resolver answers an attached non-headless Service with its VIP. A
-claim-attached Service is attached the same way, so the responder's attachment
-test becomes "annotated, or named by a claim for this VPC". The name inside
+claim-attached Service carries no annotation, so the responder takes the
+ServiceVIP itself as the proof: the controller creates one only past the
+VPCBinding gate. A Service with a VIP in the querier's VPC, or in a VPC
+actively peered with it, resolves; the responder needs no new watch and no new
+RBAC. The name inside
 the VPC is the name everywhere else: `<service>.<namespace>.svc.<domain>`.
 Headless Services are not published (§9).
 
