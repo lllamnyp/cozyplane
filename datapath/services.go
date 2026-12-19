@@ -40,6 +40,10 @@ type SvcBackend struct {
 // svcFAffinity mirrors SVC_F_AFFINITY in bpf/overlay.c (ClientIP affinity).
 const svcFAffinity = 1
 
+// svcFPublished mirrors SVC_F_PUBLISHED: the backends are default-network
+// pods (docs/service-publish.md).
+const svcFPublished = 4
+
 // SvcEntry is one datapath service entry: a (net, vip, proto, port) key and
 // its backends.
 type SvcEntry struct {
@@ -49,6 +53,10 @@ type SvcEntry struct {
 	Port     uint16
 	Backends []SvcBackend
 	Affinity bool // ClientIP session affinity
+	// Published marks default-network backends, reached from the client's
+	// fabric address instead of inside the VPC. v4 only: a v6 entry is
+	// skipped, the datapath has no v6 fabric handle for it.
+	Published bool
 }
 
 // SyncServiceVIPs makes the svc_vips map exactly `entries` (full-state diff,
@@ -79,7 +87,13 @@ func (m *Manager) SyncServiceVIPs(entries []SvcEntry) error {
 		}
 		val.N = uint32(n)
 		if e.Affinity {
-			val.Flags = svcFAffinity
+			val.Flags |= svcFAffinity
+		}
+		if e.Published {
+			if e.VIP.To4() == nil {
+				continue
+			}
+			val.Flags |= svcFPublished
 		}
 		want[key] = val
 	}

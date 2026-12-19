@@ -1988,6 +1988,11 @@ struct lb_geneve_opt {
 // client only on an lb_src LPM hit (checked at the DNAT point in lb_ingress,
 // before any flow state exists). LB rows only.
 #define SVC_F_SRC_RANGES 2
+// SVC_F_PUBLISHED: a VPC ServiceVIP whose backends are default-network pods
+// (docs/service-publish.md). from_pod hands it to cozyplane_svc_publish, which
+// sends the flow up the host stack from the client's fabric address; the
+// backends are reached at their own addresses, as any net-0 client reaches them.
+#define SVC_F_PUBLISHED 4
 
 struct svc_val {
 	__u32 n;
@@ -2084,6 +2089,34 @@ struct {
 	__uint(max_entries, 262144);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } svc_rev SEC(".maps");
+
+// svc_pub_rev reverses a published flow's reply. The forward half left the
+// client's node as fabric:cport -> backend:tport, so the reply comes back to
+// the client's fabric address (routed like any reply to it, into the client's
+// to_pod) and is keyed by that flow's unambiguous five-tuple.
+struct svc_pub_rev_key {
+	__u8 proto;
+	__u8 pad;
+	__u16 cport; // client source port, network order (SNAT keeps it)
+	struct addr128 fabric;
+	struct addr128 backend;
+	__u16 tport; // target port, network order
+	__u16 pad2;
+};
+
+struct svc_pub_rev_val {
+	struct addr128 vip;
+	__u16 vport;
+	__u16 pad;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__type(key, struct svc_pub_rev_key);
+	__type(value, struct svc_pub_rev_val);
+	__uint(max_entries, 65536);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} svc_pub_rev SEC(".maps");
 
 // HF_ARMED: the host firewall is live in either direction. The tail calls at
 // every host-stack fall-through cost one params lookup when it is not.
@@ -3770,6 +3803,7 @@ static __always_inline int masq_reverse6(struct __sk_buff *skb, struct pkt *p)
 // directions of the flow are guaranteed to pass.
 
 #define SVC_MISS -1
+#define SVC_PUBLISH -2
 
 static __always_inline __u32 svc_hash(const struct pkt *p, __u16 sport, __u16 dport)
 {
@@ -3809,6 +3843,10 @@ static __always_inline int svc_forward(struct __sk_buff *skb, struct pkt *p, __u
 	struct svc_val *sv = bpf_map_lookup_elem(&svc_vips, &sk);
 	if (!sv || !sv->n)
 		return SVC_MISS;
+	// A published VIP is handled in its own program (lb_prog slot 7): its
+	// rewrite and its policy check do not fit from_pod's frame.
+	if (sv->flags & SVC_F_PUBLISHED)
+		return SVC_PUBLISH;
 
 	struct addr128 backend;
 	__u16 tport, hairpin;
@@ -3909,6 +3947,42 @@ static __always_inline int svc_return(struct __sk_buff *skb, struct pkt *p, __u3
 		if (sport != rv->vport)
 			nat_port(skb, p->proto, L4_SPORT_OFF, sport, rv->vport);
 	}
+	return TC_ACT_OK;
+}
+
+// svc_pub_return: a published flow's reply, at the client's to_pod — it
+// arrives as backend:tport -> fabric:cport and leaves as vip:vport -> client.
+// Reached only for a destination that is a fabric address (the bridge branch),
+// so ordinary VPC traffic pays nothing. Noinline with the context as its one
+// argument: to_pod's frame is already near the limit.
+static __attribute__((noinline)) int svc_pub_return(struct __sk_buff *skb)
+{
+	struct pkt p;
+	if (parse_ip(skb, &p) < 0 || p.is_v6)
+		return SVC_MISS;
+	if (p.proto != IPPROTO_TCP && p.proto != IPPROTO_UDP)
+		return SVC_MISS;
+	struct iphdr *ip;
+	if (parse_ipv4(skb, &ip) < 0 || ip->ihl != 5)
+		return SVC_MISS;
+	__u16 sport, dport;
+	if (l4_ports(skb, &sport, &dport) < 0)
+		return SVC_MISS;
+	struct svc_pub_rev_key k = { .proto = p.proto, .cport = dport, .fabric = p.dst,
+				     .backend = p.src, .tport = sport };
+	struct svc_pub_rev_val *v = bpf_map_lookup_elem(&svc_pub_rev, &k);
+	if (!v)
+		return SVC_MISS;
+	__u32 vip4 = v4_of_128(&v->vip);
+	__u16 vport = v->vport;
+	struct bridge_ep *be = bridge_of(p.dst);
+	if (!be)
+		return SVC_MISS;
+	__u32 vpc4 = v4_of_128(&be->vpc_ip);
+	nat_addr(skb, p.proto, IP_SADDR_OFF, v4_of_128(&p.src), vip4);
+	nat_addr(skb, p.proto, IP_DADDR_OFF, v4_of_128(&p.dst), vpc4);
+	if (sport != vport)
+		nat_port(skb, p.proto, L4_SPORT_OFF, sport, vport);
 	return TC_ACT_OK;
 }
 
@@ -4069,13 +4143,14 @@ struct {
 // else affected).
 struct {
 	__uint(type, BPF_MAP_TYPE_PROG_ARRAY);
-	__uint(max_entries, 7); // 0: lb_ingress (from_uplink), 1: lb_dsr
+	__uint(max_entries, 8); // 0: lb_ingress (from_uplink), 1: lb_dsr
 	                        // (from_overlay), 2: hf_ingress (host firewall,
 	                        // every host-stack fall-through), 3: hf_egress
 	                        // (node -> remote pod, from_pod's remotes hit),
 	                        // 4: vpc_egress (from_pod's route decision),
 	                        // 5: from_pod (vpc_egress hands a packet back),
-	                        // 6: nat_reverse (from_uplink, from_overlay)
+	                        // 6: nat_reverse (from_uplink, from_overlay),
+	                        // 7: svc_publish (from_pod, published VIP)
 	__type(key, __u32);
 	__type(value, __u32);
 } lb_prog SEC(".maps");
@@ -5187,6 +5262,115 @@ int cozyplane_nat_reverse(struct __sk_buff *skb)
 	return nat_reverse4(skb, &p, natgw, net, bs);
 }
 
+// cozyplane_svc_publish (lb_prog slot 7): a VPC client's flow to a published
+// ServiceVIP (docs/service-publish.md). The VIP stands for default-network
+// backends, so the flow leaves the VPC: the client's VPC source becomes its
+// fabric address (its unique handle on the default network, the one the DNS
+// steer uses), the VIP becomes a backend, and the host stack delivers it like
+// any net-0 flow — NetworkPolicy at the backend sees the client's own pod.
+// SecurityGroups are decided here, before the rewrite, with the VIP as the
+// destination: its groups are its sg_members row (status.groups).
+SEC("tc")
+int cozyplane_svc_publish(struct __sk_buff *skb)
+{
+	struct pkt p;
+	if (parse_ip(skb, &p) < 0 || p.is_v6)
+		return TC_ACT_SHOT;
+	if (p.proto != IPPROTO_TCP && p.proto != IPPROTO_UDP)
+		return TC_ACT_SHOT;
+	struct iphdr *ip;
+	if (parse_ipv4(skb, &ip) < 0 || ip->ihl != 5)
+		return TC_ACT_SHOT;
+	__u32 ifindex = skb->ifindex;
+	__u32 *sp = bpf_map_lookup_elem(&ports, &ifindex);
+	if (!sp)
+		return TC_ACT_SHOT;
+	__u32 srcnet = PORT_NET(*sp);
+	if (!srcnet || (*sp & PORT_F_GATEWAY))
+		return TC_ACT_SHOT;
+	__u32 dstnet = net_of(&networks, srcnet, p.dst);
+	if (!dstnet)
+		return TC_ACT_SHOT;
+	__u16 sport, dport;
+	if (l4_ports(skb, &sport, &dport) < 0)
+		return TC_ACT_SHOT;
+
+	struct svc_key sk = { .net = dstnet, .vip = p.dst, .proto = p.proto, .port = dport };
+	struct svc_val *sv = bpf_map_lookup_elem(&svc_vips, &sk);
+	if (!sv || !sv->n || !(sv->flags & SVC_F_PUBLISHED))
+		return TC_ACT_SHOT;
+
+	struct local_key fk = { .net = srcnet, .ip = p.src };
+	struct addr128 *fabp = bpf_map_lookup_elem(&fabric_of, &fk);
+	if (!fabp)
+		return TC_ACT_SHOT; // no v4 fabric handle: no default-network identity
+	__u32 fab4 = v4_of_128(fabp);
+
+	// SecurityGroups, both directions, on a new flow (TCP SYN, every UDP):
+	// the VIP's groups must admit the client, the client's groups the VIP.
+	__u16 gport;
+	if (sg_l4(skb, p.proto, ETH_HLEN + 20, &gport)) {
+		struct local_key ck = { .net = srcnet, .ip = p.src };
+		__u64 *sm = bpf_map_lookup_elem(&sg_members, &ck);
+		__u64 srcmap = sm ? *sm : 0;
+		struct local_key vk = { .net = dstnet, .ip = p.dst };
+		__u64 *dm = bpf_map_lookup_elem(&sg_members, &vk);
+		__u64 dstmap = dm ? *dm : 0;
+		struct sg_query q = {
+			.dst = { .net = dstnet, .ip = p.dst },
+			.src_net = srcnet,
+			.srcmap = srcmap,
+			.dport = gport,
+			.proto = p.proto,
+		};
+		struct sg_egress_query eq = {
+			.src_net = srcnet,
+			.dst_net = dstnet,
+			.srcmap = srcmap,
+			.dstmap = dstmap,
+			.dport = gport,
+			.proto = p.proto,
+		};
+		if (!sg_admit(&q) || !sg_egress_admit(&eq)) {
+			count_sg_drop(dstnet);
+			return TC_ACT_SHOT;
+		}
+	}
+
+	struct addr128 backend;
+	__u16 tport;
+	struct svc_fwd_key k = { .net = srcnet, .proto = p.proto, .cport = sport,
+				 .client = p.src, .vip = p.dst, .vport = dport };
+	struct svc_fwd_val *pin = bpf_map_lookup_elem(&svc_fwd, &k);
+	if (pin) {
+		backend = pin->backend;
+		tport = pin->tport;
+	} else {
+		__u32 n = sv->n;
+		if (n > SVC_MAX_BACKENDS)
+			n = SVC_MAX_BACKENDS;
+		__u16 hport = (sv->flags & SVC_F_AFFINITY) ? 0 : sport;
+		__u32 idx = (__u32)(((__u64)svc_hash(&p, hport, dport) * n) >> 32);
+		asm volatile("%0 &= %1" : "+r"(idx) : "i"(SVC_MAX_BACKENDS - 1));
+		backend = sv->be[idx].ip;
+		tport = sv->be[idx].port;
+		struct svc_fwd_val fv = { .backend = backend, .tport = tport };
+		bpf_map_update_elem(&svc_fwd, &k, &fv, BPF_ANY);
+	}
+	// Written on every packet, not only the first: the reply key carries the
+	// fabric address, so an LRU eviction is repaired by the next request.
+	struct svc_pub_rev_key rk = { .proto = p.proto, .cport = sport, .fabric = *fabp,
+				      .backend = backend, .tport = tport };
+	struct svc_pub_rev_val rv = { .vip = p.dst, .vport = dport };
+	bpf_map_update_elem(&svc_pub_rev, &rk, &rv, BPF_ANY);
+
+	nat_addr(skb, p.proto, IP_SADDR_OFF, v4_of_128(&p.src), fab4);
+	nat_addr(skb, p.proto, IP_DADDR_OFF, v4_of_128(&p.dst), v4_of_128(&backend));
+	if (dport != tport)
+		nat_port(skb, p.proto, L4_DPORT_OFF, dport, tport);
+	return TC_ACT_OK; // up the host stack, routed to the backend like net-0 traffic
+}
+
 // rt_back hands a packet vpc_egress does not decide back to from_pod (slot 5),
 // marked RT_DONE so from_pod carries on past its tail call.
 static __always_inline int rt_back(struct __sk_buff *skb)
@@ -5553,8 +5737,11 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 	// never DNAT (is_gw); skipped at the uplink-egress attachment (ifindex ==
 	// uplink) — host ClusterIP is socket-LB'd, and the outgoing Geneve/egress
 	// path should not pay a per-packet lookup.
-	if (!is_gw && ifindex != cfg(CFG_UPLINK_IFINDEX))
-		svc_forward(skb, &p, srcnet, dstnet);
+	if (!is_gw && ifindex != cfg(CFG_UPLINK_IFINDEX) &&
+	    svc_forward(skb, &p, srcnet, dstnet) == SVC_PUBLISH) {
+		bpf_tail_call(skb, &lb_prog, 7);
+		return TC_ACT_SHOT; // slot unpopulated: the backends are unreachable
+	}
 
 	// Same-node destination: redirect through the pod's veth egress (-> to_pod)
 	// — VPC nets only. Default-network (net 0) traffic is delivered by the
@@ -5667,8 +5854,16 @@ int cozyplane_to_pod(struct __sk_buff *skb)
 		// isolation check (this IS the sanctioned north-south path). Fabric IPs
 		// are unique, so the lookup is unambiguous under overlapping VPC CIDRs.
 		struct bridge_ep *be = bridge_of(p.dst);
-		if (be)
+		if (be) {
+			// A published ServiceVIP's reply also comes to the fabric
+			// address, and is un-NATed to the VIP instead of bridged.
+			int pr = svc_pub_return(skb);
+			if (pr != SVC_MISS)
+				return pr;
+			if (parse_ipv4(skb, &ip) < 0)
+				return TC_ACT_OK;
 			return bridge_forward(skb, ip, be->net, be->vpc_ip);
+		}
 
 		// A floating IP: DNAT public->VPC, preserving the external client's
 		// source. Also sanctioned north-south (no isolation check follows).

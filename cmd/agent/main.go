@@ -1555,6 +1555,7 @@ func watchSecurityGroups(ctx context.Context, factory sdninformers.SharedInforme
 	sgs := factory.Sdn().V1alpha1().SecurityGroups()
 	ports := factory.Sdn().V1alpha1().Ports()
 	vpcs := factory.Sdn().V1alpha1().VPCs()
+	svips := factory.Sdn().V1alpha1().ServiceVIPs()
 
 	type vpcKey struct{ ns, name string }
 
@@ -1708,16 +1709,31 @@ func watchSecurityGroups(ctx context.Context, factory sdninformers.SharedInforme
 			if !ok {
 				continue
 			}
-			var bitmap uint64
-			for _, id := range p.Status.Groups {
-				if id > 0 && id < datapath.SGWorldGroup {
-					bitmap |= 1 << uint(id)
-				}
-			}
+			bitmap := groupBitmap(p.Status.Groups)
 			if bitmap == 0 {
 				continue
 			}
 			members = append(members, datapath.SGMember{Net: net_, IP: net.ParseIP(p.Spec.IP), Groups: bitmap})
+		}
+		// A published ServiceVIP is a member in its own right: its groups
+		// (status.groups) are what a client reaching the VIP is checked
+		// against (docs/service-publish.md).
+		allVIPs, err := svips.Lister().List(labels.Everything())
+		if err != nil {
+			log.Error("list servicevips for sg_members", "err", err)
+			return
+		}
+		for _, sv := range allVIPs {
+			if sv.Status.BackendNetwork != sdnv1alpha1.VIPBackendNetworkDefault || len(sv.Status.Groups) == 0 {
+				continue
+			}
+			vpc, err := vpcs.Lister().VPCs(sv.Spec.VPCRef.Namespace).Get(sv.Spec.VPCRef.Name)
+			if err != nil || vpc.Status.VNI == 0 {
+				continue
+			}
+			if bitmap := groupBitmap(sv.Status.Groups); bitmap != 0 {
+				members = append(members, datapath.SGMember{Net: uint32(vpc.Status.VNI), IP: net.ParseIP(sv.Spec.IP), Groups: bitmap})
+			}
 		}
 		if err := mgr.SyncSGMembers(members); err != nil {
 			log.Error("sync sg_members", "err", err)
@@ -1734,10 +1750,27 @@ func watchSecurityGroups(ctx context.Context, factory sdninformers.SharedInforme
 		UpdateFunc: func(_, _ any) { resync() },
 		DeleteFunc: func(any) { resync() },
 	})
+	_, _ = svips.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(any) { resync() },
+		UpdateFunc: func(_, _ any) { resync() },
+		DeleteFunc: func(any) { resync() },
+	})
 	_, _ = vpcs.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    func(any) { resync() },
 		UpdateFunc: func(_, _ any) { resync() },
 	})
+}
+
+// groupBitmap folds group ids into an sg_members bitmap, ignoring ids outside
+// the real range (0 is unused, SGWorldGroup is reserved).
+func groupBitmap(ids []int32) uint64 {
+	var bitmap uint64
+	for _, id := range ids {
+		if id > 0 && id < datapath.SGWorldGroup {
+			bitmap |= 1 << uint(id)
+		}
+	}
+	return bitmap
 }
 
 // compileRulePorts expands an ingress rule's port list into datapath rules for
@@ -1905,6 +1938,8 @@ func watchServiceVIPs(ctx context.Context, factory sdninformers.SharedInformerFa
 					Port:     uint16(p.Port),
 					Backends: backends,
 					Affinity: sv.Spec.SessionAffinity == "ClientIP",
+					// Default-network backends: the datapath leaves the VPC.
+					Published: sv.Status.BackendNetwork == sdnv1alpha1.VIPBackendNetworkDefault,
 				})
 			}
 		}

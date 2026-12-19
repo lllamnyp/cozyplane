@@ -132,6 +132,9 @@ func (m *Manager) Load(vni uint32) error {
 		4: m.objs.CozyplaneVpcEgress,
 		5: m.objs.CozyplaneFromPod,
 		6: m.objs.CozyplaneNatReverse,
+		// Slot 7 is a published ServiceVIP (docs/service-publish.md): from_pod
+		// drops a flow to one when the slot is empty.
+		7: m.objs.CozyplaneSvcPublish,
 	} {
 		if err := m.objs.LbProg.Put(slot, uint32(prog.FD())); err != nil {
 			return fmt.Errorf("populate vpc egress tail-call slot %d: %w", slot, err)
