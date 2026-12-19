@@ -31,6 +31,7 @@ import (
 	routetablestorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/routetable"
 	securitygroupstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/securitygroup"
 	servicevipstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/servicevip"
+	servicevipclaimstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/servicevipclaim"
 	vpcstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpc"
 	vpcbindingstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpcbinding"
 	vpcgatewaystorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpcgateway"
@@ -98,6 +99,10 @@ func APIGroupInfo(scheme *runtime.Scheme, codec serializer.CodecFactory, restOpt
 	if err != nil {
 		panic(err)
 	}
+	serviceVIPClaimREST, serviceVIPClaimStatusREST, err := servicevipclaimstorage.NewREST(scheme, restOptionsGetter)
+	if err != nil {
+		panic(err)
+	}
 	securityGroupREST, securityGroupStatusREST, err := securitygroupstorage.NewREST(scheme, restOptionsGetter)
 	if err != nil {
 		panic(err)
@@ -135,6 +140,8 @@ func APIGroupInfo(scheme *runtime.Scheme, codec serializer.CodecFactory, restOpt
 	v1alpha1storage["floatingips/status"] = floatingIPStatusREST
 	v1alpha1storage["servicevips"] = serviceVIPREST
 	v1alpha1storage["servicevips/status"] = serviceVIPStatusREST
+	v1alpha1storage["servicevipclaims"] = serviceVIPClaimREST
+	v1alpha1storage["servicevipclaims/status"] = serviceVIPClaimStatusREST
 	v1alpha1storage["securitygroups"] = securityGroupREST
 	v1alpha1storage["securitygroups/status"] = securityGroupStatusREST
 	v1alpha1storage["hostfirewalls"] = hostFirewallREST

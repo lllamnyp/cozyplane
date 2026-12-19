@@ -71,6 +71,8 @@ func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Sdn().V1alpha1().SecurityGroups().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("servicevips"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Sdn().V1alpha1().ServiceVIPs().Informer()}, nil
+	case v1alpha1.SchemeGroupVersion.WithResource("servicevipclaims"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Sdn().V1alpha1().ServiceVIPClaims().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("vpcs"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Sdn().V1alpha1().VPCs().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("vpcbindings"):

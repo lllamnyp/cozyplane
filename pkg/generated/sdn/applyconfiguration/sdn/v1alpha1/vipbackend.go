@@ -24,7 +24,8 @@ package v1alpha1
 // VIPBackend is one ready backend of the service, resolved to its Port's VPC
 // address.
 type VIPBackendApplyConfiguration struct {
-	// IP is the backend's VPC IP (never the fabric IP).
+	// IP is the backend's VPC IP, or its fabric IP when the VIP's
+	// backendNetwork is Default.
 	IP *string `json:"ip,omitempty"`
 	// Ports are the resolved per-port targets on this backend.
 	Ports []VIPBackendPortApplyConfiguration `json:"ports,omitempty"`

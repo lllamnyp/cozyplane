@@ -110,6 +110,12 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &sdnv1alpha1.ServiceRefApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("ServiceVIP"):
 		return &sdnv1alpha1.ServiceVIPApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ServiceVIPClaim"):
+		return &sdnv1alpha1.ServiceVIPClaimApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ServiceVIPClaimSpec"):
+		return &sdnv1alpha1.ServiceVIPClaimSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ServiceVIPClaimStatus"):
+		return &sdnv1alpha1.ServiceVIPClaimStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("ServiceVIPSpec"):
 		return &sdnv1alpha1.ServiceVIPSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("ServiceVIPStatus"):

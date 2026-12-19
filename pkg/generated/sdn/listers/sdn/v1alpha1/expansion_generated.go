@@ -78,6 +78,14 @@ type SecurityGroupNamespaceListerExpansion interface{}
 // ServiceVIPLister.
 type ServiceVIPListerExpansion interface{}
 
+// ServiceVIPClaimListerExpansion allows custom methods to be added to
+// ServiceVIPClaimLister.
+type ServiceVIPClaimListerExpansion interface{}
+
+// ServiceVIPClaimNamespaceListerExpansion allows custom methods to be added to
+// ServiceVIPClaimNamespaceLister.
+type ServiceVIPClaimNamespaceListerExpansion interface{}
+
 // VPCListerExpansion allows custom methods to be added to
 // VPCLister.
 type VPCListerExpansion interface{}

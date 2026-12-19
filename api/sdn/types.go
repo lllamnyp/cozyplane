@@ -417,7 +417,8 @@ type VIPBackendPort struct {
 // VIPBackend is one ready backend of the service, resolved to its Port's VPC
 // address.
 type VIPBackend struct {
-	// IP is the backend's VPC IP (never the fabric IP).
+	// IP is the backend's VPC IP, or its fabric IP when the VIP's
+	// BackendNetwork is Default.
 	IP string
 	// Ports are the resolved per-port targets on this backend.
 	Ports []VIPBackendPort
@@ -460,6 +461,12 @@ type ServiceVIPStatus struct {
 
 	// Phase is the current lifecycle phase.
 	Phase ServiceVIPPhase
+
+	// BackendNetwork is the network of the backends: VPC or Default.
+	BackendNetwork string
+
+	// Groups are the SecurityGroup ids the VIP is a member of (Default only).
+	Groups []int32
 
 	// Conditions represent the latest available observations.
 	Conditions []metav1.Condition
@@ -827,4 +834,49 @@ type PortClaimList struct {
 	metav1.ListMeta
 
 	Items []PortClaim
+}
+
+// ServiceVIPClaimSpec names a Service of the claim's namespace and the VPC to
+// attach it to.
+type ServiceVIPClaimSpec struct {
+	// VPCRef is the VPC the Service is attached to; an empty namespace means
+	// the claim's namespace.
+	VPCRef VPCRef
+
+	// ServiceName is a Service in the claim's namespace.
+	ServiceName string
+}
+
+// ServiceVIPClaimStatus reports the attachment.
+type ServiceVIPClaimStatus struct {
+	// IP is the VIP the Service answers on inside the VPC.
+	IP string
+
+	// BackendNetwork is the network of the VIP's backends: VPC or Default.
+	BackendNetwork string
+
+	// Conditions represent the latest available observations.
+	Conditions []metav1.Condition
+}
+
+// +genclient
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+// ServiceVIPClaim attaches a Service of its namespace to a VPC.
+type ServiceVIPClaim struct {
+	metav1.TypeMeta
+	metav1.ObjectMeta
+
+	Spec   ServiceVIPClaimSpec
+	Status ServiceVIPClaimStatus
+}
+
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+// ServiceVIPClaimList is a list of ServiceVIPClaim objects.
+type ServiceVIPClaimList struct {
+	metav1.TypeMeta
+	metav1.ListMeta
+
+	Items []ServiceVIPClaim
 }

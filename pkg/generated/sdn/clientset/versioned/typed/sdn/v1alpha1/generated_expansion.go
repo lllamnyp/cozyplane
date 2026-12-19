@@ -36,6 +36,8 @@ type SecurityGroupExpansion interface{}
 
 type ServiceVIPExpansion interface{}
 
+type ServiceVIPClaimExpansion interface{}
+
 type VPCExpansion interface{}
 
 type VPCBindingExpansion interface{}

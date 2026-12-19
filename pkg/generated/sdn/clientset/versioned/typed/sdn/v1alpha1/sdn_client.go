@@ -37,6 +37,7 @@ type SdnV1alpha1Interface interface {
 	RouteTablesGetter
 	SecurityGroupsGetter
 	ServiceVIPsGetter
+	ServiceVIPClaimsGetter
 	VPCsGetter
 	VPCBindingsGetter
 	VPCGatewaysGetter
@@ -82,6 +83,10 @@ func (c *SdnV1alpha1Client) SecurityGroups(namespace string) SecurityGroupInterf
 
 func (c *SdnV1alpha1Client) ServiceVIPs() ServiceVIPInterface {
 	return newServiceVIPs(c)
+}
+
+func (c *SdnV1alpha1Client) ServiceVIPClaims(namespace string) ServiceVIPClaimInterface {
+	return newServiceVIPClaims(c, namespace)
 }
 
 func (c *SdnV1alpha1Client) VPCs(namespace string) VPCInterface {

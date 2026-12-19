@@ -66,7 +66,8 @@ type VIPBackendPort struct {
 // VIPBackend is one ready backend of the service, resolved to its Port's VPC
 // address.
 type VIPBackend struct {
-	// IP is the backend's VPC IP (never the fabric IP).
+	// IP is the backend's VPC IP, or its fabric IP when the VIP's
+	// backendNetwork is Default.
 	IP string `json:"ip"`
 	// Ports are the resolved per-port targets on this backend.
 	Ports []VIPBackendPort `json:"ports,omitempty"`
@@ -114,6 +115,19 @@ type ServiceVIPStatus struct {
 	// Phase is the current lifecycle phase.
 	// +optional
 	Phase ServiceVIPPhase `json:"phase,omitempty"`
+
+	// BackendNetwork is the network of the backends: VPC (Ports of the VIP's
+	// VPC, the default when empty) or Default (default-network pods, whose
+	// fabric IPs status.backends carries).
+	// +optional
+	BackendNetwork string `json:"backendNetwork,omitempty"`
+
+	// Groups are the SecurityGroup ids of the VIP's VPC the VIP is a member
+	// of, set for a Default-network VIP: the groups whose podSelector matches
+	// every backend pod. The agent writes them as the VIP's sg_members row.
+	// +optional
+	// +listType=atomic
+	Groups []int32 `json:"groups,omitempty"`
 
 	// Conditions represent the latest available observations.
 	// +listType=map

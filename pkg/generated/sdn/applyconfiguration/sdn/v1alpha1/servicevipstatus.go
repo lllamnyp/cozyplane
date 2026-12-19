@@ -33,6 +33,14 @@ type ServiceVIPStatusApplyConfiguration struct {
 	Backends []VIPBackendApplyConfiguration `json:"backends,omitempty"`
 	// Phase is the current lifecycle phase.
 	Phase *sdnv1alpha1.ServiceVIPPhase `json:"phase,omitempty"`
+	// BackendNetwork is the network of the backends: VPC (Ports of the VIP's
+	// VPC, the default when empty) or Default (default-network pods, whose
+	// fabric IPs status.backends carries).
+	BackendNetwork *string `json:"backendNetwork,omitempty"`
+	// Groups are the SecurityGroup ids of the VIP's VPC the VIP is a member
+	// of, set for a Default-network VIP: the groups whose podSelector matches
+	// every backend pod. The agent writes them as the VIP's sg_members row.
+	Groups []int32 `json:"groups,omitempty"`
 	// Conditions represent the latest available observations.
 	Conditions []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
 }
@@ -61,6 +69,24 @@ func (b *ServiceVIPStatusApplyConfiguration) WithBackends(values ...*VIPBackendA
 // If called multiple times, the Phase field is set to the value of the last call.
 func (b *ServiceVIPStatusApplyConfiguration) WithPhase(value sdnv1alpha1.ServiceVIPPhase) *ServiceVIPStatusApplyConfiguration {
 	b.Phase = &value
+	return b
+}
+
+// WithBackendNetwork sets the BackendNetwork field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the BackendNetwork field is set to the value of the last call.
+func (b *ServiceVIPStatusApplyConfiguration) WithBackendNetwork(value string) *ServiceVIPStatusApplyConfiguration {
+	b.BackendNetwork = &value
+	return b
+}
+
+// WithGroups adds the given value to the Groups field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the Groups field.
+func (b *ServiceVIPStatusApplyConfiguration) WithGroups(values ...int32) *ServiceVIPStatusApplyConfiguration {
+	for i := range values {
+		b.Groups = append(b.Groups, values[i])
+	}
 	return b
 }
 

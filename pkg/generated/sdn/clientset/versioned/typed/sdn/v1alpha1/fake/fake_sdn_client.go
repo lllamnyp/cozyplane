@@ -64,6 +64,10 @@ func (c *FakeSdnV1alpha1) ServiceVIPs() v1alpha1.ServiceVIPInterface {
 	return newFakeServiceVIPs(c)
 }
 
+func (c *FakeSdnV1alpha1) ServiceVIPClaims(namespace string) v1alpha1.ServiceVIPClaimInterface {
+	return newFakeServiceVIPClaims(c, namespace)
+}
+
 func (c *FakeSdnV1alpha1) VPCs(namespace string) v1alpha1.VPCInterface {
 	return newFakeVPCs(c, namespace)
 }

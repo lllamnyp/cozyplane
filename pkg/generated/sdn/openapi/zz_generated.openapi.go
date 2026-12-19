@@ -81,6 +81,10 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.SecurityGroupStatus":     schema_cozyplane_api_sdn_v1alpha1_SecurityGroupStatus(ref),
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ServiceRef":              schema_cozyplane_api_sdn_v1alpha1_ServiceRef(ref),
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ServiceVIP":              schema_cozyplane_api_sdn_v1alpha1_ServiceVIP(ref),
+		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ServiceVIPClaim":         schema_cozyplane_api_sdn_v1alpha1_ServiceVIPClaim(ref),
+		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ServiceVIPClaimList":     schema_cozyplane_api_sdn_v1alpha1_ServiceVIPClaimList(ref),
+		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ServiceVIPClaimSpec":     schema_cozyplane_api_sdn_v1alpha1_ServiceVIPClaimSpec(ref),
+		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ServiceVIPClaimStatus":   schema_cozyplane_api_sdn_v1alpha1_ServiceVIPClaimStatus(ref),
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ServiceVIPList":          schema_cozyplane_api_sdn_v1alpha1_ServiceVIPList(ref),
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ServiceVIPSpec":          schema_cozyplane_api_sdn_v1alpha1_ServiceVIPSpec(ref),
 		"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ServiceVIPStatus":        schema_cozyplane_api_sdn_v1alpha1_ServiceVIPStatus(ref),
@@ -2280,6 +2284,184 @@ func schema_cozyplane_api_sdn_v1alpha1_ServiceVIP(ref common.ReferenceCallback) 
 	}
 }
 
+func schema_cozyplane_api_sdn_v1alpha1_ServiceVIPClaim(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ServiceVIPClaim attaches a Service of its namespace to a VPC, the same attachment the sdn.cozystack.io/vpc annotation makes, for a Service whose author is not the one attaching it (docs/service-publish.md).",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(v1.ObjectMeta{}.OpenAPIModelName()),
+						},
+					},
+					"spec": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ServiceVIPClaimSpec"),
+						},
+					},
+					"status": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ServiceVIPClaimStatus"),
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ServiceVIPClaimSpec", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ServiceVIPClaimStatus", v1.ObjectMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_cozyplane_api_sdn_v1alpha1_ServiceVIPClaimList(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ServiceVIPClaimList is a list of ServiceVIPClaim objects.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(v1.ListMeta{}.OpenAPIModelName()),
+						},
+					},
+					"items": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: map[string]interface{}{},
+										Ref:     ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ServiceVIPClaim"),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"items"},
+			},
+		},
+		Dependencies: []string{
+			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.ServiceVIPClaim", v1.ListMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_cozyplane_api_sdn_v1alpha1_ServiceVIPClaimSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ServiceVIPClaimSpec names a Service of the claim's namespace and the VPC to attach it to.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"vpcRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "VPCRef is the VPC the Service is attached to; an empty namespace means the claim's namespace.",
+							Default:     map[string]interface{}{},
+							Ref:         ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.VPCRef"),
+						},
+					},
+					"serviceName": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ServiceName is a Service in the claim's namespace.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"vpcRef", "serviceName"},
+			},
+		},
+		Dependencies: []string{
+			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.VPCRef"},
+	}
+}
+
+func schema_cozyplane_api_sdn_v1alpha1_ServiceVIPClaimStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ServiceVIPClaimStatus reports the attachment.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"ip": {
+						SchemaProps: spec.SchemaProps{
+							Description: "IP is the VIP the Service answers on inside the VPC.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"backendNetwork": {
+						SchemaProps: spec.SchemaProps{
+							Description: "BackendNetwork is the network of the VIP's backends: VPC or Default.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"conditions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"type",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Conditions represent the latest available observations.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: map[string]interface{}{},
+										Ref:     ref(v1.Condition{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v1.Condition{}.OpenAPIModelName()},
+	}
+}
+
 func schema_cozyplane_api_sdn_v1alpha1_ServiceVIPList(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -2416,6 +2598,33 @@ func schema_cozyplane_api_sdn_v1alpha1_ServiceVIPStatus(ref common.ReferenceCall
 							Format:      "",
 						},
 					},
+					"backendNetwork": {
+						SchemaProps: spec.SchemaProps{
+							Description: "BackendNetwork is the network of the backends: VPC (Ports of the VIP's VPC, the default when empty) or Default (default-network pods, whose fabric IPs status.backends carries).",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"groups": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Groups are the SecurityGroup ids of the VIP's VPC the VIP is a member of, set for a Default-network VIP: the groups whose podSelector matches every backend pod. The agent writes them as the VIP's sg_members row.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: 0,
+										Type:    []string{"integer"},
+										Format:  "int32",
+									},
+								},
+							},
+						},
+					},
 					"conditions": {
 						VendorExtensible: spec.VendorExtensible{
 							Extensions: spec.Extensions{
@@ -2455,7 +2664,7 @@ func schema_cozyplane_api_sdn_v1alpha1_VIPBackend(ref common.ReferenceCallback) 
 				Properties: map[string]spec.Schema{
 					"ip": {
 						SchemaProps: spec.SchemaProps{
-							Description: "IP is the backend's VPC IP (never the fabric IP).",
+							Description: "IP is the backend's VPC IP, or its fabric IP when the VIP's backendNetwork is Default.",
 							Default:     "",
 							Type:        []string{"string"},
 							Format:      "",
