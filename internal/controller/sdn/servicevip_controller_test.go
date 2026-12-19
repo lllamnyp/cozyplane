@@ -83,7 +83,7 @@ func svcClient(t *testing.T, objs ...client.Object) client.Client {
 	return fake.NewClientBuilder().
 		WithScheme(svcScheme(t)).
 		WithObjects(objs...).
-		WithStatusSubresource(&sdnv1alpha1.ServiceVIP{}).
+		WithStatusSubresource(&sdnv1alpha1.ServiceVIP{}, &sdnv1alpha1.ServiceVIPClaim{}).
 		Build()
 }
 

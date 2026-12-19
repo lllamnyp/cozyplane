@@ -84,6 +84,14 @@ rules:
   - apiGroups: ["sdn.cozystack.io"]
     resources: ["servicevips/status"]
     verbs: ["get", "update", "patch"]
+  # ServiceVIPClaims: a tenant's request to publish a Service of its namespace
+  # into a VPC (service-publish.md); the controller reports the VIP in status.
+  - apiGroups: ["sdn.cozystack.io"]
+    resources: ["servicevipclaims"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["sdn.cozystack.io"]
+    resources: ["servicevipclaims/status"]
+    verbs: ["get", "update", "patch"]
   # Services: read for ServiceVIP backend resolution; write for the FloatingIP's
   # owned LoadBalancer Service (its allocation+attraction vehicle, external-addresses.md).
   - apiGroups: [""]

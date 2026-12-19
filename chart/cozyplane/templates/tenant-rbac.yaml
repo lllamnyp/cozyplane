@@ -24,6 +24,7 @@ rules:
       - securitygroups
       - floatingips
       - portclaims
+      - servicevipclaims
       - natgateways
       - routetables
       - routes
@@ -36,6 +37,7 @@ rules:
       - securitygroups/status
       - floatingips/status
       - portclaims/status
+      - servicevipclaims/status
       - natgateways/status
       - routetables/status
       - routes/status
@@ -70,6 +72,7 @@ rules:
       - securitygroups
       - floatingips
       - portclaims
+      - servicevipclaims
       - natgateways
       - routetables
       - routes

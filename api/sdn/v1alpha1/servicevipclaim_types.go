@@ -30,6 +30,11 @@ const (
 	ServiceVIPClaimConditionBackendsResolved = "BackendsResolved"
 )
 
+// ServiceVIPConditionMixedBackends is True when a Service has endpoints both
+// in the VIP's VPC and on the default network: the VPC ones are served and
+// the default-network ones are dropped.
+const ServiceVIPConditionMixedBackends = "MixedBackends"
+
 // Backend networks of a ServiceVIP (status.backendNetwork).
 const (
 	// VIPBackendNetworkVPC: the backends are Ports of the VIP's own VPC and

@@ -27,12 +27,15 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
@@ -42,8 +45,11 @@ import (
 // Service (docs/services-in-vpc.md increment 2): the Service carries the
 // sdn.cozystack.io/vpc annotation (the pod->Port idiom), authorization is the
 // VPCBinding in the Service's namespace (the same gate pods use), and the VIP
-// is allocated from the VPC's own address space. Backends are the ready
-// endpoints resolved through their Ports to VPC IPs — never fabric addresses.
+// is allocated from the VPC's own address space. A ServiceVIPClaim in the
+// Service's namespace attaches it the same way (docs/service-publish.md).
+// Backends are the ready endpoints resolved through their Ports to VPC IPs,
+// or, for a Service whose pods are all on the default network, those pods'
+// fabric addresses.
 type ServiceVIPReconciler struct {
 	client.Client
 
@@ -58,6 +64,10 @@ type ServiceVIPReconciler struct {
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sdn.cozystack.io,resources=servicevips,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups=sdn.cozystack.io,resources=servicevips/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sdn.cozystack.io,resources=servicevipclaims,verbs=get;list;watch
+// +kubebuilder:rbac:groups=sdn.cozystack.io,resources=servicevipclaims/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sdn.cozystack.io,resources=securitygroups,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 
 func (r *ServiceVIPReconciler) reader() client.Reader {
 	if r.Reader != nil {
@@ -66,102 +76,199 @@ func (r *ServiceVIPReconciler) reader() client.Reader {
 	return r.Client
 }
 
+// attachment is one VPC a Service is attached to: by its own annotation, by
+// ServiceVIPClaims in its namespace, or both.
+type attachment struct {
+	vpcNS, vpcName string
+	annotated      bool
+	claims         []*sdnv1alpha1.ServiceVIPClaim
+}
+
+// attachmentsOf collects the VPCs the Service is attached to, keyed by VPC.
+func (r *ServiceVIPReconciler) attachmentsOf(ctx context.Context, svcNS, svcName string, svc *corev1.Service) ([]*attachment, error) {
+	byVPC := map[string]*attachment{}
+	var out []*attachment
+	at := func(ns, name string) *attachment {
+		k := vpcKey(ns, name)
+		if a := byVPC[k]; a != nil {
+			return a
+		}
+		a := &attachment{vpcNS: ns, vpcName: name}
+		byVPC[k] = a
+		out = append(out, a)
+		return a
+	}
+	if svc != nil {
+		if ns, name, ok := serviceVPCRef(svc); ok {
+			at(ns, name).annotated = true
+		}
+	}
+	claims := &sdnv1alpha1.ServiceVIPClaimList{}
+	if err := r.List(ctx, claims, client.InNamespace(svcNS)); err != nil {
+		return nil, err
+	}
+	for i := range claims.Items {
+		c := &claims.Items[i]
+		if c.Spec.ServiceName != svcName || c.DeletionTimestamp != nil {
+			continue
+		}
+		ns := c.Spec.VPCRef.Namespace
+		if ns == "" {
+			ns = c.Namespace
+		}
+		a := at(ns, c.Spec.VPCRef.Name)
+		a.claims = append(a.claims, c)
+	}
+	return out, nil
+}
+
 // Reconcile is keyed on the Service (namespace/name).
 func (r *ServiceVIPReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
-
 	svc := &corev1.Service{}
 	err := r.Get(ctx, req.NamespacedName, svc)
 	if apierrors.IsNotFound(err) {
-		return ctrl.Result{}, r.reapVIPs(ctx, req.Namespace, req.Name, "")
+		svc = nil
+	} else if err != nil {
+		return ctrl.Result{}, err
 	}
+
+	atts, err := r.attachmentsOf(ctx, req.Namespace, req.Name, svc)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	vpcNS, vpcName, attached := serviceVPCRef(svc)
-	if svc.DeletionTimestamp != nil {
-		return ctrl.Result{}, r.reapVIPs(ctx, svc.Namespace, svc.Name, "")
+	// No Service, a deleting one, or a headless one: no VIP anywhere.
+	if svc == nil || svc.DeletionTimestamp != nil || svc.Spec.ClusterIP == corev1.ClusterIPNone {
+		reason, msg := "ServiceNotFound", "the Service does not exist"
+		if svc != nil && svc.Spec.ClusterIP == corev1.ClusterIPNone {
+			reason, msg = "Headless", "a headless Service has no VIP"
+		}
+		for _, a := range atts {
+			if err := r.reportClaims(ctx, a, nil, reason, msg); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		if err := r.reapVIPs(ctx, req.Namespace, req.Name, nil); err != nil {
+			return ctrl.Result{}, err
+		}
+		if svc != nil && svc.DeletionTimestamp == nil {
+			return ctrl.Result{}, r.reportVIP(ctx, svc, "")
+		}
+		return ctrl.Result{}, nil
 	}
-	if !attached || svc.Spec.ClusterIP == corev1.ClusterIPNone {
-		// Not attached, or headless: no VIP.
-		return ctrl.Result{}, r.detach(ctx, svc)
+
+	keep := map[string]bool{}
+	annoIP := ""
+	var result ctrl.Result
+	for _, a := range atts {
+		svip, res, err := r.reconcileAttachment(ctx, svc, a)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if res.Requeue {
+			result.Requeue = true
+		}
+		if svip == nil {
+			continue
+		}
+		keep[vpcKey(a.vpcNS, a.vpcName)] = true
+		if a.annotated {
+			annoIP = svip.Spec.IP
+		}
 	}
+	// A detached VPC (annotation retargeted, claim deleted, binding gone)
+	// loses its VIP; the kept ones were (re)allocated above.
+	if err := r.reapVIPs(ctx, svc.Namespace, svc.Name, keep); err != nil {
+		return ctrl.Result{}, err
+	}
+	return result, r.reportVIP(ctx, svc, annoIP)
+}
+
+// reconcileAttachment brings the Service's VIP in one VPC up to date and
+// reports it on the attaching claims. A nil VIP means the Service is not
+// (yet) attached there.
+func (r *ServiceVIPReconciler) reconcileAttachment(ctx context.Context, svc *corev1.Service, a *attachment) (*sdnv1alpha1.ServiceVIP, ctrl.Result, error) {
+	logger := log.FromContext(ctx)
 
 	// Authorization: the same gate pods pass at CNI ADD — a VPCBinding in the
 	// consumer namespace referencing the VPC. No binding, no attachment.
-	if !r.bindingExists(ctx, svc.Namespace, vpcNS, vpcName) {
-		logger.Info("service annotated into a VPC without a VPCBinding; ignoring", "service", req.NamespacedName, "vpc", vpcNS+"/"+vpcName)
-		return ctrl.Result{}, r.detach(ctx, svc)
+	if !r.bindingExists(ctx, svc.Namespace, a.vpcNS, a.vpcName) {
+		logger.Info("service attached to a VPC without a VPCBinding; ignoring", "service", client.ObjectKeyFromObject(svc), "vpc", vpcKey(a.vpcNS, a.vpcName))
+		return nil, ctrl.Result{}, r.reportClaims(ctx, a, nil, "NoBinding", "no VPCBinding in this namespace references the VPC")
 	}
 
 	vpc := &sdnv1alpha1.VPC{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: vpcNS, Name: vpcName}, vpc); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+	if err := r.Get(ctx, types.NamespacedName{Namespace: a.vpcNS, Name: a.vpcName}, vpc); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, ctrl.Result{}, r.reportClaims(ctx, a, nil, "VPCNotFound", "the VPC does not exist")
+		}
+		return nil, ctrl.Result{}, err
 	}
 	if vpc.Status.VNI == 0 || len(vpc.Spec.CIDRs) == 0 {
-		return ctrl.Result{Requeue: true}, nil
-	}
-
-	// A VPC re-attachment (annotation now names a different VPC) reaps the old
-	// VIP; the new one is allocated below.
-	if err := r.reapVIPs(ctx, svc.Namespace, svc.Name, vpcKey(vpcNS, vpcName)); err != nil {
-		return ctrl.Result{}, err
+		return nil, ctrl.Result{Requeue: true}, nil
 	}
 
 	svip, err := r.ensureVIP(ctx, svc, vpc)
 	if err != nil {
-		return ctrl.Result{}, err
+		return nil, ctrl.Result{}, err
 	}
 	if svip == nil {
-		return ctrl.Result{Requeue: true}, r.reportVIP(ctx, svc, "")
+		return nil, ctrl.Result{Requeue: true}, nil
 	}
 
 	// Port always wins an IP conflict: a Port's address is pinned workload
 	// identity; the VIP is the movable kind (nothing addresses it except
 	// through a DNS answer we control). Live read — repair must not lag.
 	if taken, err := r.ipHeldByPort(ctx, vpc, svip.Spec.IP); err != nil {
-		return ctrl.Result{}, err
+		return nil, ctrl.Result{}, err
 	} else if taken {
 		logger.Info("ServiceVIP yields its address to a Port", "vip", svip.Name, "ip", svip.Spec.IP)
 		if err := r.Delete(ctx, svip); err != nil && !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, err
+			return nil, ctrl.Result{}, err
 		}
-		return ctrl.Result{Requeue: true}, r.reportVIP(ctx, svc, "")
-	}
-	if err := r.reportVIP(ctx, svc, svip.Spec.IP); err != nil {
-		return ctrl.Result{}, err
+		return nil, ctrl.Result{Requeue: true}, nil
 	}
 
-	backends, err := r.resolveBackends(ctx, svc, vpc)
+	res, err := r.resolveBackends(ctx, svc, vpc)
 	if err != nil {
-		return ctrl.Result{}, err
+		return nil, ctrl.Result{}, err
+	}
+	var groups []int32
+	if res.network == sdnv1alpha1.VIPBackendNetworkDefault {
+		if groups, err = r.vipGroups(ctx, vpc, res.pods); err != nil {
+			return nil, ctrl.Result{}, err
+		}
 	}
 
 	phase := sdnv1alpha1.ServiceVIPPhasePending
-	if len(backends) > 0 {
+	if len(res.backends) > 0 {
 		phase = sdnv1alpha1.ServiceVIPPhaseReady
 	}
-	if !slices.EqualFunc(svip.Status.Backends, backends, backendEqual) || svip.Status.Phase != phase {
-		svip.Status.Backends = backends
+	conds := slices.Clone(svip.Status.Conditions)
+	if res.dropped > 0 {
+		setCond(&conds, sdnv1alpha1.ServiceVIPConditionMixedBackends, true, "DefaultNetworkDropped",
+			fmt.Sprintf("%d default-network endpoints dropped: the Service also has backends in the VPC", res.dropped))
+	} else {
+		setCond(&conds, sdnv1alpha1.ServiceVIPConditionMixedBackends, false, "OneNetwork", "every backend is on one network")
+	}
+	if !slices.EqualFunc(svip.Status.Backends, res.backends, backendEqual) || svip.Status.Phase != phase ||
+		svip.Status.BackendNetwork != res.network || !slices.Equal(svip.Status.Groups, groups) ||
+		!conditionsEqual(svip.Status.Conditions, conds) {
+		svip.Status.Backends = res.backends
 		svip.Status.Phase = phase
+		svip.Status.BackendNetwork = res.network
+		svip.Status.Groups = groups
+		svip.Status.Conditions = conds
 		if err := r.Status().Update(ctx, svip); err != nil {
 			if apierrors.IsConflict(err) {
-				return ctrl.Result{Requeue: true}, nil
+				return svip, ctrl.Result{Requeue: true}, nil
 			}
-			return ctrl.Result{}, fmt.Errorf("update ServiceVIP status: %w", err)
+			return nil, ctrl.Result{}, fmt.Errorf("update ServiceVIP status: %w", err)
 		}
-		logger.Info("ServiceVIP reconciled", "vip", svip.Name, "ip", svip.Spec.IP, "backends", len(backends), "phase", phase)
+		logger.Info("ServiceVIP reconciled", "vip", svip.Name, "ip", svip.Spec.IP, "backends", len(res.backends),
+			"network", res.network, "groups", groups, "phase", phase)
 	}
-	return ctrl.Result{}, nil
-}
-
-// detach reaps the Service's VIPs and removes its vpc-ip annotation.
-func (r *ServiceVIPReconciler) detach(ctx context.Context, svc *corev1.Service) error {
-	if err := r.reapVIPs(ctx, svc.Namespace, svc.Name, ""); err != nil {
-		return err
-	}
-	return r.reportVIP(ctx, svc, "")
+	return svip, ctrl.Result{}, r.reportClaims(ctx, a, svip, "", "")
 }
 
 // reportVIP sets the Service's vpc-ip annotation to ip, or removes it if ip is empty.
@@ -219,8 +326,8 @@ func (r *ServiceVIPReconciler) bindingExists(ctx context.Context, consumerNS, vp
 }
 
 // reapVIPs deletes every ServiceVIP labelled for the service, except ones
-// belonging to keepVPC ("" reaps all).
-func (r *ServiceVIPReconciler) reapVIPs(ctx context.Context, svcNS, svcName, keepVPC string) error {
+// belonging to a VPC in keep (nil reaps all).
+func (r *ServiceVIPReconciler) reapVIPs(ctx context.Context, svcNS, svcName string, keep map[string]bool) error {
 	vips := &sdnv1alpha1.ServiceVIPList{}
 	if err := r.List(ctx, vips, client.MatchingLabels{
 		sdnv1alpha1.LabelServiceNamespace: svcNS,
@@ -230,7 +337,7 @@ func (r *ServiceVIPReconciler) reapVIPs(ctx context.Context, svcNS, svcName, kee
 	}
 	for i := range vips.Items {
 		v := &vips.Items[i]
-		if keepVPC != "" && vpcKey(v.Spec.VPCRef.Namespace, v.Spec.VPCRef.Name) == keepVPC {
+		if keep[vpcKey(v.Spec.VPCRef.Namespace, v.Spec.VPCRef.Name)] {
 			continue
 		}
 		if err := r.Delete(ctx, v); err != nil && !apierrors.IsNotFound(err) {
@@ -389,32 +496,53 @@ func (r *ServiceVIPReconciler) ipHeldByPort(ctx context.Context, vpc *sdnv1alpha
 	return false, nil
 }
 
-// resolveBackends maps the service's ready endpoints to backend VPC IPs with
-// per-port targets: EndpointSlice endpoint -> its Pod's Port (same VPC) ->
-// Port.Spec.IP. Fabric addresses never appear.
-func (r *ServiceVIPReconciler) resolveBackends(ctx context.Context, svc *corev1.Service, vpc *sdnv1alpha1.VPC) ([]sdnv1alpha1.VIPBackend, error) {
+// resolvedBackends is the outcome of resolveBackends.
+type resolvedBackends struct {
+	// network is VPC or Default: the network every backend is on.
+	network string
+	// backends are the ready endpoints with per-port targets.
+	backends []sdnv1alpha1.VIPBackend
+	// pods are the backend pods (namespace/name), Default network only.
+	pods []types.NamespacedName
+	// dropped counts default-network endpoints left out because the Service
+	// also has backends in the VPC.
+	dropped int
+}
+
+// resolveBackends maps the service's ready endpoints to backends with
+// per-port targets. An endpoint whose pod has a Port in this VPC resolves to
+// the Port's VPC IP (the VPC network). An endpoint whose pod has no Port in
+// any VPC is a default-network pod and resolves to its own (fabric) address
+// (docs/service-publish.md). A pod with a Port in another VPC is never a
+// backend: publishing must not open a path into a VPC this namespace has no
+// binding for. A VIP is on one network; VPC backends win when both exist.
+func (r *ServiceVIPReconciler) resolveBackends(ctx context.Context, svc *corev1.Service, vpc *sdnv1alpha1.VPC) (resolvedBackends, error) {
 	slicesList := &discoveryv1.EndpointSliceList{}
 	if err := r.List(ctx, slicesList, client.InNamespace(svc.Namespace), client.MatchingLabels{
 		discoveryv1.LabelServiceName: svc.Name,
 	}); err != nil {
-		return nil, err
+		return resolvedBackends{}, err
 	}
 	ports := &sdnv1alpha1.PortList{}
-	if err := r.List(ctx, ports, client.MatchingLabels{
-		sdnv1alpha1.LabelVPC:          vpc.Name,
-		sdnv1alpha1.LabelVPCNamespace: vpc.Namespace,
-	}); err != nil {
-		return nil, err
+	if err := r.List(ctx, ports); err != nil {
+		return resolvedBackends{}, err
 	}
-	portByPod := map[string]*sdnv1alpha1.Port{}
+	portByPod := map[string]*sdnv1alpha1.Port{} // a Port of this VPC
+	inAnyVPC := map[string]bool{}               // a pod with a Port anywhere
 	for i := range ports.Items {
 		p := &ports.Items[i]
-		if p.Spec.PodName != "" {
-			portByPod[p.Spec.PodNamespace+"/"+p.Spec.PodName] = p
+		if p.Spec.PodName == "" {
+			continue
+		}
+		key := p.Spec.PodNamespace + "/" + p.Spec.PodName
+		inAnyVPC[key] = true
+		if p.Spec.VPCRef.Namespace == vpc.Namespace && p.Spec.VPCRef.Name == vpc.Name {
+			portByPod[key] = p
 		}
 	}
 
-	var out []sdnv1alpha1.VIPBackend
+	var vpcOut, defOut []sdnv1alpha1.VIPBackend
+	var defPods []types.NamespacedName
 	seen := map[string]bool{}
 	for _, slice := range slicesList.Items {
 		// The slice's ports carry the resolved numeric target for each named
@@ -430,6 +558,12 @@ func (r *ServiceVIPReconciler) resolveBackends(ctx context.Context, svc *corev1.
 			}
 			target[name] = *sp.Port
 		}
+		var bps []sdnv1alpha1.VIPBackendPort
+		for _, vp := range vipPorts(svc) {
+			if t, ok := target[vp.Name]; ok {
+				bps = append(bps, sdnv1alpha1.VIPBackendPort{Protocol: vp.Protocol, Port: vp.Port, TargetPort: t})
+			}
+		}
 		for _, ep := range slice.Endpoints {
 			ready := ep.Conditions.Ready == nil || *ep.Conditions.Ready
 			if !ready && !svc.Spec.PublishNotReadyAddresses {
@@ -438,24 +572,128 @@ func (r *ServiceVIPReconciler) resolveBackends(ctx context.Context, svc *corev1.
 			if ep.TargetRef == nil || ep.TargetRef.Kind != "Pod" {
 				continue
 			}
-			port := portByPod[ep.TargetRef.Namespace+"/"+ep.TargetRef.Name]
-			if port == nil || port.Spec.IP == "" || seen[port.Spec.IP] {
-				continue // not a Port of this VPC: structurally not a backend
-			}
-			seen[port.Spec.IP] = true
-			var bps []sdnv1alpha1.VIPBackendPort
-			for _, vp := range vipPorts(svc) {
-				t, ok := target[vp.Name]
-				if !ok {
+			key := ep.TargetRef.Namespace + "/" + ep.TargetRef.Name
+			if port := portByPod[key]; port != nil {
+				if port.Spec.IP == "" || seen[port.Spec.IP] {
 					continue
 				}
-				bps = append(bps, sdnv1alpha1.VIPBackendPort{Protocol: vp.Protocol, Port: vp.Port, TargetPort: t})
+				seen[port.Spec.IP] = true
+				vpcOut = append(vpcOut, sdnv1alpha1.VIPBackend{IP: port.Spec.IP, Ports: slices.Clone(bps)})
+				continue
 			}
-			out = append(out, sdnv1alpha1.VIPBackend{IP: port.Spec.IP, Ports: bps})
+			if inAnyVPC[key] {
+				continue // a Port of another VPC: structurally not a backend
+			}
+			// A default-network pod: its endpoint address is its fabric IP.
+			// Fabric IPs are v4; a v6 slice never yields a published backend.
+			if slice.AddressType != discoveryv1.AddressTypeIPv4 || len(ep.Addresses) == 0 {
+				continue
+			}
+			addr := ep.Addresses[0]
+			if seen[addr] {
+				continue
+			}
+			seen[addr] = true
+			defOut = append(defOut, sdnv1alpha1.VIPBackend{IP: addr, Ports: slices.Clone(bps)})
+			defPods = append(defPods, types.NamespacedName{Namespace: ep.TargetRef.Namespace, Name: ep.TargetRef.Name})
 		}
 	}
-	slices.SortFunc(out, func(a, b sdnv1alpha1.VIPBackend) int { return strings.Compare(a.IP, b.IP) })
-	return out, nil
+	byIP := func(a, b sdnv1alpha1.VIPBackend) int { return strings.Compare(a.IP, b.IP) }
+	if len(vpcOut) > 0 || len(defOut) == 0 {
+		slices.SortFunc(vpcOut, byIP)
+		return resolvedBackends{network: sdnv1alpha1.VIPBackendNetworkVPC, backends: vpcOut, dropped: len(defOut)}, nil
+	}
+	if !vipHasV4(vpc) {
+		return resolvedBackends{network: sdnv1alpha1.VIPBackendNetworkDefault}, nil
+	}
+	slices.SortFunc(defOut, byIP)
+	return resolvedBackends{network: sdnv1alpha1.VIPBackendNetworkDefault, backends: defOut, pods: defPods}, nil
+}
+
+// vipHasV4 reports whether the VIP, allocated from the VPC's first CIDR, is
+// v4: a published VIP needs the client's v4 fabric handle.
+func vipHasV4(vpc *sdnv1alpha1.VPC) bool {
+	ip, _, err := net.ParseCIDR(vpc.Spec.CIDRs[0])
+	return err == nil && ip.To4() != nil
+}
+
+// vipGroups returns the SecurityGroup ids of the VPC whose podSelector matches
+// every backend pod — the same rule a Port's membership follows, taken over
+// all backends so that a backend a group does not cover cannot widen what the
+// group admits. No backends, no groups.
+func (r *ServiceVIPReconciler) vipGroups(ctx context.Context, vpc *sdnv1alpha1.VPC, pods []types.NamespacedName) ([]int32, error) {
+	if len(pods) == 0 {
+		return nil, nil
+	}
+	var podLabels []labels.Set
+	for _, k := range pods {
+		pod := &corev1.Pod{}
+		if err := r.Get(ctx, k, pod); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, nil // the endpoint is ahead of the cache; the slice watch re-runs us
+			}
+			return nil, err
+		}
+		podLabels = append(podLabels, labels.Set(pod.Labels))
+	}
+	sgs := &sdnv1alpha1.SecurityGroupList{}
+	if err := r.List(ctx, sgs, client.InNamespace(vpc.Namespace)); err != nil {
+		return nil, err
+	}
+	var ids []int32
+	for i := range sgs.Items {
+		sg := &sgs.Items[i]
+		if sg.Spec.VPCRef.Name != vpc.Name || sg.Status.ID == 0 {
+			continue
+		}
+		sel, err := metav1.LabelSelectorAsSelector(&sg.Spec.PodSelector)
+		if err != nil {
+			continue
+		}
+		all := true
+		for _, l := range podLabels {
+			if !sel.Matches(l) {
+				all = false
+				break
+			}
+		}
+		if all {
+			ids = append(ids, sg.Status.ID)
+		}
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
+// reportClaims writes the attachment's outcome on every claim that asked for
+// it: the VIP and its network when attached, else the reason it is not.
+func (r *ServiceVIPReconciler) reportClaims(ctx context.Context, a *attachment, svip *sdnv1alpha1.ServiceVIP, reason, msg string) error {
+	for _, c := range a.claims {
+		st := sdnv1alpha1.ServiceVIPClaimStatus{Conditions: slices.Clone(c.Status.Conditions)}
+		if svip != nil {
+			st.IP = svip.Spec.IP
+			st.BackendNetwork = svip.Status.BackendNetwork
+			setCond(&st.Conditions, sdnv1alpha1.ServiceVIPClaimConditionAttached, true, "Attached", "ServiceVIP "+svip.Name)
+			if n := len(svip.Status.Backends); n > 0 {
+				setCond(&st.Conditions, sdnv1alpha1.ServiceVIPClaimConditionBackendsResolved, true, "Resolved",
+					fmt.Sprintf("%d backends on the %s network", n, svip.Status.BackendNetwork))
+			} else {
+				setCond(&st.Conditions, sdnv1alpha1.ServiceVIPClaimConditionBackendsResolved, false, "NoBackends",
+					"no ready endpoint is a Port of this VPC or a default-network pod")
+			}
+		} else {
+			setCond(&st.Conditions, sdnv1alpha1.ServiceVIPClaimConditionAttached, false, reason, msg)
+			setCond(&st.Conditions, sdnv1alpha1.ServiceVIPClaimConditionBackendsResolved, false, reason, msg)
+		}
+		if st.IP == c.Status.IP && st.BackendNetwork == c.Status.BackendNetwork && conditionsEqual(st.Conditions, c.Status.Conditions) {
+			continue
+		}
+		c.Status = st
+		if err := r.Status().Update(ctx, c); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+			return fmt.Errorf("update ServiceVIPClaim status: %w", err)
+		}
+	}
+	return nil
 }
 
 // SetupWithManager wires the reconciler: Services are the primary;
@@ -502,8 +740,49 @@ func (r *ServiceVIPReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			}
 			return reqs
 		})).
+		Watches(&sdnv1alpha1.ServiceVIPClaim{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []ctrl.Request {
+			c, ok := obj.(*sdnv1alpha1.ServiceVIPClaim)
+			if !ok {
+				return nil
+			}
+			return toService(c.Namespace, c.Spec.ServiceName)
+		})).
+		// A published VIP's groups follow SecurityGroup selectors and its
+		// backend pods' labels, as a Port's membership does.
+		Watches(&sdnv1alpha1.SecurityGroup{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []ctrl.Request {
+			sg, ok := obj.(*sdnv1alpha1.SecurityGroup)
+			if !ok {
+				return nil
+			}
+			return r.publishedServices(ctx, client.MatchingLabels{
+				sdnv1alpha1.LabelVPC:          sg.Spec.VPCRef.Name,
+				sdnv1alpha1.LabelVPCNamespace: sg.Namespace,
+			})
+		})).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []ctrl.Request {
+			return r.publishedServices(ctx, client.MatchingLabels{sdnv1alpha1.LabelServiceNamespace: obj.GetNamespace()})
+		}), builder.WithPredicates(predicate.LabelChangedPredicate{})).
 		Named("servicevip").
 		Complete(r)
+}
+
+// publishedServices enqueues the Services of the default-network ServiceVIPs
+// matching opts.
+func (r *ServiceVIPReconciler) publishedServices(ctx context.Context, opts ...client.ListOption) []ctrl.Request {
+	vips := &sdnv1alpha1.ServiceVIPList{}
+	if err := r.List(ctx, vips, opts...); err != nil {
+		return nil
+	}
+	var out []ctrl.Request
+	for i := range vips.Items {
+		v := &vips.Items[i]
+		if v.Status.BackendNetwork != sdnv1alpha1.VIPBackendNetworkDefault {
+			continue
+		}
+		out = append(out, ctrl.Request{NamespacedName: types.NamespacedName{
+			Namespace: v.Labels[sdnv1alpha1.LabelServiceNamespace], Name: v.Labels[sdnv1alpha1.LabelServiceName]}})
+	}
+	return out
 }
 
 // mapBinding enqueues the Services in the binding's namespace that name its VPC.
@@ -520,16 +799,29 @@ func (r *ServiceVIPReconciler) mapVPC(ctx context.Context, obj client.Object) []
 	return r.servicesNaming(ctx, obj.GetNamespace(), obj.GetName())
 }
 
-// servicesNaming lists the Services whose vpc annotation names vpcNS/vpcName.
+// servicesNaming lists the Services attached to vpcNS/vpcName: by their vpc
+// annotation, or by a ServiceVIPClaim naming them.
 func (r *ServiceVIPReconciler) servicesNaming(ctx context.Context, vpcNS, vpcName string, opts ...client.ListOption) []ctrl.Request {
-	svcs := &corev1.ServiceList{}
-	if err := r.List(ctx, svcs, opts...); err != nil {
-		return nil
-	}
 	var out []ctrl.Request
-	for i := range svcs.Items {
-		if ns, name, ok := serviceVPCRef(&svcs.Items[i]); ok && ns == vpcNS && name == vpcName {
-			out = append(out, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&svcs.Items[i])})
+	svcs := &corev1.ServiceList{}
+	if err := r.List(ctx, svcs, opts...); err == nil {
+		for i := range svcs.Items {
+			if ns, name, ok := serviceVPCRef(&svcs.Items[i]); ok && ns == vpcNS && name == vpcName {
+				out = append(out, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&svcs.Items[i])})
+			}
+		}
+	}
+	claims := &sdnv1alpha1.ServiceVIPClaimList{}
+	if err := r.List(ctx, claims, opts...); err == nil {
+		for i := range claims.Items {
+			c := &claims.Items[i]
+			ns := c.Spec.VPCRef.Namespace
+			if ns == "" {
+				ns = c.Namespace
+			}
+			if ns == vpcNS && c.Spec.VPCRef.Name == vpcName {
+				out = append(out, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: c.Namespace, Name: c.Spec.ServiceName}})
+			}
 		}
 	}
 	return out
