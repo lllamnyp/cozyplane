@@ -62,8 +62,8 @@ with no secondary interface gets no such annotation.
 - One address from the VPC, as a host route (`/32` or `/128`), and one route:
   the VPC's first CIDR, on-link through the same link-local hop `eth0` uses
   (`169.254.1.1` or `fe80::1`). The host veth answers ARP/NDP for it.
-- Its own `Port`, labelled `sdn.cozystack.io/pod-interface: <name>`. The primary
-  interface's Port has no such label.
+- Its own `Port`, labelled `sdn.cozystack.io/pod-interface: <name>`. The Port of
+  the primary interface's first address has no such label.
 - The VPC's default RouteTable. `sdn.cozystack.io/route-table` applies to the
   primary interface only.
 
@@ -131,6 +131,54 @@ staged without local delivery, the agent listens on its host veth for the
 guest's announcement, and the claim's Port is re-pointed to the target node.
 Each interface cuts over on its own announcement.
 
+## Secondary addresses
+
+An interface can carry further addresses from its VPC. A secondary address is a
+`PortClaim` whose `spec.parentRef` names the PortClaim of the interface it
+belongs to:
+
+```yaml
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: vm1, namespace: team-a}      # an interface: MAC and first address
+spec: {vpcRef: {name: vpc-a}}
+---
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: vm1-b, namespace: team-a}    # a second address on that interface
+spec: {vpcRef: {name: vpc-a}, parentRef: {name: vm1}}
+```
+
+The pod names only interface claims (`sdn.cozystack.io/port-claim`,
+`sdn.cozystack.io/port-claims`). At ADD the CNI binds every claim in the pod's
+namespace whose parent is one of them, on that parent's interface, primary or
+secondary. Which interface an address lands on is decided by its parent alone,
+never by its VPC.
+
+- The interface must be claimed: an unclaimed interface takes no secondary
+  addresses. Up to 8 per interface.
+- The claim is in its parent's VPC, sets no `spec.mac`, and may request
+  `spec.ip`. `spec` is immutable, so an address does not move between
+  interfaces. A default-network claim is not a parent.
+- Each secondary address is its own `Port`, labelled
+  `sdn.cozystack.io/pod-interface: <interface>`, with the interface's MAC.
+  Anything that targets an address in the VPC can target it: a `FloatingIP` on
+  it gives the pod a further public address.
+- On the primary interface, replies leave by the default route through the
+  interface the address is on, so the guest needs no policy routing. To
+  originate from a secondary address the guest picks it as the source.
+- In a container the CNI adds the address to the interface. A VM guest adds it
+  itself (static configuration or cloud-init): KubeVirt's DHCP offers one
+  address per interface.
+- The set is read when the sandbox is created. A claim created later takes
+  effect at the pod's next start.
+- On live migration an interface's secondary addresses move with it, on the
+  guest's announcement of the interface's first address.
+- Deleting a secondary address's claim, or its Port, stops delivery of that
+  address only; the interface and its other addresses stay in service.
+- A secondary address whose parent is deleted, or is named by no pod, is bound
+  nowhere; its claim keeps the address pinned.
+
 ## Teardown
 
 DEL finds a sandbox's secondary interfaces by their host veth names and its
@@ -166,7 +214,8 @@ affected kinds. This change does not start that work. What it does:
   guest would hold two routes to one range.
 - At most 16 secondary interfaces.
 - No hot-plug: the set of interfaces is fixed when the sandbox is created.
-- No secondary addresses on an interface.
+- Secondary addresses only on claimed interfaces, and fixed when the sandbox
+  is created.
 
 ## KubeVirt
 

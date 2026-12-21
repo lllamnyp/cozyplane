@@ -254,6 +254,7 @@ func cmdAdd(args *skel.CmdArgs) error {
 
 	// Secondary interfaces are resolved before anything is attached, so a refusal leaves nothing behind.
 	var secondaries []secondaryAttachment
+	var secondaryAddrs []secondaryAddr
 	if len(selections) > 0 || secondaryClaims != "" {
 		if gwAnno != "" {
 			return fmt.Errorf("%s and %s are mutually exclusive: a gateway pod takes no secondary interfaces", networksAnnotation, gatewayAnnotation)
@@ -263,6 +264,25 @@ func cmdAdd(args *skel.CmdArgs) error {
 			return fmt.Errorf("sdn client: %w", err)
 		}
 		if secondaries, err = resolveSecondaries(ctx, client, selections, podNS, vpcNS, vpcName, secondaryClaims); err != nil {
+			return err
+		}
+	}
+	// Secondary addresses hang off the PortClaims of the pod's interfaces.
+	var parents []addrParent
+	if claim != nil {
+		parents = append(parents, addrParent{claim: claim, ifName: contVethName, hostVeth: hostVethNameFor(args.ContainerID), routeTable: routeTable})
+	}
+	for i, sec := range secondaries {
+		if sec.claim != nil {
+			parents = append(parents, addrParent{claim: sec.claim, ifName: sec.sel.Interface, hostVeth: datapath.SecondaryVethName(args.ContainerID, i)})
+		}
+	}
+	if len(parents) > 0 {
+		client, err := sdnClient()
+		if err != nil {
+			return fmt.Errorf("sdn client: %w", err)
+		}
+		if secondaryAddrs, err = resolveSecondaryAddrs(ctx, client, podNS, parents); err != nil {
 			return err
 		}
 	}
@@ -283,6 +303,11 @@ func cmdAdd(args *skel.CmdArgs) error {
 	}
 	if len(secondaries) > 0 {
 		if err := addSecondaries(ctx, args, conf, secondaries, podNS, podName, podUID, podLabels, result); err != nil {
+			return err
+		}
+	}
+	if len(secondaryAddrs) > 0 {
+		if err := addSecondaryAddrs(ctx, args, secondaryAddrs, podNS, podName, podUID, podLabels); err != nil {
 			return err
 		}
 	}
@@ -309,6 +334,9 @@ func primaryNetwork(ctx context.Context, podNS, vpcAnno, gwAnno, claimName strin
 	}
 	if claim, err = getPortClaim(ctx, client, podNS, claimName); err != nil {
 		return "", "", nil, err
+	}
+	if claim.Spec.ParentRef != nil {
+		return "", "", nil, fmt.Errorf("PortClaim %s/%s is a secondary address; a pod names the PortClaim of the interface, not of its secondary addresses", podNS, claimName)
 	}
 	ref := claim.Spec.VPCRef
 	switch {
@@ -1018,7 +1046,8 @@ var getPod = func(ctx context.Context, ns, name string) (*corev1.Pod, error) {
 // claimMAC returns the claim's pinned or requested MAC, or a fresh one unused in the VPC.
 func claimMAC(claim *sdnv1alpha1.PortClaim, used map[string]bool) (net.HardwareAddr, error) {
 	if s := cmp.Or(claim.Status.MAC, claim.Spec.MAC); s != "" {
-		if used[s] {
+		// A secondary address shares its interface's MAC.
+		if used[s] && claim.Spec.ParentRef == nil {
 			return nil, fmt.Errorf("PortClaim %s/%s: MAC %s is used by another Port in the VPC", claim.Namespace, claim.Name, s)
 		}
 		return net.ParseMAC(s)
@@ -1310,6 +1339,7 @@ func cmdDel(args *skel.CmdArgs) error {
 	for _, name := range []string{hostVethNameFor(args.ContainerID), gwHostVethNameFor(args.ContainerID)} {
 		if hv, e := netlink.LinkByName(name); e == nil {
 			if name == hostVethNameFor(args.ContainerID) {
+				datapath.ReleaseVethLocals(hv)
 				hostIdx = hv.Attrs().Index
 				if n, ok, e := datapath.GetPortNet(hv.Attrs().Index); e == nil && ok {
 					vpcNet, haveVPCNet = n, true

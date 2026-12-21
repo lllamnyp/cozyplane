@@ -73,7 +73,7 @@ const (
 	// AnnotationPortClaims on a pod lists, comma-separated, the PortClaims its secondary interfaces bind; each binds the interface in the claim's VPC.
 	AnnotationPortClaims = "sdn.cozystack.io/port-claims"
 
-	// LabelPodInterface is the pod interface a secondary Port serves; absent on a pod's primary Port. Written by the CNI plugin.
+	// LabelPodInterface is the pod interface a Port serves; absent on the Port of the primary interface's first address. Written by the CNI plugin.
 	LabelPodInterface = "sdn.cozystack.io/pod-interface"
 
 	// LabelClaimNamespace is the namespace of the PortClaim a Port belongs to; written by the CNI plugin.

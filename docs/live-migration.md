@@ -295,7 +295,8 @@ What a KubeVirt integration sets, per VirtualMachine NIC on a VPC:
 A VM with [secondary interfaces](secondary-interfaces.md) additionally sets, per
 secondary NIC, a `PortClaim` in that NIC's VPC and lists the claims in
 `sdn.cozystack.io/port-claims`. Each secondary interface is staged and cut over
-on its own guest announcement, like the primary.
+on its own guest announcement, like the primary. Secondary addresses
+(`spec.parentRef`) need nothing on the pod and move with their interface.
 
 ## Scope
 

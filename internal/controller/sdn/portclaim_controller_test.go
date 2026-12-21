@@ -398,3 +398,31 @@ func TestPortClaimCutoverOfASecondaryInterface(t *testing.T) {
 		t.Errorf("pod enqueues claims %v, want %v", names, want)
 	}
 }
+
+// A secondary address is not named on the pod: its Port follows the pod that names its parent.
+func TestPortClaimSecondaryAddressFollowsItsParentsPod(t *testing.T) {
+	child := newPortClaim("vm1-b", "uid-b")
+	child.Spec.ParentRef = &sdnv1alpha1.LocalPortClaimRef{Name: "vm1"}
+	source, target := claimPod("launcher-a", "uid-pa", "node-a", corev1.PodRunning), claimPod("launcher-b", "uid-pb", "node-b", corev1.PodRunning)
+	r := newPCReconciler(t, newPortClaim("vm1", "uid-1"), child, claimedPortOn("vm1-b", "uid-b", "node-a", "uid-pa"), source, target)
+
+	reconcileClaim(t, r, "vm1-b")
+	if p := getClaimPort(t, r); p.Spec.Node != "node-a" {
+		t.Fatalf("with both launchers live the Port moved to %q", p.Spec.Node)
+	}
+	if err := r.Delete(context.Background(), source); err != nil {
+		t.Fatal(err)
+	}
+	reconcileClaim(t, r, "vm1-b")
+	if p := getClaimPort(t, r); p.Spec.Node != "node-b" || p.Labels[sdnv1alpha1.LabelPodUID] != "uid-pb" {
+		t.Errorf("after the source went, Port is on %q for pod %q", p.Spec.Node, p.Labels[sdnv1alpha1.LabelPodUID])
+	}
+	var names []string
+	for _, q := range r.mapPodToClaim(context.Background(), target) {
+		names = append(names, q.Name)
+	}
+	slices.Sort(names)
+	if want := []string{"vm1", "vm1-b"}; !slices.Equal(names, want) {
+		t.Errorf("pod enqueues claims %v, want %v", names, want)
+	}
+}

@@ -172,3 +172,31 @@ func TestPinnedStatusIPs(t *testing.T) {
 		t.Errorf("errs = %v, want ip that is not the first of ips refused", errs)
 	}
 }
+
+func TestValidateSecondaryAddress(t *testing.T) {
+	child := func(mutate func(*sdn.PortClaim)) *sdn.PortClaim {
+		pc := &sdn.PortClaim{Spec: sdn.PortClaimSpec{
+			VPCRef:    &sdn.VPCRef{Name: "vpc"},
+			ParentRef: &sdn.LocalPortClaimRef{Name: "vm1"},
+		}}
+		pc.Name = "vm1-b"
+		mutate(pc)
+		return pc
+	}
+	cases := map[string]struct {
+		pc *sdn.PortClaim
+		ok bool
+	}{
+		"a secondary address":       {child(func(*sdn.PortClaim) {}), true},
+		"with a requested address":  {child(func(pc *sdn.PortClaim) { pc.Spec.IP = "10.0.0.9" }), true},
+		"with a MAC":                {child(func(pc *sdn.PortClaim) { pc.Spec.MAC = "02:00:00:00:00:01" }), false},
+		"on the default network":    {child(func(pc *sdn.PortClaim) { pc.Spec.VPCRef = nil }), false},
+		"without a parent name":     {child(func(pc *sdn.PortClaim) { pc.Spec.ParentRef.Name = "" }), false},
+		"naming itself as a parent": {child(func(pc *sdn.PortClaim) { pc.Spec.ParentRef.Name = "vm1-b" }), false},
+	}
+	for name, c := range cases {
+		if errs := newStrategyForTest(t).Validate(t.Context(), c.pc); (len(errs) == 0) != c.ok {
+			t.Errorf("%s: errors %v, want valid=%v", name, errs, c.ok)
+		}
+	}
+}
