@@ -28,6 +28,7 @@ import (
 
 type SdnV1alpha1Interface interface {
 	RESTClient() rest.Interface
+	EndpointServicesGetter
 	FloatingIPsGetter
 	HostFirewallsGetter
 	NATGatewaysGetter
@@ -39,6 +40,7 @@ type SdnV1alpha1Interface interface {
 	ServiceVIPsGetter
 	VPCsGetter
 	VPCBindingsGetter
+	VPCEndpointsGetter
 	VPCGatewaysGetter
 	VPCPeeringsGetter
 }
@@ -46,6 +48,10 @@ type SdnV1alpha1Interface interface {
 // SdnV1alpha1Client is used to interact with features provided by the sdn.cozystack.io group.
 type SdnV1alpha1Client struct {
 	restClient rest.Interface
+}
+
+func (c *SdnV1alpha1Client) EndpointServices() EndpointServiceInterface {
+	return newEndpointServices(c)
 }
 
 func (c *SdnV1alpha1Client) FloatingIPs(namespace string) FloatingIPInterface {
@@ -90,6 +96,10 @@ func (c *SdnV1alpha1Client) VPCs(namespace string) VPCInterface {
 
 func (c *SdnV1alpha1Client) VPCBindings(namespace string) VPCBindingInterface {
 	return newVPCBindings(c, namespace)
+}
+
+func (c *SdnV1alpha1Client) VPCEndpoints(namespace string) VPCEndpointInterface {
+	return newVPCEndpoints(c, namespace)
 }
 
 func (c *SdnV1alpha1Client) VPCGateways(namespace string) VPCGatewayInterface {

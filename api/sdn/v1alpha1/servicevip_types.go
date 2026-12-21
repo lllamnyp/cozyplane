@@ -41,6 +41,14 @@ type ServiceRef struct {
 	Name string `json:"name"`
 }
 
+// VPCEndpointRef references a VPCEndpoint by namespace and name.
+type VPCEndpointRef struct {
+	// Namespace of the VPCEndpoint.
+	Namespace string `json:"namespace"`
+	// Name of the VPCEndpoint.
+	Name string `json:"name"`
+}
+
 // VIPPort is one service port the VIP serves.
 type VIPPort struct {
 	// Name of the service port (may be empty for a single unnamed port).
@@ -63,10 +71,9 @@ type VIPBackendPort struct {
 	TargetPort int32 `json:"targetPort"`
 }
 
-// VIPBackend is one ready backend of the service, resolved to its Port's VPC
-// address.
+// VIPBackend is one ready backend of the service.
 type VIPBackend struct {
-	// IP is the backend's VPC IP (never the fabric IP).
+	// IP is the backend's VPC IP, or its default-network address when the VIP belongs to a VPCEndpoint.
 	IP string `json:"ip"`
 	// Ports are the resolved per-port targets on this backend.
 	Ports []VIPBackendPort `json:"ports,omitempty"`
@@ -102,6 +109,10 @@ type ServiceVIPSpec struct {
 	// per connection.
 	// +optional
 	SessionAffinity string `json:"sessionAffinity,omitempty"`
+
+	// EndpointRef names the VPCEndpoint this VIP belongs to. When set, the backends are default-network addresses.
+	// +optional
+	EndpointRef *VPCEndpointRef `json:"endpointRef,omitempty"`
 }
 
 // ServiceVIPStatus is the observed state of a ServiceVIP.

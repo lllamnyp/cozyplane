@@ -1691,7 +1691,8 @@ func watchServiceVIPs(ctx context.Context, factory sdninformers.SharedInformerFa
 						if bp.Protocol != p.Protocol || bp.Port != p.Port {
 							continue
 						}
-						if ip := net.ParseIP(b.IP); ip != nil {
+						// The datapath never translates between families.
+						if ip := net.ParseIP(b.IP); ip != nil && (ip.To4() == nil) == (vip.To4() == nil) {
 							backends = append(backends, datapath.SvcBackend{IP: ip, Port: uint16(bp.TargetPort)})
 						}
 					}
@@ -1706,6 +1707,7 @@ func watchServiceVIPs(ctx context.Context, factory sdninformers.SharedInformerFa
 					Port:     uint16(p.Port),
 					Backends: backends,
 					Affinity: sv.Spec.SessionAffinity == "ClientIP",
+					Endpoint: sv.Spec.EndpointRef != nil,
 				})
 			}
 		}

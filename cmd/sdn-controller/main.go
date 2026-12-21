@@ -202,7 +202,8 @@ func main() {
 			// advertised, registries not installed — from opening the gate.
 			Resources: []string{"vpcs", "vpcbindings", "vpcpeerings", "vpcgateways",
 				"ports", "securitygroups", "servicevips", "floatingips",
-				"natgateways", "routetables", "routes", "portclaims"},
+				"natgateways", "routetables", "routes", "portclaims",
+				"endpointservices", "vpcendpoints"},
 		},
 		Interval: apiGroupPollInterval,
 		Register: func(context.Context) error { return setupSDNControllers(mgr, gateCfg) },
@@ -298,6 +299,13 @@ func setupSDNControllers(mgr manager.Manager, cfg sdnControllerConfig) error {
 		Reader: mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to create controller %s: %w", "ServiceVIP", err)
+	}
+
+	if err := (&sdncontroller.VPCEndpointReconciler{
+		Client: c,
+		Reader: mgr.GetAPIReader(),
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("unable to create controller %s: %w", "VPCEndpoint", err)
 	}
 
 	if err := (&sdncontroller.SecurityGroupReconciler{

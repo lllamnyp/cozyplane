@@ -22,6 +22,7 @@ import (
 	sdnopenapi "github.com/lllamnyp/cozyplane/pkg/generated/sdn/openapi"
 	defaultregistry "github.com/lllamnyp/cozyplane/pkg/registry"
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/claim"
+	endpointservicestorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/endpointservice"
 	floatingipstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/floatingip"
 	hostfirewallstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/hostfirewall"
 	natgatewaystorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/natgateway"
@@ -33,6 +34,7 @@ import (
 	servicevipstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/servicevip"
 	vpcstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpc"
 	vpcbindingstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpcbinding"
+	vpcendpointstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpcendpoint"
 	vpcgatewaystorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpcgateway"
 	vpcpeeringstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpcpeering"
 
@@ -118,6 +120,10 @@ func APIGroupInfo(scheme *runtime.Scheme, codec serializer.CodecFactory, restOpt
 	if err != nil {
 		panic(err)
 	}
+	vpcEndpointREST, vpcEndpointStatusREST, err := vpcendpointstorage.NewREST(scheme, restOptionsGetter, auth)
+	if err != nil {
+		panic(err)
+	}
 
 	v1alpha1storage := map[string]rest.Storage{}
 	v1alpha1storage["vpcs"] = vpcREST
@@ -145,6 +151,9 @@ func APIGroupInfo(scheme *runtime.Scheme, codec serializer.CodecFactory, restOpt
 	v1alpha1storage["routetables/status"] = routeTableStatusREST
 	v1alpha1storage["routes"] = routeREST
 	v1alpha1storage["routes/status"] = routeStatusREST
+	v1alpha1storage["endpointservices"] = defaultregistry.RESTInPeace(endpointservicestorage.NewREST(scheme, restOptionsGetter))
+	v1alpha1storage["vpcendpoints"] = vpcEndpointREST
+	v1alpha1storage["vpcendpoints/status"] = vpcEndpointStatusREST
 	apiGroupInfo.VersionedResourcesStorageMap["v1alpha1"] = v1alpha1storage
 
 	return &apiGroupInfo

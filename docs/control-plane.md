@@ -251,6 +251,11 @@ Two tiers: **declarative** (authored by tenants/operators, desired state) and
   Port lives as long as the claim, and its status publishes the pinned IP and MAC
   while no pod exists. Without `vpcRef` it keeps a default-network address, and
   the claim's FabricIPs play the Port's part ([live-migration.md](live-migration.md)).
+- **`EndpointService`** (cluster-scoped, operator-only) — `{ serviceRef }`, and
+  **`VPCEndpoint`** — `{ vpcRef (local), endpointServiceName }`, status `{ ip,
+  Ready }`. The operator offers a default-network Service; a `VPCEndpoint` gives
+  it an address inside one VPC, gated by the `connect` verb on the offer, checked
+  in the endpoint's namespace ([vpc-endpoints.md](vpc-endpoints.md)).
 - **`HostFirewall`** (cluster-scoped, operator-only) — `{ nodeSelector,
   ingress[] (cidr/except → proto/port) }`. Ingress policy for the nodes
   themselves — the node-scoped sibling of NetworkPolicy (net-0 pods) and

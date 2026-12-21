@@ -333,6 +333,10 @@ func vipName(vni int32, ip string) string {
 // residual race is closed by the name claim (vs ServiceVIPs) and the
 // Port-always-wins repair (vs Ports).
 func (r *ServiceVIPReconciler) allocateVIP(ctx context.Context, vpc *sdnv1alpha1.VPC) (string, error) {
+	return allocateVIP(ctx, r.reader(), vpc)
+}
+
+func allocateVIP(ctx context.Context, rd client.Reader, vpc *sdnv1alpha1.VPC) (string, error) {
 	_, ipnet, err := net.ParseCIDR(vpc.Spec.CIDRs[0])
 	if err != nil {
 		return "", fmt.Errorf("VPC %s/%s CIDR: %w", vpc.Namespace, vpc.Name, err)
@@ -340,7 +344,7 @@ func (r *ServiceVIPReconciler) allocateVIP(ctx context.Context, vpc *sdnv1alpha1
 
 	used := map[string]bool{}
 	ports := &sdnv1alpha1.PortList{}
-	if err := r.reader().List(ctx, ports); err != nil {
+	if err := rd.List(ctx, ports); err != nil {
 		return "", err
 	}
 	for _, p := range ports.Items {
@@ -349,7 +353,7 @@ func (r *ServiceVIPReconciler) allocateVIP(ctx context.Context, vpc *sdnv1alpha1
 		}
 	}
 	vips := &sdnv1alpha1.ServiceVIPList{}
-	if err := r.reader().List(ctx, vips); err != nil {
+	if err := rd.List(ctx, vips); err != nil {
 		return "", err
 	}
 	for _, v := range vips.Items {
@@ -377,8 +381,12 @@ func (r *ServiceVIPReconciler) allocateVIP(ctx context.Context, vpc *sdnv1alpha1
 
 // ipHeldByPort live-checks whether a Port of the VPC holds ip.
 func (r *ServiceVIPReconciler) ipHeldByPort(ctx context.Context, vpc *sdnv1alpha1.VPC, ip string) (bool, error) {
+	return ipHeldByPort(ctx, r.reader(), vpc, ip)
+}
+
+func ipHeldByPort(ctx context.Context, rd client.Reader, vpc *sdnv1alpha1.VPC, ip string) (bool, error) {
 	ports := &sdnv1alpha1.PortList{}
-	if err := r.reader().List(ctx, ports); err != nil {
+	if err := rd.List(ctx, ports); err != nil {
 		return false, err
 	}
 	for _, p := range ports.Items {

@@ -71,6 +71,9 @@ type State interface {
 	// ServiceVIPFor returns the VIP materialized for an attached non-headless
 	// Service within the given VPC, or nil while none is allocated.
 	ServiceVIPFor(ns, name string, vpc sdnv1alpha1.VPCRef) net.IP
+	// EndpointVIPFor returns the address of the VPC's VPCEndpoint to the
+	// Service, or nil.
+	EndpointVIPFor(ns, name string, vpc sdnv1alpha1.VPCRef) net.IP
 }
 
 // Resolver serves the per-net DNS view.
@@ -147,17 +150,23 @@ func (r *Resolver) authoritative(req *dns.Msg, q dns.Question, qname string, por
 		return r.nxdomain(m)
 	}
 	svcVPC, attached := attachedVPC(svc)
-	if !attached {
-		return r.nxdomain(m)
-	}
-	if svcVPC != port.Spec.VPCRef && !containsVPC(r.State.Peers(port.Spec.VPCRef), svcVPC) {
-		return r.nxdomain(m)
+	reachable := attached && (svcVPC == port.Spec.VPCRef || containsVPC(r.State.Peers(port.Spec.VPCRef), svcVPC))
+	// A Service outside the querier's VPC resolves only through a VPCEndpoint
+	// of that VPC (docs/vpc-endpoints.md).
+	var endpointVIP net.IP
+	if !reachable {
+		if endpointVIP = r.State.EndpointVIPFor(ns, svcName, port.Spec.VPCRef); endpointVIP == nil {
+			return r.nxdomain(m)
+		}
 	}
 	// A non-headless attached Service resolves to its ServiceVIP — the
 	// ClusterIP-equivalent allocated from the VPC's own space, load-balanced
 	// by the datapath. The cluster ClusterIP never appears inside a tenant.
-	if svc.Spec.ClusterIP != corev1.ClusterIPNone {
-		vip := r.State.ServiceVIPFor(ns, svcName, svcVPC)
+	if endpointVIP != nil || svc.Spec.ClusterIP != corev1.ClusterIPNone {
+		vip := endpointVIP
+		if vip == nil {
+			vip = r.State.ServiceVIPFor(ns, svcName, svcVPC)
+		}
 		if vip == nil || hostname != "" {
 			// No VIP allocated yet, or a per-hostname form (headless-only).
 			return r.nxdomain(m)

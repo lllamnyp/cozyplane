@@ -61,7 +61,9 @@ essentially all modern charts qualify.)
 ### Attachment — which Services project into a net
 
 Explicit — nothing auto-projects: another tenant's Services, kube-system
-Services, and the API server simply do not exist inside a net. The mechanism
+Services, and the API server simply do not exist inside a net. (A platform
+Service enters a VPC only through a `VPCEndpoint` the operator has granted —
+[vpc-endpoints.md](vpc-endpoints.md).) The mechanism
 is the one remaining open question (Q1 below), two candidates:
 
 - **(A) Annotation on the Service** (`sdn.cozystack.io/vpc: <name>`),

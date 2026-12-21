@@ -28,11 +28,12 @@ const (
 	NSGateway = 0 // out through the VPC's egress gateway (and back)
 	NSEIP     = 1 // a floating address: 1:1, the tenant's own identity
 	NSLB      = 2 // LoadBalancer/NodePort ingress landing on a VPC backend
-	nsDoors   = 3
+	NSEP      = 3 // a VPCEndpoint: the VPC reaching an offered platform Service
+	nsDoors   = 4
 )
 
 // NSDoorNames labels the doors for metrics; index by the NS* constants.
-var NSDoorNames = [nsDoors]string{"gateway", "eip", "loadbalancer"}
+var NSDoorNames = [nsDoors]string{"gateway", "eip", "loadbalancer", "endpoint"}
 
 // VPCCounter is the per-VPC traffic tally read from the datapath (#2).
 //

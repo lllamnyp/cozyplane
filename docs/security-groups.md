@@ -551,6 +551,11 @@ delivered through `from_overlay`'s gateway branch (the destination is not a loca
 VPC pod, so `local_of` misses and the TLV egress check is never reached), so it
 needs no equivalent guard.
 
+**A VPC endpoint is off-VPC egress.** Its address lies in the VPC's CIDR, but
+the traffic leaves the VPC ([vpc-endpoints.md](vpc-endpoints.md)), so
+`cozyplane_endpoint` gates it with the same `ns_egress_ok`: a grouped pod needs
+a `to: {cidr}` rule covering the endpoint address.
+
 ### Control plane
 
 `SecurityGroupSpec` gains `egress []{to: SecurityGroupPeer, ports}`. The apiserver

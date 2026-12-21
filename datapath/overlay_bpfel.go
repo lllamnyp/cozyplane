@@ -396,9 +396,9 @@ type overlayVpcCounter struct {
 	TxBytes   uint64
 	RxPackets uint64
 	RxBytes   uint64
-	NsPackets [3][2]uint64
-	NsBytes   [3][2]uint64
-	NsDenied  [3]uint64
+	NsPackets [4][2]uint64
+	NsBytes   [4][2]uint64
+	NsDenied  [4]uint64
 }
 
 type overlayVpcNat struct {
@@ -477,6 +477,7 @@ const (
 	overlayMapVpcIngress            = "vpc_ingress"
 	overlayMapVpcNat                = "vpc_nat"
 	overlayMapVpcRoutes             = "vpc_routes"
+	overlayProgCozyplaneEndpoint    = "cozyplane_endpoint"
 	overlayProgCozyplaneFromOverlay = "cozyplane_from_overlay"
 	overlayProgCozyplaneFromPod     = "cozyplane_from_pod"
 	overlayProgCozyplaneFromUplink  = "cozyplane_from_uplink"
@@ -532,6 +533,7 @@ type overlaySpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type overlayProgramSpecs struct {
+	CozyplaneEndpoint    *ebpf.ProgramSpec `ebpf:"cozyplane_endpoint"`
 	CozyplaneFromOverlay *ebpf.ProgramSpec `ebpf:"cozyplane_from_overlay"`
 	CozyplaneFromPod     *ebpf.ProgramSpec `ebpf:"cozyplane_from_pod"`
 	CozyplaneFromUplink  *ebpf.ProgramSpec `ebpf:"cozyplane_from_uplink"`
@@ -786,6 +788,7 @@ type overlayVariables struct {
 //
 // It can be passed to loadOverlayObjects or ebpf.CollectionSpec.LoadAndAssign.
 type overlayPrograms struct {
+	CozyplaneEndpoint    *ebpf.Program `ebpf:"cozyplane_endpoint"`
 	CozyplaneFromOverlay *ebpf.Program `ebpf:"cozyplane_from_overlay"`
 	CozyplaneFromPod     *ebpf.Program `ebpf:"cozyplane_from_pod"`
 	CozyplaneFromUplink  *ebpf.Program `ebpf:"cozyplane_from_uplink"`
@@ -801,6 +804,7 @@ type overlayPrograms struct {
 
 func (p *overlayPrograms) Close() error {
 	return _OverlayClose(
+		p.CozyplaneEndpoint,
 		p.CozyplaneFromOverlay,
 		p.CozyplaneFromPod,
 		p.CozyplaneFromUplink,

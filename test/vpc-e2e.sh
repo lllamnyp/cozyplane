@@ -47,6 +47,7 @@ skip() { SKIPPED=$((SKIPPED + 1)); echo "  [skip] $*"; }
 cleanup() {
   echo
   echo "== cleanup =="
+  [ "${KEEP:-0}" = "1" ] || $K delete endpointservice "$NS-plat" "$NS-kube-api" --ignore-not-found >/dev/null 2>&1
   [ "${KEEP:-0}" = "1" ] || $K delete ns "$NS" --wait=false >/dev/null 2>&1
 }
 trap cleanup EXIT INT TERM HUP
@@ -232,6 +233,110 @@ $K -n "$NS" exec a1 -- nslookup -timeout=4 example.com >/dev/null 2>&1 \
 $K -n "$NS" exec a1 -- nslookup -timeout=4 kubernetes.default >/dev/null 2>&1 \
   && fail "VPC pod resolved a cluster name it is not attached to (split-horizon leaked)" \
   || pass "VPC pod gets NXDOMAIN for cluster names it is not attached to (sovereignty)"
+
+# ---------------------------------------------------------------------------
+phase "VPCEndpoint: a default-network Service inside the VPC"
+# docs/vpc-endpoints.md. `plat` is a default-network pod behind an ordinary
+# Service; va gets an endpoint to it and one to the Kubernetes API. a1 shares
+# plat's node, a2 does not, and the API server is on a third.
+resolves() { $K -n "$NS" exec "$1" -- getent hosts "$2" 2>/dev/null | awk '{print $1; exit}'; }
+epready() { $K -n "$NS" get vpcendpoint "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null; }
+apply <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: plat, namespace: $NS, labels: {app: plat}}
+spec:
+  nodeName: $W
+  containers: [{name: s, image: nicolaka/netshoot, command: [sh, -c, "$SRV"]}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: plat, namespace: $NS}
+spec:
+  selector: {app: plat}
+  ports: [{name: http, port: 80, targetPort: 8080}]
+---
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: EndpointService
+metadata: {name: $NS-plat}
+spec: {serviceRef: {namespace: $NS, name: plat}}
+---
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: EndpointService
+metadata: {name: $NS-kube-api}
+spec: {serviceRef: {namespace: default, name: kubernetes}}
+---
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: VPCEndpoint
+metadata: {name: plat, namespace: $NS}
+spec: {vpcRef: {name: va}, endpointServiceName: $NS-plat}
+---
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: VPCEndpoint
+metadata: {name: kube-api, namespace: $NS}
+spec: {vpcRef: {name: va}, endpointServiceName: $NS-kube-api}
+EOF
+$K -n "$NS" wait --for=condition=Ready pod/plat --timeout=240s >/dev/null 2>&1
+for _ in $(seq 1 30); do [ "$(epready plat)" = "True" ] && [ "$(epready kube-api)" = "True" ] && break; sleep 2; done
+EPIP=$($K -n "$NS" get vpcendpoint plat -o jsonpath='{.status.ip}' 2>/dev/null)
+case "$EPIP" in
+  10.90.0.*) pass "a VPCEndpoint is Ready with an address of its VPC ($EPIP)" ;;
+  *) fail "the VPCEndpoint has no address in va's CIDR (got '$EPIP', Ready=$(epready plat))" ;;
+esac
+got=""
+for _ in $(seq 1 10); do got=$(resolves a1 "plat.$NS.svc"); [ "$got" = "$EPIP" ] && break; sleep 2; done
+[ -n "$EPIP" ] && [ "$got" = "$EPIP" ] && pass "the Service's own name resolves to the endpoint address inside the VPC" \
+  || fail "plat.$NS.svc resolved to '$got' in va, want '$EPIP'"
+got=""
+for _ in $(seq 1 10); do got=$(who a1 "http://plat.$NS.svc/"); [ "$got" = "plat" ] && break; sleep 3; done
+[ "$got" = "plat" ] && pass "a VPC pod reaches the Service through the endpoint, backend on its own node (port 80 -> 8080)" \
+  || fail "a1 did not reach plat through the endpoint (got '$got')"
+got=""
+for _ in $(seq 1 10); do got=$(who a2 "http://plat.$NS.svc/"); [ "$got" = "plat" ] && break; sleep 3; done
+[ "$got" = "plat" ] && pass "and from another node (placement independence)" \
+  || fail "a2 did not reach plat through the endpoint across nodes (got '$got')"
+$K -n "$NS" logs plat 2>/dev/null | grep -qF "$A1F - " \
+  && pass "the backend sees the client's fabric IP, not a VPC address" \
+  || fail "plat's log does not show a1's fabric IP ($A1F) as a client"
+$K -n "$NS" exec a1 -- curl -sk -m5 https://kubernetes.default.svc/version 2>/dev/null | grep -q gitVersion \
+  && pass "a VPC pod reaches the Kubernetes API at kubernetes.default.svc (a node backend)" \
+  || fail "a1 did not reach the Kubernetes API through its endpoint"
+[ -z "$(resolves b1 "plat.$NS.svc")" ] && pass "a VPC without the endpoint still gets NXDOMAIN for the name" \
+  || fail "vb resolved plat.$NS.svc without an endpoint"
+refused c1 "http://$EPIP/" && pass "the endpoint address does nothing in an overlapping VPC that has no endpoint" \
+  || fail "c1 (vc, same CIDR) reached va's endpoint address"
+
+# An endpoint is off-VPC egress: a grouped pod needs a to:{cidr} rule for it.
+$K -n "$NS" annotate pod a2 sdn.cozystack.io/security-groups=epgate --overwrite >/dev/null
+apply <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: SecurityGroup
+metadata: {name: epgate, namespace: $NS}
+spec:
+  vpcRef: {name: va}
+EOF
+refused a2 "http://$EPIP/" && pass "a grouped pod without an egress rule cannot use the endpoint" \
+  || fail "a grouped pod reached the endpoint with no egress rule"
+apply <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: SecurityGroup
+metadata: {name: epgate, namespace: $NS}
+spec:
+  vpcRef: {name: va}
+  egress: [{to: {cidr: "$EPIP/32"}, ports: [{protocol: TCP, port: 80}]}]
+EOF
+served a2 "http://$EPIP/" && pass "an egress rule to the endpoint address opens it" \
+  || fail "the to:{cidr} egress rule did not open the endpoint"
+$K -n "$NS" delete securitygroup epgate >/dev/null 2>&1
+$K -n "$NS" annotate pod a2 sdn.cozystack.io/security-groups- >/dev/null
+
+$K -n "$NS" delete vpcendpoint plat >/dev/null 2>&1
+refused a1 "http://$EPIP/" && pass "deleting the VPCEndpoint closes the path" \
+  || fail "the endpoint address still answers after the VPCEndpoint was deleted"
+[ -z "$(resolves a1 "plat.$NS.svc")" ] && pass "and the name is NXDOMAIN again" \
+  || fail "plat.$NS.svc still resolves after the VPCEndpoint was deleted"
+$K -n "$NS" delete vpcendpoint kube-api >/dev/null 2>&1
+$K delete endpointservice "$NS-plat" "$NS-kube-api" >/dev/null 2>&1
 
 # ---------------------------------------------------------------------------
 phase "SecurityGroup: intra-VPC policy still enforces"

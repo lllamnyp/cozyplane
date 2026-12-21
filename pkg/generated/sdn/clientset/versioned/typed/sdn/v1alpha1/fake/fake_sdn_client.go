@@ -28,6 +28,10 @@ type FakeSdnV1alpha1 struct {
 	*testing.Fake
 }
 
+func (c *FakeSdnV1alpha1) EndpointServices() v1alpha1.EndpointServiceInterface {
+	return newFakeEndpointServices(c)
+}
+
 func (c *FakeSdnV1alpha1) FloatingIPs(namespace string) v1alpha1.FloatingIPInterface {
 	return newFakeFloatingIPs(c, namespace)
 }
@@ -70,6 +74,10 @@ func (c *FakeSdnV1alpha1) VPCs(namespace string) v1alpha1.VPCInterface {
 
 func (c *FakeSdnV1alpha1) VPCBindings(namespace string) v1alpha1.VPCBindingInterface {
 	return newFakeVPCBindings(c, namespace)
+}
+
+func (c *FakeSdnV1alpha1) VPCEndpoints(namespace string) v1alpha1.VPCEndpointInterface {
+	return newFakeVPCEndpoints(c, namespace)
 }
 
 func (c *FakeSdnV1alpha1) VPCGateways(namespace string) v1alpha1.VPCGatewayInterface {

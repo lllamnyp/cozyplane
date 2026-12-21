@@ -28,6 +28,7 @@ phase() { echo; echo "== $* =="; }
 cleanup() {
   echo
   echo "== cleanup =="
+  [ "${KEEP:-0}" = "1" ] || $K delete endpointservice "${A}-kube-api" --ignore-not-found >/dev/null 2>&1
   [ "${KEEP:-0}" = "1" ] || $K delete ns "$A" "$B" --wait=false >/dev/null 2>&1
 }
 trap cleanup EXIT INT TERM HUP
@@ -75,7 +76,7 @@ phase "the tenant persona exists at all"
 phase "R2: a tenant enumerates nothing it does not own"
 # The cluster-scoped kinds. These are the leak: one `list ports` hands over every
 # tenant's pod names, VPC addresses, MACs and node placement.
-for r in ports servicevips hostfirewalls; do
+for r in ports servicevips hostfirewalls endpointservices; do
   cannot list "$r" "$TA" \
     && pass "a tenant CANNOT list $r (cluster-scoped — unreachable from a RoleBinding)" \
     || fail "a tenant CAN list $r — the fleet's topology is readable"
@@ -152,6 +153,60 @@ echo "  the Port's truth:             $TRUE_IP"
 [ "$(can get pods "$TA" "$A")" = "yes" ] && cannot list ports "$TA" \
   && pass "R1 is served through the pod the tenant already owns — R2 stays intact" \
   || fail "R1 required widening the tenant's reads"
+
+# ---------------------------------------------------------------------------
+phase "a VPC endpoint needs the operator's grant"
+# docs/vpc-endpoints.md: creating a VPCEndpoint needs `connect` on the offer,
+# checked in the endpoint's namespace. Full namespace admin does not carry it.
+OFFER="${A}-kube-api"
+mkendpoint() { # mkendpoint <namespace> <as>
+  $K --as="$2" apply -f - >/dev/null 2>&1 <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: VPCEndpoint
+metadata: {name: kube-api, namespace: $1}
+spec: {vpcRef: {name: va}, endpointServiceName: $OFFER}
+EOF
+}
+apply <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: EndpointService
+metadata: {name: $OFFER}
+spec: {serviceRef: {namespace: default, name: kubernetes}}
+EOF
+[ "$(can create vpcendpoints "$TA" "$A")" = "yes" ] \
+  && pass "a tenant holds the VPCEndpoint kind in its own namespace" \
+  || fail "a tenant cannot create VPCEndpoints at all"
+cannot create endpointservices "$TA" \
+  && pass "a tenant CANNOT offer a Service (EndpointService is operator-only)" \
+  || fail "a tenant CAN create an EndpointService"
+mkendpoint "$A" "$TA" \
+  && fail "a tenant connected its VPC to a platform Service nobody granted it" \
+  || pass "without 'connect' on the offer, a namespace admin's VPCEndpoint is refused"
+apply <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: connect-kube-api, namespace: $A}
+rules:
+  - apiGroups: ["sdn.cozystack.io"]
+    resources: ["endpointservices"]
+    resourceNames: ["$OFFER"]
+    verbs: ["connect"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: connect-kube-api, namespace: $A}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: connect-kube-api}
+subjects: [{kind: ServiceAccount, name: tenant, namespace: $A}]
+EOF
+ok=1
+for _ in $(seq 1 10); do mkendpoint "$A" "$TA" && { ok=0; break; }; sleep 2; done
+[ "$ok" = 0 ] && pass "the operator's Role in the tenant's namespace grants it" \
+  || fail "the tenant's VPCEndpoint is refused even with the 'connect' Role"
+mkendpoint "$B" "$TB" \
+  && fail "a grant in one namespace let ANOTHER tenant connect" \
+  || pass "the grant does not reach another tenant's namespace"
+$K -n "$A" delete vpcendpoint kube-api >/dev/null 2>&1
+$K delete endpointservice "$OFFER" >/dev/null 2>&1
 
 # ---------------------------------------------------------------------------
 phase "R5: a tenant cannot exhaust what it does not own"

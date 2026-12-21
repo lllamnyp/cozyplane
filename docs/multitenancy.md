@@ -21,7 +21,7 @@ surface someone will have to defend.
 | **R1** | A tenant can learn the network identity of its own workloads | **built** — the CNI stamps the pod; a PortClaim keeps it while no pod exists |
 | **R2** | A tenant can enumerate nothing it does not own | **built** — structurally; namespaced roles only |
 | **R3** | ~~A tenant can list the ports of its VPC~~ | **dropped** — address-thinking (tenet 4) |
-| **R4** | A tenant opens its own door; it does not mint what is behind it | already true (`attach`) |
+| **R4** | A tenant opens its own door; it does not mint what is behind it | already true (`attach`; `connect` for a VPC endpoint) |
 | **R5** | A tenant cannot exhaust what it does not own | **built** — stock `ResourceQuota` |
 | **R6** | Consent is mutual, and never inferred | already true (`export` / `peer`) |
 | **R7** | Everything a tenant sends across a boundary is attributable to it | already true (north-south metering) |

@@ -73,6 +73,10 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&RouteTableList{},
 		&Route{},
 		&RouteList{},
+		&EndpointService{},
+		&EndpointServiceList{},
+		&VPCEndpoint{},
+		&VPCEndpointList{},
 	)
 
 	return nil

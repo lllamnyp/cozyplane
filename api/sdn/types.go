@@ -394,6 +394,12 @@ type ServiceRef struct {
 	Name string
 }
 
+// VPCEndpointRef references a VPCEndpoint by namespace and name.
+type VPCEndpointRef struct {
+	Namespace string
+	Name      string
+}
+
 // VIPPort is one service port the VIP serves.
 type VIPPort struct {
 	// Name of the service port (may be empty for a single unnamed port).
@@ -415,10 +421,9 @@ type VIPBackendPort struct {
 	TargetPort int32
 }
 
-// VIPBackend is one ready backend of the service, resolved to its Port's VPC
-// address.
+// VIPBackend is one ready backend of the service.
 type VIPBackend struct {
-	// IP is the backend's VPC IP (never the fabric IP).
+	// IP is the backend's VPC IP, or its default-network address when the VIP belongs to a VPCEndpoint.
 	IP string
 	// Ports are the resolved per-port targets on this backend.
 	Ports []VIPBackendPort
@@ -451,6 +456,9 @@ type ServiceVIPSpec struct {
 
 	// SessionAffinity mirrors the Service's ("ClientIP" or "None").
 	SessionAffinity string
+
+	// EndpointRef names the VPCEndpoint this VIP belongs to. When set, the backends are default-network addresses.
+	EndpointRef *VPCEndpointRef
 }
 
 // ServiceVIPStatus is the observed state of a ServiceVIP.
@@ -837,4 +845,66 @@ type PortClaimList struct {
 	metav1.ListMeta
 
 	Items []PortClaim
+}
+
+// EndpointServiceSpec names a default-network Service offered to VPCs.
+type EndpointServiceSpec struct {
+	ServiceRef ServiceRef
+}
+
+// +genclient
+// +genclient:nonNamespaced
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+// EndpointService offers a default-network Service for VPCEndpoints to connect to.
+type EndpointService struct {
+	metav1.TypeMeta
+	metav1.ObjectMeta
+
+	Spec EndpointServiceSpec
+}
+
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+// EndpointServiceList contains a list of EndpointService.
+type EndpointServiceList struct {
+	metav1.TypeMeta
+	metav1.ListMeta
+	Items []EndpointService
+}
+
+// VPCEndpointConditionReady is True when the endpoint has an address and at least one backend.
+const VPCEndpointConditionReady = "Ready"
+
+// VPCEndpointSpec places an EndpointService inside a VPC.
+type VPCEndpointSpec struct {
+	VPCRef              LocalVPCRef
+	EndpointServiceName string
+}
+
+// VPCEndpointStatus is the observed state of a VPCEndpoint.
+type VPCEndpointStatus struct {
+	IP         string
+	Conditions []metav1.Condition
+}
+
+// +genclient
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+// VPCEndpoint is an address in a VPC that reaches an EndpointService's backends on the default network.
+type VPCEndpoint struct {
+	metav1.TypeMeta
+	metav1.ObjectMeta
+
+	Spec   VPCEndpointSpec
+	Status VPCEndpointStatus
+}
+
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+// VPCEndpointList contains a list of VPCEndpoint.
+type VPCEndpointList struct {
+	metav1.TypeMeta
+	metav1.ListMeta
+	Items []VPCEndpoint
 }

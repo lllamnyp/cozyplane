@@ -45,6 +45,8 @@ type ServiceVIPSpecApplyConfiguration struct {
 	// from one client to the same backend; "None" (default) load-balances
 	// per connection.
 	SessionAffinity *string `json:"sessionAffinity,omitempty"`
+	// EndpointRef names the VPCEndpoint this VIP belongs to. When set, the backends are default-network addresses.
+	EndpointRef *VPCEndpointRefApplyConfiguration `json:"endpointRef,omitempty"`
 }
 
 // ServiceVIPSpecApplyConfiguration constructs a declarative configuration of the ServiceVIPSpec type for use with
@@ -95,5 +97,13 @@ func (b *ServiceVIPSpecApplyConfiguration) WithPorts(values ...*VIPPortApplyConf
 // If called multiple times, the SessionAffinity field is set to the value of the last call.
 func (b *ServiceVIPSpecApplyConfiguration) WithSessionAffinity(value string) *ServiceVIPSpecApplyConfiguration {
 	b.SessionAffinity = &value
+	return b
+}
+
+// WithEndpointRef sets the EndpointRef field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the EndpointRef field is set to the value of the last call.
+func (b *ServiceVIPSpecApplyConfiguration) WithEndpointRef(value *VPCEndpointRefApplyConfiguration) *ServiceVIPSpecApplyConfiguration {
+	b.EndpointRef = value
 	return b
 }

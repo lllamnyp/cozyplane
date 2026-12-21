@@ -18,6 +18,8 @@ limitations under the License.
 
 package v1alpha1
 
+type EndpointServiceExpansion interface{}
+
 type FloatingIPExpansion interface{}
 
 type HostFirewallExpansion interface{}
@@ -39,6 +41,8 @@ type ServiceVIPExpansion interface{}
 type VPCExpansion interface{}
 
 type VPCBindingExpansion interface{}
+
+type VPCEndpointExpansion interface{}
 
 type VPCGatewayExpansion interface{}
 

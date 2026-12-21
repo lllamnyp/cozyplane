@@ -24,6 +24,8 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
+	// EndpointServices returns a EndpointServiceInformer.
+	EndpointServices() EndpointServiceInformer
 	// FloatingIPs returns a FloatingIPInformer.
 	FloatingIPs() FloatingIPInformer
 	// HostFirewalls returns a HostFirewallInformer.
@@ -46,6 +48,8 @@ type Interface interface {
 	VPCs() VPCInformer
 	// VPCBindings returns a VPCBindingInformer.
 	VPCBindings() VPCBindingInformer
+	// VPCEndpoints returns a VPCEndpointInformer.
+	VPCEndpoints() VPCEndpointInformer
 	// VPCGateways returns a VPCGatewayInformer.
 	VPCGateways() VPCGatewayInformer
 	// VPCPeerings returns a VPCPeeringInformer.
@@ -61,6 +65,11 @@ type version struct {
 // New returns a new Interface.
 func New(f internalinterfaces.SharedInformerFactory, namespace string, tweakListOptions internalinterfaces.TweakListOptionsFunc) Interface {
 	return &version{factory: f, namespace: namespace, tweakListOptions: tweakListOptions}
+}
+
+// EndpointServices returns a EndpointServiceInformer.
+func (v *version) EndpointServices() EndpointServiceInformer {
+	return &endpointServiceInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
 }
 
 // FloatingIPs returns a FloatingIPInformer.
@@ -116,6 +125,11 @@ func (v *version) VPCs() VPCInformer {
 // VPCBindings returns a VPCBindingInformer.
 func (v *version) VPCBindings() VPCBindingInformer {
 	return &vPCBindingInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
+}
+
+// VPCEndpoints returns a VPCEndpointInformer.
+func (v *version) VPCEndpoints() VPCEndpointInformer {
+	return &vPCEndpointInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
 // VPCGateways returns a VPCGatewayInformer.

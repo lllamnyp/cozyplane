@@ -327,8 +327,9 @@ and anything outside its VPC:
 
 - **DNS**: `gateway:53` → a per-tenant CoreDNS view (tenant resolves its own
   service names; cannot enumerate the cluster).
-- **Cluster API / Services**: not exposed to tenants by default; opt-in DNAT of
-  specific Services onto the gateway when a managed workload genuinely needs it.
+- **Cluster API / Services**: not exposed to tenants by default; a `VPCEndpoint`
+  gives one operator-offered Service an address inside a VPC when a managed
+  workload genuinely needs it ([vpc-endpoints.md](vpc-endpoints.md)).
 - **Metadata**: `169.254.169.254` served at the gateway (cloud-init, instance
   identity), per-tenant.
 - **Egress to internet / external networks**: via `GatewayPolicy` to gateway

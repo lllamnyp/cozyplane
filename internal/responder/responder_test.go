@@ -33,12 +33,13 @@ var (
 )
 
 type fakeState struct {
-	ports map[string]*sdnv1alpha1.Port // fabric IP -> Port
-	svcs  map[string]*corev1.Service   // ns/name -> Service
-	eps   map[string][]Endpoint        // ns/name -> endpoints (pre-filtered per VPC in tests via vpcOf)
-	vpcOf map[string]sdnv1alpha1.VPCRef
-	peers map[sdnv1alpha1.VPCRef][]sdnv1alpha1.VPCRef
-	svips map[string]net.IP // ns/name -> VIP
+	ports  map[string]*sdnv1alpha1.Port // fabric IP -> Port
+	svcs   map[string]*corev1.Service   // ns/name -> Service
+	eps    map[string][]Endpoint        // ns/name -> endpoints (pre-filtered per VPC in tests via vpcOf)
+	vpcOf  map[string]sdnv1alpha1.VPCRef
+	peers  map[sdnv1alpha1.VPCRef][]sdnv1alpha1.VPCRef
+	svips  map[string]net.IP // ns/name -> VIP
+	epvips map[string]net.IP // vpcNS/vpcName/ns/name -> endpoint VIP
 }
 
 func (f *fakeState) PortByFabricIP(ip string) *sdnv1alpha1.Port { return f.ports[ip] }
@@ -52,6 +53,9 @@ func (f *fakeState) Endpoints(ns, name string, vpc sdnv1alpha1.VPCRef) []Endpoin
 func (f *fakeState) Peers(vpc sdnv1alpha1.VPCRef) []sdnv1alpha1.VPCRef { return f.peers[vpc] }
 func (f *fakeState) ServiceVIPFor(ns, name string, vpc sdnv1alpha1.VPCRef) net.IP {
 	return f.svips[ns+"/"+name]
+}
+func (f *fakeState) EndpointVIPFor(ns, name string, vpc sdnv1alpha1.VPCRef) net.IP {
+	return f.epvips[vpc.Namespace+"/"+vpc.Name+"/"+ns+"/"+name]
 }
 
 func headless(ns, name, vpcAnno string, ports ...corev1.ServicePort) *corev1.Service {
@@ -298,5 +302,45 @@ func TestPublishNotReady(t *testing.T) {
 	m := query(t, r, "10.244.1.5", "etcd.team-a.svc.cluster.local", dns.TypeA)
 	if got := answers(m); len(got) != 3 {
 		t.Fatalf("want 3 records with publishNotReadyAddresses, got %v", got)
+	}
+}
+
+func kubernetesService() *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "kubernetes"},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: "10.96.0.1",
+			Ports:     []corev1.ServicePort{{Name: "https", Protocol: corev1.ProtocolTCP, Port: 443}},
+		},
+	}
+}
+
+func TestVPCEndpointAnswersItsAddress(t *testing.T) {
+	r := testResolver()
+	st := r.State.(*fakeState)
+	st.svcs["default/kubernetes"] = kubernetesService()
+	st.epvips = map[string]net.IP{"team-a/vpc-a/default/kubernetes": net.ParseIP("192.168.0.253")}
+	m := query(t, r, "10.244.1.5", "kubernetes.default.svc.cluster.local", dns.TypeA)
+	if got := answers(m); len(got) != 1 || got[0] != "192.168.0.253" {
+		t.Fatalf("want the endpoint address, got %v (rcode %v)", got, dns.RcodeToString[m.Rcode])
+	}
+	m = query(t, r, "10.244.1.5", "_https._tcp.kubernetes.default.svc.cluster.local", dns.TypeSRV)
+	if len(m.Answer) != 1 {
+		t.Fatalf("want one SRV answer, got %v", m.Answer)
+	}
+	if srv, ok := m.Answer[0].(*dns.SRV); !ok || srv.Port != 443 {
+		t.Fatalf("SRV answer wrong: %v", m.Answer)
+	}
+}
+
+func TestVPCEndpointOfAnotherVPCIsNXDomain(t *testing.T) {
+	r := testResolver()
+	st := r.State.(*fakeState)
+	st.svcs["default/kubernetes"] = kubernetesService()
+	st.epvips = map[string]net.IP{"team-b/vpc-b/default/kubernetes": net.ParseIP("172.16.0.253")}
+	st.peers = map[sdnv1alpha1.VPCRef][]sdnv1alpha1.VPCRef{vpcA: {vpcB}}
+	m := query(t, r, "10.244.1.5", "kubernetes.default.svc.cluster.local", dns.TypeA)
+	if m.Rcode != dns.RcodeNameError {
+		t.Fatalf("want NXDOMAIN without an endpoint in the querier's VPC, got %v", dns.RcodeToString[m.Rcode])
 	}
 }
