@@ -459,12 +459,36 @@ An egress gateway gets a VPC *out*; a **floating IP** gets one workload *in* —
 externally-routable address, reachable from outside the cluster, mapped 1:1 to a
 tenant IP, with the caller's **real source address preserved**. Unlike a Service
 `type=LoadBalancer` (one VIP over many backends), a floating IP points at a single
-workload. It is a **true public IP**: the workload also *egresses the internet
-from it*, so its outbound source address equals the public IP it is reached on
-(what external allow-listing needs). Cluster-internal traffic (its own VPC, cluster
-DNS) is unaffected — only internet egress takes the public IP. Its *delivery* does
-not route through the gateway: the address maps straight to the tenant IP in the
-eBPF datapath.
+workload. Its *delivery* does not route through the gateway: the address maps
+straight to the tenant IP in the eBPF datapath.
+
+**Its replies need an `internet` route.** Inbound delivery works with any route
+table, but what the workload sends back follows its table like any other egress
+([vpc-egress.md](vpc-egress.md) §3.2). Under `0.0.0.0/0 → natGateway`, which is what
+the default table of a `VPCGateway` with `nat.enabled` holds, the replies leave from
+the NAT gateway's address and the client drops them. Give the workload a table whose
+route for its clients is `internet`:
+
+```yaml
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: RouteTable
+metadata: {name: public, namespace: team-a}
+spec: {vpcRef: {name: vpc-a}}
+---
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: Route
+metadata: {name: public-default, namespace: team-a}
+spec:
+  routeTableRef: {name: public}
+  destination: 0.0.0.0/0             # and a second Route for ::/0 with a v6 FloatingIP
+  target: {internet: {}}
+```
+
+and annotate the pod `sdn.cozystack.io/route-table: public`. With that route it is a
+**true public IP**: the workload also *egresses the internet from it*, so its
+outbound source address equals the public IP it is reached on (what external
+allow-listing needs). Cluster-internal traffic (its own VPC, cluster DNS) is
+unaffected.
 
 Its *address* comes from a delegated `Service type: LoadBalancer` the FloatingIP
 owns: the cluster's LB implementation allocates it (and attracts it), cozyplane

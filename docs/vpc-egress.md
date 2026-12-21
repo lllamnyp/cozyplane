@@ -257,11 +257,31 @@ direction; the peer needs its own route back.
   counted.
 - **`blackhole`** — dropped and counted.
 
-**A FloatingIP's inbound replies follow the route.** The FloatingIP rewrite keeps no
-state, so the datapath cannot tell a reply to an inbound connection from a new
-outbound flow. A client in a range routed to a NAT gateway that connects to a
-FloatingIP receives its replies from the NAT gateway's address and drops them. AWS
-behaves the same way.
+**A FloatingIP's inbound replies follow the route.** Inbound, a FloatingIP needs no
+route: `to_pod` rewrites the destination for any client. Outbound, the FloatingIP
+rewrite runs only on an `internet` route. It keeps no state, so the datapath cannot
+tell a reply to an inbound connection from a new outbound flow, and the route decides
+both. A client in a range routed to a NAT gateway that connects to a FloatingIP
+therefore sees:
+
+| the Port's reply | under a `natGateway` route |
+|------------------|----------------------------|
+| TCP, UDP | opens a NAT flow and leaves from the NAT gateway's address and a leased port; the client drops it |
+| ICMP echo reply, ICMP error | dropped, counted `unsupported` in `cozyplane_nat_drops_total` |
+
+A LoadBalancer reply is different (§3.1 step 1): that path records each connection
+when it rewrites the request, and the reply is matched before any route.
+
+AWS behaves the same way: an instance with an Elastic IP in a subnet whose default
+route is a NAT gateway is not reachable on that address. OpenStack and GCP do not: a
+floating or external address there takes every flow of its instance, which rules out
+sending a FloatingIP workload to a partner through a NAT gateway (the `public` table
+above).
+
+A workload that accepts connections on a FloatingIP needs an `internet` route
+covering its clients: `0.0.0.0/0` (and `::/0`) for a public service. That workload
+also originates through its FloatingIP. Accepting on the FloatingIP while originating
+through a NAT gateway toward the same range needs the state of §10.
 
 ### 3.3 Resolution and conflicts
 
