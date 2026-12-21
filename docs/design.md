@@ -299,14 +299,21 @@ Two layers of remedy:
 
 ## 9. Replacing Multus
 
-The CNI natively understands **multiple attachments per pod**:
+The CNI natively understands **multiple attachments per pod**
+([secondary-interfaces.md](secondary-interfaces.md)):
 
-- A pod may attach to the system network, to one VPC, or to several (e.g. a
-  tenant router/NFV workload bridging two VPCs, or a workload needing a separate
-  storage network).
-- Attachments are declared via annotation/CRD (`NetworkAttachment`), realized as
-  additional interfaces by the single CNI — no meta-CNI, no `net-attach-def`
-  chaining. Multus goes away.
+- A pod attaches to the system network or to one VPC with its primary
+  interface, and may attach to further VPCs with secondary interfaces (e.g. a
+  workload needing a separate storage network).
+- Secondary interfaces are declared in the pod annotation
+  `k8s.v1.cni.cncf.io/networks`, each element read as a VPC reference, and
+  realized by the single CNI in its one ADD — no meta-CNI, no
+  `NetworkAttachmentDefinition`, no `NetworkAttachment` kind. The CNI reports
+  the result in `k8s.v1.cni.cncf.io/network-status`. Multus is not a dependency
+  and will not become one.
+- The platform assigns each interface an address and a MAC and delivers its
+  traffic. Routing between interfaces is the guest's; the fabric drops transit
+  traffic, so a router or NFV workload bridging two VPCs is not served by this.
 
 ## 10. Controlled doors: Services, DNS, metadata, egress
 
@@ -417,7 +424,8 @@ CRDs (sketch):
 - `VPC` / `Subnet` — tenant network(s): CIDRs, dual-stack, MTU, routing.
 - `PortBinding` — pinned `{VPC, IP, MAC}` ↔ workload identity; migration-stable.
 - `SecurityGroup` — metadata-selected ports; rules over identities/FQDNs/CIDRs.
-- `NetworkAttachment` — binds pods to networks (Multus replacement).
+- ~~`NetworkAttachment`~~ — not built; secondary interfaces are declared by
+  annotation (§9).
 - `GatewayPolicy` / `ServiceExposure` — what crosses the VPC gateway (DNS, API,
   metadata, egress).
 - `VPCPeering` — explicit cross-VPC connectivity.

@@ -37,15 +37,17 @@ import (
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 )
 
-// PodPortClaimIndex indexes pods by the PortClaim their annotation names.
+// PodPortClaimIndex indexes pods by the PortClaims their annotations name.
 const PodPortClaimIndex = "sdn.cozystack.io/port-claim"
 
-// PodPortClaim is the PodPortClaimIndex index function.
+// PodPortClaim is the PodPortClaimIndex index function: the pod's primary PortClaim and those of its secondary interfaces.
 func PodPortClaim(obj client.Object) []string {
-	if v := obj.GetAnnotations()[sdnv1alpha1.AnnotationPortClaim]; v != "" {
-		return []string{v}
+	a := obj.GetAnnotations()
+	names := sdnv1alpha1.SecondaryPortClaims(a[sdnv1alpha1.AnnotationPortClaims])
+	if v := a[sdnv1alpha1.AnnotationPortClaim]; v != "" && !slices.Contains(names, v) {
+		names = append(names, v)
 	}
-	return nil
+	return names
 }
 
 // PortClaimReconciler ties a claimed Port to its PortClaim's lifetime and active pod (docs/live-migration.md).
@@ -617,10 +619,14 @@ func mapFabricIPToClaim(_ context.Context, obj client.Object) []ctrl.Request {
 	return []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: f.Spec.ClaimRef.Namespace, Name: f.Spec.ClaimRef.Name}}}
 }
 
-// mapPodToClaim enqueues the claim a pod's annotation names, or the claim of the Port an ending pre-claim pod holds.
+// mapPodToClaim enqueues the claims a pod's annotations name, or the claim of the Port an ending pre-claim pod holds.
 func (r *PortClaimReconciler) mapPodToClaim(ctx context.Context, obj client.Object) []ctrl.Request {
-	if names := PodPortClaim(obj); len(names) == 1 {
-		return []ctrl.Request{{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: names[0]}}}
+	if names := PodPortClaim(obj); len(names) > 0 {
+		reqs := make([]ctrl.Request, 0, len(names))
+		for _, name := range names {
+			reqs = append(reqs, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: name}})
+		}
+		return reqs
 	}
 	if pod, ok := obj.(*corev1.Pod); !ok || len(livePods([]corev1.Pod{*pod})) > 0 {
 		return nil

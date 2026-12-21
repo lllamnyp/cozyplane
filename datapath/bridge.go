@@ -202,6 +202,28 @@ func setBridge(fabricIP, vpcIP string, net_ uint32) error {
 	return nil
 }
 
+// bridgeLeadsTo reports whether fabricIP's bridge entry is {net_, vpcIP}; false when it cannot be read.
+func bridgeLeadsTo(fabricIP string, net_ uint32, vpcIP net.IP) bool {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(PinRoot, "bridges"), nil)
+	if err != nil {
+		return false
+	}
+	defer m.Close()
+	fip, err := addr128Str(fabricIP)
+	if err != nil {
+		return false
+	}
+	vip, err := addr128(vpcIP)
+	if err != nil {
+		return false
+	}
+	var ep overlayBridgeEp
+	if err := m.Lookup(fip, &ep); err != nil {
+		return false
+	}
+	return ep.Net == net_ && ep.VpcIp == vip
+}
+
 // delBridge removes a fabric IP from the bridges map and its fabric_of
 // inverse (looked up from the entry before it goes).
 func delBridge(fabricIP string) error {

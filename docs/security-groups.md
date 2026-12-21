@@ -582,6 +582,19 @@ Scope and exemptions:
   counted inline against `sg_drops[srcnet]` — the existing per-VPC counter,
   since a spoof is a security-group drop. A dedicated metric can split later.
 
+## Secondary interfaces: selection by pod labels no longer fits
+
+Selecting a group's members by pod labels assumed one interface per pod. A pod
+with [secondary interfaces](secondary-interfaces.md) has one Port per VPC, each
+evaluated by the groups of its own VPC against the same pod labels, so two
+interfaces of one VM cannot be told apart by anything but their VPC, and a VPC
+a VM is newly attached to admits everything to it until a group there selects
+the VM.
+
+**SecurityGroups will have to change**: groups attached to Ports (and
+PortClaims) instead of selected by labels, in `v1alpha2` of the affected kinds.
+Not started.
+
 ## v2 backlog (remaining)
 
 FQDN sources (rejected — a DNS-snooping engine is out of scope); ICMP rules; a
