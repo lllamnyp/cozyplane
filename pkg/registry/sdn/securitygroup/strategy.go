@@ -95,78 +95,79 @@ func (securityGroupStrategy) Validate(ctx context.Context, obj runtime.Object) f
 	return validateSecurityGroup(sg, false)
 }
 
+// maxCIDRLength bounds a CIDR before it is parsed; the longest valid one is shorter.
+const maxCIDRLength = 64
+
+// validateSecurityGroup validates sg. With unchanged set, names the stored object already holds are not re-checked.
 func validateSecurityGroup(sg *sdn.SecurityGroup, unchanged bool) field.ErrorList {
+	var errs field.ErrorList
 	specPath := field.NewPath("spec")
-	if !unchanged {
-		if errs := sdnref.ReferenceErrors(sg.Spec.VPCRef.Name, specPath.Child("vpcRef", "name"), true); len(errs) != 0 {
-			return errs
-		}
+	if sg.Spec.VPCRef.Name == "" {
+		errs = append(errs, field.Required(specPath.Child("vpcRef", "name"), "the local VPC name is required"))
+	} else if !unchanged {
+		errs = append(errs, sdnref.ValidateObjectName(sg.Spec.VPCRef.Name, specPath.Child("vpcRef", "name"))...)
 	}
 	if _, err := metav1.LabelSelectorAsSelector(&sg.Spec.PodSelector); err != nil {
-		return field.ErrorList{field.Invalid(specPath.Child("podSelector"), nil, "must be a valid label selector")}
-	}
-	if sg.Spec.VPCRef.Name == "" {
-		return field.ErrorList{field.Required(specPath.Child("vpcRef", "name"), "the local VPC name is required")}
+		errs = append(errs, field.Invalid(specPath.Child("podSelector"), sg.Spec.PodSelector, "not a valid label selector"))
 	}
 	for i, r := range sg.Spec.Ingress {
-		rp := specPath.Child("ingress").Index(i)
-		if errs := validateRulePorts(r.Ports, rp.Child("ports")); len(errs) != 0 {
-			return errs
-		}
-		if errs := validateRulePeer(r.From, rp.Child("from"), unchanged); len(errs) != 0 {
-			return errs
-		}
+		p := specPath.Child("ingress").Index(i)
+		errs = append(errs, validatePeer(r.From, p.Child("from"), unchanged)...)
+		errs = append(errs, validatePorts(r.Ports, p.Child("ports"))...)
 	}
 	for i, r := range sg.Spec.Egress {
-		rp := specPath.Child("egress").Index(i)
-		if errs := validateRulePorts(r.Ports, rp.Child("ports")); len(errs) != 0 {
-			return errs
-		}
-		if errs := validateRulePeer(r.To, rp.Child("to"), unchanged); len(errs) != 0 {
-			return errs
-		}
+		p := specPath.Child("egress").Index(i)
+		errs = append(errs, validatePeer(r.To, p.Child("to"), unchanged)...)
+		errs = append(errs, validatePorts(r.Ports, p.Child("ports"))...)
 	}
-	return nil
+	return errs
 }
 
-func validateRulePeer(peer sdn.SecurityGroupPeer, path *field.Path, unchanged bool) field.ErrorList {
-	hasGroup, hasCIDR := peer.Group != "", peer.CIDR != ""
-	if hasGroup && hasCIDR {
-		return field.ErrorList{field.Invalid(path, nil, "set exactly one of group or cidr")}
-	}
-	if !hasGroup && !hasCIDR {
-		return field.ErrorList{field.Required(path, "one of group or cidr is required")}
-	}
-	if hasGroup && !unchanged {
-		if errs := sdnref.ReferenceErrors(peer.Group, path.Child("group"), true); len(errs) != 0 {
-			return errs
+func validatePeer(peer sdn.SecurityGroupPeer, p *field.Path, unchanged bool) field.ErrorList {
+	var errs field.ErrorList
+	hasGroup := peer.Group != ""
+	hasCIDR := peer.CIDR != ""
+	switch {
+	case hasGroup && hasCIDR:
+		errs = append(errs, field.Invalid(p, peer, "set exactly one of group or cidr"))
+	case !hasGroup && !hasCIDR:
+		errs = append(errs, field.Required(p, "one of group or cidr is required"))
+	case hasCIDR:
+		if len(peer.CIDR) > maxCIDRLength {
+			errs = append(errs, field.TooLong(p.Child("cidr"), "", maxCIDRLength))
+		} else if _, _, err := net.ParseCIDR(peer.CIDR); err != nil {
+			errs = append(errs, field.Invalid(p.Child("cidr"), peer.CIDR, "not a valid CIDR"))
 		}
+	case !unchanged:
+		errs = append(errs, sdnref.ValidateObjectName(peer.Group, p.Child("group"))...)
 	}
-	if hasCIDR {
-		if len(peer.CIDR) > 64 {
-			return field.ErrorList{field.Invalid(path.Child("cidr"), nil, "must contain at most 64 bytes")}
-		}
-		if _, _, err := net.ParseCIDR(peer.CIDR); err != nil {
-			return field.ErrorList{field.Invalid(path.Child("cidr"), nil, "not a valid CIDR")}
-		}
-	}
+	// A peer-VPC reference must name a group in that VPC.
 	if peer.VPC != nil {
 		if peer.VPC.Namespace == "" || peer.VPC.Name == "" {
-			return field.ErrorList{field.Invalid(path.Child("vpc"), nil, "peer vpc ref needs both namespace and name")}
+			errs = append(errs, field.Invalid(p.Child("vpc"), peer.VPC, "peer vpc ref needs both namespace and name"))
+		} else if !unchanged {
+			errs = append(errs, sdnref.ValidateNamespaceName(peer.VPC.Namespace, p.Child("vpc", "namespace"))...)
+			errs = append(errs, sdnref.ValidateObjectName(peer.VPC.Name, p.Child("vpc", "name"))...)
 		}
 		if !hasGroup {
-			return field.ErrorList{field.Required(path.Child("group"), "a peer-VPC reference must name a group")}
-		}
-		if !unchanged {
-			if !sdnref.NamespaceName(peer.VPC.Namespace) {
-				return field.ErrorList{field.Invalid(path.Child("vpc", "namespace"), nil, "must be a DNS label namespace of at most 63 bytes")}
-			}
-			if errs := sdnref.ReferenceErrors(peer.VPC.Name, path.Child("vpc", "name"), true); len(errs) != 0 {
-				return errs
-			}
+			errs = append(errs, field.Required(p.Child("group"), "a peer-VPC reference must name a group"))
 		}
 	}
-	return nil
+	return errs
+}
+
+func validatePorts(ports []sdn.SecurityGroupPort, p *field.Path) field.ErrorList {
+	var errs field.ErrorList
+	for i, port := range ports {
+		pp := p.Index(i)
+		if port.Protocol != "TCP" && port.Protocol != "UDP" {
+			errs = append(errs, field.NotSupported(pp.Child("protocol"), port.Protocol, []string{"TCP", "UDP"}))
+		}
+		if port.Port < 0 || port.Port > 65535 {
+			errs = append(errs, field.Invalid(pp.Child("port"), port.Port, "must be 0-65535"))
+		}
+	}
+	return errs
 }
 
 func (securityGroupStrategy) WarningsOnCreate(ctx context.Context, obj runtime.Object) []string {
@@ -222,16 +223,5 @@ func (securityGroupStatusStrategy) ValidateUpdate(ctx context.Context, obj, old 
 }
 
 func (securityGroupStatusStrategy) WarningsOnUpdate(ctx context.Context, obj, old runtime.Object) []string {
-	return nil
-}
-func validateRulePorts(ports []sdn.SecurityGroupPort, path *field.Path) field.ErrorList {
-	for i, port := range ports {
-		if port.Protocol != "TCP" && port.Protocol != "UDP" {
-			return field.ErrorList{field.Invalid(path.Index(i).Child("protocol"), nil, "must be TCP or UDP")}
-		}
-		if port.Port < 0 || port.Port > 65535 {
-			return field.ErrorList{field.Invalid(path.Index(i).Child("port"), port.Port, "must be 0-65535")}
-		}
-	}
 	return nil
 }

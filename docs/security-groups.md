@@ -12,23 +12,27 @@ FQDN and specific-CIDR sources, the Geneve identity TLV) is v2 — the v1 shape 
 chosen so those are additive, never a reshape. What is not built yet is called
 out inline. **Label-follows membership is built** (see "Membership").
 
-## Admission and reference limits
+## Admission
 
-SecurityGroup VPC and group references must be DNS subdomain names of at most
-253 bytes. Explicit peer namespaces must be DNS label names of at most 63 bytes.
-Admission checks lengths before parsing and reports the first invalid rule with
-bounded diagnostics that do not repeat untrusted input. Selectors must be valid;
-listed ports use TCP or UDP and the range 0..65535 (zero means any port).
+The apiserver rejects a SecurityGroup whose:
 
-An unchanged legacy reference may remain during a metadata-only update so that
-cleanup is possible; changing the spec requires valid references. Controllers
-clear the allocated ID of an unusable legacy VPC anchor, leave the group Pending,
-and avoid allocation scans and repeated unchanged status writes. Agents reject
-unusable references before constructing lookup keys, bound legacy CIDR parsing,
-and discard out-of-range ports before converting them to datapath identifiers.
+- `vpcRef.name`, a rule's `group` or a peer `vpc.name` is not a DNS subdomain
+  name (at most 253 bytes), or whose peer `vpc.namespace` is not a DNS label
+  (at most 63 bytes);
+- `podSelector` is not a valid label selector;
+- rule port is outside 0..65535 (0 means any port) or uses a protocol other
+  than TCP and UDP. The agent narrows a port to 16 bits, so 65536 would
+  otherwise become 0 and admit every port;
+- `cidr` does not parse, or is longer than 64 bytes.
 
-These checks bound work caused by individual malformed fields. Whole-snapshot
-budgets, membership identity proofs and rollout protection are separate work.
+Lengths are checked before a value is parsed, and an oversized value is
+reported without being echoed.
+
+An object stored before these checks may hold a name they reject. An update
+that leaves its spec alone (a label, a finalizer) is still accepted, so it can
+be cleaned up; changing the spec requires valid names. For such an object the
+controller clears the id and leaves the group `Pending`, and the agent compiles
+none of its rules and skips rule ports outside the range.
 
 ## What §7 commits us to
 

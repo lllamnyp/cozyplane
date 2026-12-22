@@ -78,7 +78,7 @@ func (r *SecurityGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// current one.
 	id := sg.Status.ID
 	if !sdnref.ObjectName(sg.Spec.VPCRef.Name) {
-		id = 0 // An unusable legacy anchor must not reserve an ID or start a scan.
+		id = 0 // a name no VPC can have holds no id
 	} else if id == 0 {
 		var err error
 		if id, err = r.allocateID(ctx, &sg); err != nil {

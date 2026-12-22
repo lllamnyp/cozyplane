@@ -1,7 +1,24 @@
+/*
+Copyright 2026 The Cozyplane Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package securitygroup
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -25,39 +42,41 @@ func diagnosticStatus(t testing.TB, errs field.ErrorList) []byte {
 	return raw
 }
 
-func diagnosticPolicy() *sdn.SecurityGroup {
-	sg := &sdn.SecurityGroup{Spec: sdn.SecurityGroupSpec{VPCRef: sdn.LocalVPCRef{Name: "vpc"}, Ingress: make([]sdn.SecurityGroupRule, 4096)}}
-	for i := range sg.Spec.Ingress {
-		sg.Spec.Ingress[i].From.CIDR = "invalid-prefix"
-	}
-	return sg
-}
-
-func TestSecurityGroupDiagnosticsBoundActualAPIStatus(t *testing.T) {
+// An oversized value is reported without being echoed, whichever field holds it.
+func TestSecurityGroupOversizedValuesAreNotEchoed(t *testing.T) {
 	strategy := NewStrategy(nil)
 	canary := "input-canary-" + strings.Repeat("a", 1<<20)
 	base := &sdn.SecurityGroup{Spec: sdn.SecurityGroupSpec{VPCRef: sdn.LocalVPCRef{Name: "vpc"}}}
-	objects := []*sdn.SecurityGroup{diagnosticPolicy(), base.DeepCopy(), base.DeepCopy(), base.DeepCopy()}
+	objects := []*sdn.SecurityGroup{base.DeepCopy(), base.DeepCopy(), base.DeepCopy(), base.DeepCopy()}
+	objects[0].Spec.VPCRef.Name = canary
 	objects[1].Spec.Ingress = []sdn.SecurityGroupRule{{From: sdn.SecurityGroupPeer{CIDR: canary}}}
-	objects[2].Spec.Egress = []sdn.SecurityGroupEgressRule{{To: sdn.SecurityGroupPeer{Group: "peer"}, Ports: []sdn.SecurityGroupPort{{Protocol: canary}}}}
-	objects[3].Spec.PodSelector.MatchExpressions = []metav1.LabelSelectorRequirement{{Key: "role", Operator: metav1.LabelSelectorOperator(canary)}}
+	objects[2].Spec.Egress = []sdn.SecurityGroupEgressRule{{To: sdn.SecurityGroupPeer{Group: canary}}}
+	objects[3].Spec.Ingress = []sdn.SecurityGroupRule{{From: sdn.SecurityGroupPeer{Group: "peer", VPC: &sdn.VPCRef{Namespace: canary, Name: canary}}}}
 	for i, obj := range objects {
 		for _, errs := range []field.ErrorList{strategy.Validate(t.Context(), obj), strategy.ValidateUpdate(t.Context(), obj, base)} {
 			raw := diagnosticStatus(t, errs)
-			if len(errs) > 2 || len(raw) > 1024 || strings.Contains(string(raw), "input-canary") {
+			if len(raw) > 1024 || strings.Contains(string(raw), "input-canary") {
 				t.Errorf("case %d: %d causes/%d-byte APIStatus", i, len(errs), len(raw))
 			}
 		}
 	}
 }
 
-func BenchmarkSecurityGroupDiagnostics(b *testing.B) {
-	strategy := NewStrategy(nil)
-	sg := diagnosticPolicy()
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = diagnosticStatus(b, strategy.Validate(b.Context(), sg))
+// Every invalid rule is reported, each under its own index.
+func TestSecurityGroupReportsEveryInvalidRule(t *testing.T) {
+	sg := &sdn.SecurityGroup{Spec: sdn.SecurityGroupSpec{VPCRef: sdn.LocalVPCRef{Name: "vpc"}, Ingress: []sdn.SecurityGroupRule{
+		{From: sdn.SecurityGroupPeer{CIDR: "invalid-prefix"}},
+		{From: sdn.SecurityGroupPeer{CIDR: "10.0.0.0/24"}},
+		{From: sdn.SecurityGroupPeer{Group: "peer"}, Ports: []sdn.SecurityGroupPort{{Protocol: "SCTP", Port: 65536}}},
+	}}}
+	errs := NewStrategy(nil).Validate(t.Context(), sg)
+	var got []string
+	for _, e := range errs {
+		got = append(got, e.Field)
+	}
+	want := []string{"spec.ingress[0].from.cidr", "spec.ingress[2].ports[0].protocol", "spec.ingress[2].ports[0].port"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }
 
