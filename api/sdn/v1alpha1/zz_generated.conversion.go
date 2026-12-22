@@ -1502,6 +1502,7 @@ func Convert_sdn_PortSpec_To_v1alpha1_PortSpec(in *sdn.PortSpec, out *PortSpec, 
 
 func autoConvert_v1alpha1_PortStatus_To_sdn_PortStatus(in *PortStatus, out *sdn.PortStatus, s conversion.Scope) error {
 	out.Groups = *(*[]int32)(unsafe.Pointer(&in.Groups))
+	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
 	return nil
 }
 
@@ -1512,6 +1513,7 @@ func Convert_v1alpha1_PortStatus_To_sdn_PortStatus(in *PortStatus, out *sdn.Port
 
 func autoConvert_sdn_PortStatus_To_v1alpha1_PortStatus(in *sdn.PortStatus, out *PortStatus, s conversion.Scope) error {
 	out.Groups = *(*[]int32)(unsafe.Pointer(&in.Groups))
+	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
 	return nil
 }
 

@@ -218,8 +218,10 @@ network has no route, no ARP visibility, and never appears in the pod's conntrac
 - Each port gets a **security identity** derived from workload metadata (labels)
   **scoped to its VPC**, so identities never collide or leak across tenants.
 - **`SecurityGroup`** selects ports by metadata and defines ingress/egress in
-  terms of *other security groups*, FQDNs, or external CIDRs — never internal IP
-  ranges.
+  terms of *other security groups* or CIDRs. A CIDR matches a peer by its
+  address wherever the peer is: a pod of the VPC or of a peer by its VPC
+  address, anything else by the address it arrives with. Membership stays by
+  metadata; an address range is only ever a rule's peer.
 - Enforcement is in eBPF at both ends; the Geneve identity TLV lets the
   destination enforce on identity directly.
 - This subsumes what we use Cilium for today. **Cilium compatibility is not a

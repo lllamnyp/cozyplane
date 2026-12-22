@@ -24,6 +24,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -36,12 +37,7 @@ import (
 	"github.com/lllamnyp/cozyplane/internal/sdnref"
 )
 
-// SecurityGroupReconciler allocates each SecurityGroup a per-VPC numeric id
-// (1..MaxSecurityGroupsPerVPC-1 — id MaxSecurityGroupsPerVPC is the reserved
-// north-south pseudo-group in the datapath) and reports readiness. The id is
-// the datapath's wire identity, scoped to the VPC (net), so distinct VPCs reuse
-// the same ids freely. Allocation is a live API read, with the same
-// deterministic duplicate repair as VNI allocation.
+// SecurityGroupReconciler allocates each SecurityGroup an id unique in its VPC and reports readiness.
 type SecurityGroupReconciler struct {
 	client.Client
 
@@ -112,15 +108,13 @@ func (r *SecurityGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	return ctrl.Result{}, nil
 }
 
-// allocateID returns the lowest id in [1, MaxSecurityGroupsPerVPC) not used by
-// another SecurityGroup in the SAME VPC (owner namespace + local VPC name). A
-// live read, like VNI allocation. Returns 0 when the VPC is already full.
+// allocateID returns the lowest id not used by another SecurityGroup of sg's VPC, or 0 when none is free.
 func (r *SecurityGroupReconciler) allocateID(ctx context.Context, sg *sdnv1alpha1.SecurityGroup) (int32, error) {
 	used, err := r.usedIDs(ctx, sg)
 	if err != nil {
 		return 0, err
 	}
-	for id := int32(1); id < sdnv1alpha1.MaxSecurityGroupsPerVPC; id++ {
+	for id := int32(1); id <= sdnv1alpha1.MaxSecurityGroupsPerVPC; id++ {
 		if !used[id] {
 			return id, nil
 		}
@@ -186,15 +180,7 @@ func (r *SecurityGroupReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// PortMembershipReconciler resolves a Port's SecurityGroup membership from the
-// pod's LIVE labels, writing the group ids into Port.status.groups — the input
-// the agent folds into the datapath membership bitmap. Membership FOLLOWS
-// labels (docs/security-groups.md § Membership): it is recomputed on Port
-// creation, on any SecurityGroup change in the Port's VPC, and on the pod's own
-// label edits — the contract NetworkPolicy has always had. The CNI's pod-labels
-// annotation is only the fallback for when the Port has no live pod (a
-// persistent VM Port between launchers; a CRD-mode install with no pod access),
-// so membership holds steady instead of collapsing to "no groups".
+// PortMembershipReconciler resolves a Port's SecurityGroup membership from its pod's labels into Port.status.groups.
 type PortMembershipReconciler struct {
 	client.Client
 }
@@ -250,7 +236,26 @@ func (r *PortMembershipReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	slices.Sort(ids)
 
-	if slices.Equal(port.Status.Groups, ids) {
+	// The condition appears once a Port is over the limit, and stays to report that it is back within it.
+	over := len(ids) - sdnv1alpha1.MaxSecurityGroupsPerPort
+	changed := false
+	if over > 0 || apimeta.FindStatusCondition(port.Status.Conditions, sdnv1alpha1.PortConditionGroupsEnforced) != nil {
+		cond := metav1.Condition{
+			Type:               sdnv1alpha1.PortConditionGroupsEnforced,
+			Status:             metav1.ConditionTrue,
+			Reason:             "WithinLimit",
+			ObservedGeneration: port.Generation,
+		}
+		if over > 0 {
+			cond.Status = metav1.ConditionFalse
+			cond.Reason = "TooManyGroups"
+			cond.Message = fmt.Sprintf("%d SecurityGroups select this Port; the %d with the lowest ids are enforced", len(ids), sdnv1alpha1.MaxSecurityGroupsPerPort)
+			// Rules only admit, so leaving groups out closes the Port further.
+			ids = ids[:sdnv1alpha1.MaxSecurityGroupsPerPort]
+		}
+		changed = apimeta.SetStatusCondition(&port.Status.Conditions, cond)
+	}
+	if slices.Equal(port.Status.Groups, ids) && !changed {
 		return ctrl.Result{}, nil
 	}
 	port.Status.Groups = ids

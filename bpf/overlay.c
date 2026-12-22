@@ -159,18 +159,28 @@ struct cozy_mac {
                                  // originated (kubelet) reaches the bridge unmarked and exempt
 #define TUN_F_GATEWAY  (1 << 23) // top bit of the Geneve VNI; real VNIs are < 2^23
 
-// Security-group identity TLV (docs/security-groups.md, v2 stage B). The source
-// node stamps the source pod's authoritative {net, group bitmap} into a Geneve
-// option on cross-node encap, so a destination trusts the source's identity
-// across a VPC-peering trust boundary instead of inferring it from a spoofable
-// source IP. Read in from_overlay (the only place tunnel metadata is visible).
-#define SG_OPT_CLASS 0xC0FE // cozyplane private Geneve option class
-#define SG_OPT_TYPE  1
+// Security-group identity TLV (docs/security-groups.md). The source node stamps
+// a grouped source pod's net, taken from its veth, into a Geneve option on
+// cross-node encap. The destination reads the source's groups from its own
+// sg_members under that net. Read in from_overlay, the only place tunnel
+// metadata is visible.
+#define SG_OPT_CLASS  0xC0FE // cozyplane private Geneve option class
+#define SG_OPT_TYPE_V1 1     // {src_net, u64 group bitmap}: still accepted, bitmap ignored
+#define SG_OPT_TYPE    3
 struct sg_geneve_opt {
 	__be16 opt_class;
 	__u8 type;
-	__u8 length;   // in 4-byte units of opt_data: 12 bytes -> 3
+	__u8 length;   // in 4-byte units of opt_data: 4 bytes -> 1
 	__u32 src_net; // host order (both ends are cozyplane)
+} __attribute__((packed));
+
+// sg_geneve_opt_v1 is the option a node from before SG_OPT_TYPE sends; it is
+// also the read buffer, since reading fails on options larger than the buffer.
+struct sg_geneve_opt_v1 {
+	__be16 opt_class;
+	__u8 type;
+	__u8 length;
+	__u32 src_net;
 	__u64 srcmap;
 } __attribute__((packed));
 
@@ -1076,71 +1086,71 @@ static __always_inline void count_ns_denied(__u32 net, int mech)
 	c->ns_denied[mech]++;
 }
 
-// Security groups (intra-VPC policy, #7). Enforcement is destination-side, in
-// to_pod — the one delivery hook every east-west path already traverses, so it
-// is placement-independent with no Geneve TLV yet. A port's membership is a
-// bitmap of group ids; id 0 is unused (a zero bitmap = "no groups" = legacy
-// allow-all intra-VPC), real ids run 1..SG_WORLD-1, and SG_WORLD (63) is the
-// reserved pseudo-group for north-south (bridge/floating) sources matched by a
-// cidr rule — so the same "allowed & srcmap" test covers both source kinds.
-#define SG_WORLD 63
+// Security groups (docs/security-groups.md). A port is a member of up to
+// SG_MAX_PER_PORT groups, each a u16 id allocated per net; a port in no group is
+// not filtered. Enforcement is destination-side for traffic between VPC pods
+// and at the north-south DNAT and SNAT points for traffic across the boundary.
+#define SG_MAX_PER_PORT 16
 
-// sg_members: (net, VPC IP) -> u64 group bitmap. Absent/zero for both the
-// destination (no groups) short-circuits to allow.
+// sg_ids is a port's groups: ascending ids, zero-terminated when short.
+struct sg_ids {
+	__u16 id[SG_MAX_PER_PORT];
+};
+
+// sg_members: (net, VPC IP) -> the port's groups. Absent means no groups.
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__type(key, struct local_key);
-	__type(value, __u64);
+	__type(value, struct sg_ids);
 	__uint(max_entries, 65536);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } sg_members SEC(".maps");
 
-// sg_rules: (dst-net, src-net, dst-group, proto, dst-port) -> u64 allowed-source
-// bitmap, in src-net's id space. src_net == net for a same-VPC rule; for a
-// peered-group rule it is the peer VPC's VNI (so peer group ids don't collide
-// with same-VPC ids). port 0 is the any-port rule. The value's bits are source
-// group ids (a group rule) and/or SG_WORLD (a cidr rule).
+// sg_rules: presence admits src_group (an id in src_net) to group on
+// (proto, port). src_net == net for a same-VPC rule and is the peer's VNI for a
+// peered-group rule. port 0 is the any-port rule.
 struct sg_rule_key {
-	__u32 net;     // destination net
-	__u32 src_net; // source net (peer VNI for a peer rule)
-	__u16 group;   // destination group id
-	__u16 port;    // destination port, network order; 0 = any port
-	__u8 proto;    // IPPROTO_TCP / IPPROTO_UDP
-	__u8 pad[3];
+	__u32 net;       // destination net
+	__u32 src_net;   // source net
+	__u16 group;     // destination group id
+	__u16 src_group; // source group id
+	__u16 port;      // destination port, network order; 0 = any port
+	__u8 proto;      // IPPROTO_TCP / IPPROTO_UDP
+	__u8 pad;
 };
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__type(key, struct sg_rule_key);
-	__type(value, __u64);
-	__uint(max_entries, 65536);
+	__type(value, __u8);
+	__uint(max_entries, 262144);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } sg_rules SEC(".maps");
 
-// sg_egress is the mirror of sg_rules keyed from the SOURCE side (v2 egress):
-// (src-net, dst-net, src-group, proto, dst-port) -> the bitmap of destination
-// groups (in dst-net's id space) that source group may reach. Grouping makes a
-// pod's east-west egress default-deny too, so a flow A->B is delivered only when
-// B's ingress admits A (sg_rules) AND A's egress admits B (sg_egress).
+// sg_egress is sg_rules from the source side: presence lets group (an id in
+// src_net) send to dst_group (an id in dst_net) on (proto, port).
 struct sg_egress_key {
-	__u32 src_net; // source net
-	__u32 dst_net; // destination net (peer VNI for a peer egress rule)
-	__u16 group;   // source group id
-	__u16 port;    // destination port, network order; 0 = any port
-	__u8 proto;    // IPPROTO_TCP / IPPROTO_UDP
-	__u8 pad[3];
+	__u32 src_net;
+	__u32 dst_net;
+	__u16 group;     // source group id
+	__u16 dst_group; // destination group id
+	__u16 port;      // destination port, network order; 0 = any port
+	__u8 proto;      // IPPROTO_TCP / IPPROTO_UDP
+	__u8 pad;
 };
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__type(key, struct sg_egress_key);
-	__type(value, __u64);
-	__uint(max_entries, 65536);
+	__type(value, __u8);
+	__uint(max_entries, 262144);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } sg_egress SEC(".maps");
 
 // sg_drops meters policy drops per VPC (net), PERCPU and agent-seeded like
-// vpc_counters — the observability the #2 metering foundation wants.
+// vpc_counters.
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
 	__type(key, __u32); // net (VNI)
@@ -1149,49 +1159,37 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } sg_drops SEC(".maps");
 
-// sg_cidr admits north-south (bridge/floating) callers by a specific source CIDR
-// (security groups v2 stage 2). LPM on the client address, with the destination
-// (net, proto, port) fully specified ahead of it — the same composite-LPM shape
-// as `remotes`/`networks` (a fully-matched entry has prefixlen 64 + client
-// prefix). The value is the bitmap of destination groups that admit the matched
-// CIDR for that (net, proto, port); the datapath ANDs it with the pod's own
-// group bitmap. The all-addresses CIDR keeps its stage-1 SG_WORLD path.
+// sg_cidr: presence admits a source address to group on (proto, port). LPM on
+// the address behind 96 fixed bits; a v4 range is in NAT64 form. The address is
+// the peer's own: a VPC address for a pod of the VPC or a peer, the client's
+// for traffic across the boundary.
+#define SG_CIDR_FIXED 96
 struct sg_cidr_key {
-	__u32 prefixlen; // 64 (net+port+proto) + client prefix bits
-	__u32 net;       // destination net
-	__u16 port;      // destination port, network order
+	__u32 prefixlen; // SG_CIDR_FIXED + address prefix bits
+	__u32 net;       // the group's net
+	__u16 group;     // the group the rule belongs to
+	__u16 port;      // destination port, network order; 0 = any port
 	__u16 proto;     // low byte = IPPROTO_TCP / IPPROTO_UDP
-	struct addr128 client;
+	__u16 pad;
+	struct addr128 addr;
 };
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
 	__type(key, struct sg_cidr_key);
-	__type(value, __u64);
-	__uint(max_entries, 16384);
+	__type(value, __u8);
+	__uint(max_entries, 262144);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } sg_cidr SEC(".maps");
 
-// sg_egress_cidr is the egress twin of sg_cidr (v2 north-south egress): a grouped
-// pod's off-VPC (gateway) egress is default-deny, and a `to: {cidr}` rule opens
-// specific external destinations. LPM on the DESTINATION address, with
-// {src_net, proto, dst_port} fully specified ahead of it; the value is the
-// bitmap of SOURCE groups that may egress to that CIDR. Enforced source-side in
-// from_pod (the destination is off-VPC — no to_pod to check at).
-struct sg_egress_cidr_key {
-	__u32 prefixlen; // 64 (src_net+port+proto) + destination prefix bits
-	__u32 src_net;   // source net
-	__u16 port;      // destination port, network order
-	__u16 proto;     // low byte = IPPROTO_TCP / IPPROTO_UDP
-	struct addr128 dest;
-};
-
+// sg_egress_cidr is sg_cidr for egress: presence lets group send to a
+// destination address on (proto, port).
 struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
-	__type(key, struct sg_egress_cidr_key);
-	__type(value, __u64);
-	__uint(max_entries, 16384);
+	__type(key, struct sg_cidr_key);
+	__type(value, __u8);
+	__uint(max_entries, 262144);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } sg_egress_cidr SEC(".maps");
@@ -1211,8 +1209,8 @@ static __attribute__((noinline)) void count_sg_drop(__u32 net)
 //
 // The default network's own policy maps: the SecurityGroups enforcement shape
 // (destination-side in to_pod, TCP SYN-gate), but NOT the SG maps — NP needs
-// per-direction isolation, label-follows membership, and an identity space a
-// 62-id bitmap can't hold. Identities are u64 label-set hashes computed by the
+// per-direction isolation, label-follows membership, and identities that are
+// not allocated per group. Identities are u64 label-set hashes computed by the
 // agent; they never cross the wire (the destination node resolves the source's
 // identity from its own np_ident), so no TLV and no allocation coordination.
 
@@ -1709,85 +1707,93 @@ static __attribute__((noinline)) void hf_pin_local(struct np_scratch_val *s)
 	bpf_map_update_elem(&hf_ct, &s->ck, &one, BPF_ANY);
 }
 
-// sg_query is the fully-initialized argument to sg_admit: a single PTR_TO_STACK
-// keeps the BPF-to-BPF call verifier-friendly (multiple scalar args tripped a
-// register-liveness check on the 6.12 verifier).
+// sg_query is the argument of sg_admit and sg_egress_admit, one pointer because
+// several scalar arguments to a BPF-to-BPF call tripped the 6.12 verifier.
 struct sg_query {
-	struct local_key dst; // net + destination VPC IP
-	__u32 src_net;        // the source's net (peer VNI across a peering)
-	__u64 srcmap;         // the source's group bitmap (0 = ungrouped)
+	struct local_key dst; // destination net and VPC IP
+	struct local_key src; // source net and address
 	__u16 dport;          // destination port, network order
 	__u8 proto;           // IPPROTO_TCP / IPPROTO_UDP
-	__u8 pad[1];
+	__u8 outside;         // the source is outside the VPC and its peers: it has no groups
 };
 
-// sg_admit decides whether the queried packet is permitted. Returns 1 (allow)
-// when the destination is in no group (legacy) or a rule of one of its groups
-// admits the source; 0 (deny) otherwise. Noinline and near-stack-free (one key
-// at a time), so to_pod's already-heavy frame stays within the combined
-// call-stack limit — like count_dir.
-static __attribute__((noinline)) int sg_admit(struct sg_query *q)
+// sg_cidr_hit reports whether map admits addr for (net, group, proto, port) or
+// for any port.
+static __always_inline int sg_cidr_hit(void *map, __u32 net, __u16 group, __u8 proto, __u16 port, struct addr128 *addr)
 {
-	__u64 *dm = bpf_map_lookup_elem(&sg_members, &q->dst);
-	if (!dm || !*dm)
-		return 1; // destination is in no group -> legacy allow
-	__u64 dstmap = *dm;
-	__u64 allowed = 0;
-	struct sg_rule_key rk = { .net = q->dst.net, .src_net = q->src_net, .proto = q->proto };
-#pragma unroll
-	for (int g = 1; g < SG_WORLD; g++) {
-		if (!(dstmap & (1ULL << g)))
-			continue;
-		rk.group = g;
-		rk.port = q->dport;
-		__u64 *r = bpf_map_lookup_elem(&sg_rules, &rk);
-		if (r)
-			allowed |= *r;
-		rk.port = 0; // any-port rule for this (group, proto)
-		__u64 *r0 = bpf_map_lookup_elem(&sg_rules, &rk);
-		if (r0)
-			allowed |= *r0;
-	}
-	return (allowed & q->srcmap) ? 1 : 0;
+	struct sg_cidr_key ck = { .prefixlen = SG_CIDR_FIXED + 128, .net = net, .group = group, .port = port, .proto = proto };
+	ck.addr = *addr;
+	if (bpf_map_lookup_elem(map, &ck))
+		return 1;
+	ck.port = 0;
+	return bpf_map_lookup_elem(map, &ck) != NULL;
 }
 
-// sg_egress_query is the argument to sg_egress_admit: the source's groups (to
-// iterate) and the destination's groups (to intersect the rules against).
-struct sg_egress_query {
-	__u32 src_net;
-	__u32 dst_net;
-	__u64 srcmap; // source's group bitmap (the subject)
-	__u64 dstmap; // destination's group bitmap
-	__u16 dport;
-	__u8 proto;
-	__u8 pad[5];
-};
-
-// sg_egress_admit is the mirror of sg_admit for the egress direction: it iterates
-// the SOURCE's groups and admits if one of their egress rules names a group the
-// destination is in. An ungrouped source is unrestricted (legacy allow), like an
-// ungrouped destination is for ingress. Same noinline/one-key shape as sg_admit.
-static __attribute__((noinline)) int sg_egress_admit(struct sg_egress_query *q)
+// sg_admit is the ingress verdict: 1 when the destination is in no group, or a
+// rule of one of its groups admits the source by group or by address.
+static __attribute__((noinline)) int sg_admit(struct sg_query *q)
 {
-	if (!q->srcmap)
-		return 1; // ungrouped source -> egress unrestricted
-	__u64 allowed = 0;
-	struct sg_egress_key rk = { .src_net = q->src_net, .dst_net = q->dst_net, .proto = q->proto };
-#pragma unroll
-	for (int g = 1; g < SG_WORLD; g++) {
-		if (!(q->srcmap & (1ULL << g)))
+	struct sg_ids *dm = bpf_map_lookup_elem(&sg_members, &q->dst);
+	if (!dm || !dm->id[0])
+		return 1;
+	struct sg_ids *sm = NULL;
+	if (!q->outside)
+		sm = bpf_map_lookup_elem(&sg_members, &q->src);
+	for (int i = 0; i < SG_MAX_PER_PORT; i++) {
+		__u16 g = dm->id[i];
+		if (!g)
+			break;
+		if (sg_cidr_hit(&sg_cidr, q->dst.net, g, q->proto, q->dport, &q->src.ip))
+			return 1;
+		if (!sm)
 			continue;
-		rk.group = g;
-		rk.port = q->dport;
-		__u64 *r = bpf_map_lookup_elem(&sg_egress, &rk);
-		if (r)
-			allowed |= *r;
-		rk.port = 0; // any-port rule for this (group, proto)
-		__u64 *r0 = bpf_map_lookup_elem(&sg_egress, &rk);
-		if (r0)
-			allowed |= *r0;
+		struct sg_rule_key rk = { .net = q->dst.net, .src_net = q->src.net, .group = g, .proto = q->proto };
+		for (int j = 0; j < SG_MAX_PER_PORT; j++) {
+			rk.src_group = sm->id[j];
+			if (!rk.src_group)
+				break;
+			rk.port = q->dport;
+			if (bpf_map_lookup_elem(&sg_rules, &rk))
+				return 1;
+			rk.port = 0;
+			if (bpf_map_lookup_elem(&sg_rules, &rk))
+				return 1;
+		}
 	}
-	return (allowed & q->dstmap) ? 1 : 0;
+	return 0;
+}
+
+// sg_egress_admit is the egress verdict between VPC pods: 1 when the source is
+// in no group, or a rule of one of its groups admits the destination by group
+// or by address.
+static __attribute__((noinline)) int sg_egress_admit(struct sg_query *q)
+{
+	struct sg_ids *sm = bpf_map_lookup_elem(&sg_members, &q->src);
+	if (!sm || !sm->id[0])
+		return 1;
+	struct sg_ids *dm = bpf_map_lookup_elem(&sg_members, &q->dst);
+	for (int i = 0; i < SG_MAX_PER_PORT; i++) {
+		__u16 g = sm->id[i];
+		if (!g)
+			break;
+		if (sg_cidr_hit(&sg_egress_cidr, q->src.net, g, q->proto, q->dport, &q->dst.ip))
+			return 1;
+		if (!dm)
+			continue;
+		struct sg_egress_key rk = { .src_net = q->src.net, .dst_net = q->dst.net, .group = g, .proto = q->proto };
+		for (int j = 0; j < SG_MAX_PER_PORT; j++) {
+			rk.dst_group = dm->id[j];
+			if (!rk.dst_group)
+				break;
+			rk.port = q->dport;
+			if (bpf_map_lookup_elem(&sg_egress, &rk))
+				return 1;
+			rk.port = 0;
+			if (bpf_map_lookup_elem(&sg_egress, &rk))
+				return 1;
+		}
+	}
+	return 0;
 }
 
 // sg_l4 reads the destination port and decides whether a packet should be gated
@@ -1819,74 +1825,48 @@ static __always_inline int sg_l4(struct __sk_buff *skb, __u8 proto, __u32 l4off,
 	return 0;
 }
 
-// ns_sg_admit decides whether a north-south (bridge/floating) TCP/UDP packet to
-// a grouped VPC pod is permitted (security groups v2, from.cidr). Grouping makes
-// north-south default-deny like east-west; a `from: {cidr}` rule reopens it. The
-// source identity is the reserved SG_WORLD pseudo-group (0.0.0.0/0), so a
-// `from: {cidr: 0.0.0.0/0}` rule (which the agent compiles to the SG_WORLD bit)
-// admits it. An ungrouped pod always passes (sg_admit short-circuits on an empty
-// member bitmap). The caller gates on NS_MARK, so node-originated plumbing
-// (kubelet probes — invariant #7), which never carries the mark, is never
-// reached. dport is network order.
+// ns_sg_admit is the ingress verdict for a TCP/UDP packet that crosses the VPC
+// boundary to a VPC pod: only a cidr rule covering the client admits it. The
+// caller gates on NS_MARK, so node-originated plumbing (kubelet probes) never
+// reaches this. dport is network order.
 static __always_inline int ns_sg_admit(__u32 net, struct addr128 vpc_ip, struct addr128 client, __u8 proto, __u16 dport)
 {
-	// The all-addresses CIDR (stage 1): sg_admit with the SG_WORLD pseudo-group.
-	// Returns 1 for an ungrouped pod too, so the specific-CIDR path below only
-	// runs for a grouped pod with no 0.0.0.0/0 rule.
 	struct sg_query q = {
 		.dst = { .net = net, .ip = vpc_ip },
-		.src_net = net,
-		.srcmap = (1ULL << SG_WORLD),
+		.src = { .net = net, .ip = client },
 		.dport = dport,
 		.proto = proto,
+		.outside = 1,
 	};
-	if (sg_admit(&q))
-		return 1;
-
-	// Specific ranges (stage 2): an sg_cidr LPM entry whose group bitmap
-	// intersects the pod's own groups admits this client. Two lookups: the exact
-	// destination port and the any-port (0) rule.
-	struct local_key mk = { .net = net, .ip = vpc_ip };
-	__u64 *dm = bpf_map_lookup_elem(&sg_members, &mk);
-	if (!dm)
-		return 0;
-	__u64 dstmap = *dm;
-	struct sg_cidr_key ck = { .prefixlen = 64 + 128, .net = net, .port = dport, .proto = proto, .client = client };
-	__u64 *b = bpf_map_lookup_elem(&sg_cidr, &ck);
-	if (b && (*b & dstmap))
-		return 1;
-	ck.port = 0;
-	b = bpf_map_lookup_elem(&sg_cidr, &ck);
-	if (b && (*b & dstmap))
-		return 1;
-	return 0;
+	return sg_admit(&q);
 }
 
-// ns_egress_ok decides whether a grouped source pod may egress off-VPC to p->dst
-// (v2 north-south egress). Default-deny for a grouped pod; a `to: {cidr}` rule
-// (an sg_egress_cidr entry whose group bitmap intersects the pod's groups) opens
-// it. Ungrouped pods and non-gated packets (a reply — TCP with ACK — or a
-// non-TCP/UDP packet) pass. Inlined and loop-free (one sg_members lookup + up to
-// two LPM lookups) because from_pod cannot host a BPF-to-BPF call.
+// ns_egress_ok is the egress verdict for a packet a VPC pod sends off-VPC: 1
+// for a pod in no group, a reply or a non-TCP/UDP packet, and for a destination
+// a cidr rule of one of the pod's groups covers. Inlined because from_pod
+// cannot host a BPF-to-BPF call.
 static __always_inline int ns_egress_ok(struct __sk_buff *skb, __u32 srcnet, int is_v6, __u8 proto, struct addr128 src, struct addr128 dst)
 {
 	struct local_key sk = { .net = srcnet, .ip = src };
-	__u64 *sm = bpf_map_lookup_elem(&sg_members, &sk);
-	if (!sm || !*sm)
-		return 1; // ungrouped source -> egress unrestricted
+	struct sg_ids *sm = bpf_map_lookup_elem(&sg_members, &sk);
+	if (!sm || !sm->id[0])
+		return 1;
 	__u16 dport;
 	__u32 l4off = is_v6 ? (ETH_HLEN + 40) : (ETH_HLEN + 20);
 	if (!sg_l4(skb, proto, l4off, &dport))
-		return 1; // a reply or non-TCP/UDP -> not gated
-	__u64 srcmap = *sm;
-	struct sg_egress_cidr_key ck = { .prefixlen = 64 + 128, .src_net = srcnet, .port = dport, .proto = proto, .dest = dst };
-	__u64 *b = bpf_map_lookup_elem(&sg_egress_cidr, &ck);
-	if (b && (*b & srcmap))
 		return 1;
-	ck.port = 0;
-	b = bpf_map_lookup_elem(&sg_egress_cidr, &ck);
-	if (b && (*b & srcmap))
-		return 1;
+	struct sg_cidr_key ck = { .prefixlen = SG_CIDR_FIXED + 128, .net = srcnet, .proto = proto, .addr = dst };
+	for (int i = 0; i < SG_MAX_PER_PORT; i++) {
+		ck.group = sm->id[i];
+		if (!ck.group)
+			break;
+		ck.port = dport;
+		if (bpf_map_lookup_elem(&sg_egress_cidr, &ck))
+			return 1;
+		ck.port = 0;
+		if (bpf_map_lookup_elem(&sg_egress_cidr, &ck))
+			return 1;
+	}
 	return 0;
 }
 
@@ -2318,7 +2298,7 @@ static __always_inline int arp_gateway(struct __sk_buff *skb)
 // encap sets the Geneve tunnel key and redirects to the Geneve device. tunnel_id
 // is the destination network so the receiver can demux by VNI; the gateway flag
 // rides the top VNI bit for the receiver's anti-spoof re-mark.
-static __always_inline int encap_sg(struct __sk_buff *skb, __u32 dstnet, __u32 node_ip, __u32 gw, __u32 srcnet, __u64 srcmap)
+static __always_inline int encap_sg(struct __sk_buff *skb, __u32 dstnet, __u32 node_ip, __u32 gw, __u32 srcnet, int grouped)
 {
 	__u32 geneve = cfg(CFG_GENEVE_IFINDEX);
 	if (!geneve)
@@ -2333,15 +2313,14 @@ static __always_inline int encap_sg(struct __sk_buff *skb, __u32 dstnet, __u32 n
 	tkey.remote_ipv4 = node_ip;
 	if (bpf_skb_set_tunnel_key(skb, &tkey, sizeof(tkey), BPF_F_ZERO_CSUM_TX) < 0)
 		return TC_ACT_SHOT;
-	// Stamp the source pod's authoritative group identity (stage B), but only
-	// for a grouped source — the common ungrouped case pays nothing.
-	if (srcmap) {
+	// Stamp the source pod's net, but only for a grouped source: the common
+	// ungrouped case pays nothing.
+	if (grouped) {
 		struct sg_geneve_opt opt = {
 			.opt_class = bpf_htons(SG_OPT_CLASS),
 			.type = SG_OPT_TYPE,
-			.length = 3,
+			.length = 1,
 			.src_net = srcnet,
-			.srcmap = srcmap,
 		};
 		bpf_skb_set_tunnel_opt(skb, (void *)&opt, sizeof(opt));
 	}
@@ -5480,8 +5459,8 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 	// Source-address RPF (docs/security-groups.md § anti-spoof). A VPC pod's
 	// SecurityGroup identity is keyed on its source IP (sg_members[{net,src}]),
 	// so a pod forging a co-VPC neighbour's address would inherit that
-	// neighbour's groups — on every path, since the cross-node TLV's srcmap is
-	// itself computed from this (spoofable) p.src. Authenticate it here, at the
+	// neighbour's groups — on every path, since the destination node reads the
+	// source's groups by this (spoofable) p.src too. Authenticate it here, at the
 	// origin veth: the source must own the address it claims — locals[{srcnet,
 	// p.src}] must resolve to THIS veth. A forged co-VPC IP maps to a different
 	// veth (or nothing); drop it before it can influence any downstream
@@ -5741,18 +5720,16 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 		}
 	}
 
-	// Remote destination in the same network (or a peer): encapsulate. Stamp
-	// the source pod's authoritative group identity (stage B) so the receiver
-	// trusts it across a peering. srcnet/p.src are the source node's own view
-	// (from the veth's `ports` entry), not the (spoofable) claimed source.
+	// Remote destination in the same network (or a peer): encapsulate. Stamp a
+	// grouped source pod's net so the receiver trusts it across a peering.
+	// srcnet is the source node's own view (the veth's `ports` entry).
 	__u32 *node_ip = remote_of(dstnet, p.dst);
 	if (node_ip) {
-		__u64 srcmap = 0;
+		int grouped = 0;
 		if (srcnet && !is_gw) {
 			struct local_key sk = { .net = srcnet, .ip = p.src };
-			__u64 *sm = bpf_map_lookup_elem(&sg_members, &sk);
-			if (sm)
-				srcmap = *sm;
+			if (bpf_map_lookup_elem(&sg_members, &sk))
+				grouped = 1;
 		}
 		// Node-originated to a REMOTE POD (a hostNetwork pod resolving
 		// cluster DNS via socket-LB is exactly this): the one node-origin
@@ -5766,7 +5743,7 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 		    bpf_map_lookup_elem(&hf_self, &p.src) &&
 		    !bpf_map_lookup_elem(&np_nodes, &p.dst))
 			bpf_tail_call(skb, &lb_prog, 3);
-		return encap_sg(skb, dstnet, *node_ip, is_gw, srcnet, srcmap);
+		return encap_sg(skb, dstnet, *node_ip, is_gw, srcnet, grouped);
 	}
 
 	// A default-network pod addressing a *node* (its reply to a hostNetwork
@@ -5924,8 +5901,8 @@ int cozyplane_to_pod(struct __sk_buff *skb)
 	// is dropped once the destination is grouped (AWS-shaped default-deny).
 	//
 	// SG_OK means from_overlay already enforced this cross-node packet
-	// authoritatively from the source's Geneve TLV (stage B) — skip the
-	// (spoofable) inference here rather than re-check it.
+	// with the source net from the Geneve TLV — skip the inferred net here
+	// rather than re-check it.
 	//
 	// A VPC pod acting as its net's gateway transits off-VPC egress: the packet
 	// arrives on the gateway's veth (dstnet is the gateway's net) but its
@@ -5939,34 +5916,16 @@ int cozyplane_to_pod(struct __sk_buff *skb)
 		__u16 dport;
 		__u32 l4off = p.is_v6 ? (ETH_HLEN + 40) : (ETH_HLEN + 20);
 		if (sg_l4(skb, p.proto, l4off, &dport)) {
-			// The source's groups live under the source's OWN net (srcnet ==
-			// dstnet intra-VPC; the peer's VNI across a peering), and peer-group
-			// rules are keyed by that src_net — so a peered group matches.
-			struct local_key sk = { .net = srcnet, .ip = p.src };
-			__u64 *sm = bpf_map_lookup_elem(&sg_members, &sk);
-			__u64 srcmap = sm ? *sm : 0;
-			struct local_key dk = { .net = dstnet, .ip = p.dst };
-			__u64 *dmp = bpf_map_lookup_elem(&sg_members, &dk);
-			__u64 dstmap = dmp ? *dmp : 0;
-			// Ingress: the destination's groups must admit the source.
+			// The source's groups live under its own net (the peer's VNI across
+			// a peering). A flow is delivered only if the destination's ingress
+			// and the source's egress both admit it.
 			struct sg_query q = {
 				.dst = { .net = dstnet, .ip = p.dst },
-				.src_net = srcnet,
-				.srcmap = srcmap,
+				.src = { .net = srcnet, .ip = p.src },
 				.dport = dport,
 				.proto = p.proto,
 			};
-			// Egress: the source's groups must admit the destination (v2). A flow
-			// is delivered only if both directions allow.
-			struct sg_egress_query eq = {
-				.src_net = srcnet,
-				.dst_net = dstnet,
-				.srcmap = srcmap,
-				.dstmap = dstmap,
-				.dport = dport,
-				.proto = p.proto,
-			};
-			if (!sg_admit(&q) || !sg_egress_admit(&eq)) {
+			if (!sg_admit(&q) || !sg_egress_admit(&q)) {
 				count_sg_drop(dstnet);
 				return TC_ACT_SHOT;
 			}
@@ -6090,39 +6049,25 @@ int cozyplane_from_overlay(struct __sk_buff *skb)
 		if (gw) {
 			skb->mark = GW_MARK;
 		} else {
-			// Authoritative security-group enforcement (stage B): a grouped
-			// source stamped its {net, groups} in a Geneve option. Enforce it
-			// here — the only place the tunnel metadata is readable — and mark
-			// it done so to_pod won't re-check via (spoofable) inference. An
-			// ungrouped source carries no option and falls through to to_pod's
-			// same-node/inference path.
-			struct sg_geneve_opt opt;
-			if (bpf_skb_get_tunnel_opt(skb, (void *)&opt, sizeof(opt)) >= (int)sizeof(opt) &&
-			    opt.opt_class == bpf_htons(SG_OPT_CLASS) && opt.type == SG_OPT_TYPE) {
+			// A grouped source's node stamped its net in a Geneve option.
+			// Enforce here, the only place the tunnel metadata is readable,
+			// and mark it done so to_pod won't re-check with an inferred net.
+			// An ungrouped source carries no option and falls through to
+			// to_pod.
+			struct sg_geneve_opt_v1 opt;
+			int ol = bpf_skb_get_tunnel_opt(skb, (void *)&opt, sizeof(opt));
+			if (ol >= (int)sizeof(struct sg_geneve_opt) && opt.opt_class == bpf_htons(SG_OPT_CLASS) &&
+			    (opt.type == SG_OPT_TYPE || opt.type == SG_OPT_TYPE_V1)) {
 				__u16 dport;
 				__u32 l4off = p.is_v6 ? (ETH_HLEN + 40) : (ETH_HLEN + 20);
 				if (sg_l4(skb, p.proto, l4off, &dport)) {
-					struct local_key dk = { .net = vni, .ip = p.dst };
-					__u64 *dmp = bpf_map_lookup_elem(&sg_members, &dk);
-					__u64 dstmap = dmp ? *dmp : 0;
-					// Ingress: dst's groups admit the (TLV-authoritative) source.
 					struct sg_query q = {
 						.dst = { .net = vni, .ip = p.dst },
-						.src_net = opt.src_net,
-						.srcmap = opt.srcmap,
+						.src = { .net = opt.src_net, .ip = p.src },
 						.dport = dport,
 						.proto = p.proto,
 					};
-					// Egress: the source's groups admit the destination (v2).
-					struct sg_egress_query eq = {
-						.src_net = opt.src_net,
-						.dst_net = vni,
-						.srcmap = opt.srcmap,
-						.dstmap = dstmap,
-						.dport = dport,
-						.proto = p.proto,
-					};
-					if (!sg_admit(&q) || !sg_egress_admit(&eq)) {
+					if (!sg_admit(&q) || !sg_egress_admit(&q)) {
 						count_sg_drop(vni);
 						return TC_ACT_SHOT;
 					}

@@ -39,7 +39,7 @@ none of its rules and skips rule ports outside the range.
 - A **security identity** per port, derived from workload metadata, **scoped to
   its VPC** — identities never collide or leak across tenants.
 - **`SecurityGroup`** selects ports by metadata; rules reference *other
-  groups*, FQDNs, or external CIDRs — never internal IP ranges.
+  groups* or CIDRs.
 - Enforcement in eBPF at both universal hooks; placement-independent.
 - Cilium compatibility is a non-goal; k8s `NetworkPolicy` stays honored on the
   default/system network only.
@@ -62,7 +62,7 @@ spec:
   ingress:
     - from: {group: lb}             # another group in the same VPC
       ports: [{protocol: TCP, port: 8080}]
-    - from: {cidr: 0.0.0.0/0}       # north-south (bridge/floating) callers
+    - from: {cidr: 0.0.0.0/0}       # any address, inside the VPC or outside
       ports: [{protocol: TCP, port: 443}]
 ```
 
@@ -91,11 +91,8 @@ Semantics, deliberately AWS-shaped:
   destination's VPC and is **dropped once the destination is grouped** — the
   AWS-shaped default-deny (chosen 2026-07-06). Until a v2 peer-group rule admits
   it, grouping a pod closes it to peered VPCs.
-- `from.cidr` (north-south sources) is **rejected in v1** — the datapath
-  scaffolding (a reserved "world" pseudo-group, id 63) and the API field are in
-  place, but floating-path enforcement is not wired, so v1 rejects a cidr rule
-  rather than advertise one that wouldn't restrict. North-south cidr (starting
-  with `0.0.0.0/0`/`::/0`, then LPM for specific ranges) and FQDN rules are v2.
+- `from.cidr` and `to.cidr` match a peer by address, wherever it is — see
+  "CIDR rules" below.
 
 ## Membership: how a pod lands in a group
 
@@ -126,72 +123,137 @@ a reconcile; no pod restart.
   *input* to membership changed. A pod losing its group loses admission on its
   next new flow (established TCP is not torn down — the SYN-gate has no
   conntrack to revoke; the same is true of NetworkPolicy).
-- The **numeric group id** is allocated by the controller per VPC. id 0 = "no
-  groups, legacy allow"; ids **1..62** are real groups; id **63 is reserved**
-  as the north-south "world" pseudo-group (v2). Membership is a `u64` bitmap in
-  the datapath. Allocation lives in `SecurityGroup.status.id`, assigned like
-  VNIs (live-read allocator with deterministic duplicate repair — the
-  VNI-duplicate lesson applies). ids are per-VPC, since the datapath keys them
-  by net, so distinct VPCs reuse the low ids freely.
+- The **numeric group id** is allocated by the controller per VPC, from 1 to
+  65535, in `SecurityGroup.status.id`, assigned like VNIs (live-read allocator
+  with deterministic duplicate repair). ids are per-VPC, since the datapath
+  keys them by net, so distinct VPCs reuse the low ids freely.
+- **A Port is in at most 16 groups** (`MaxSecurityGroupsPerPort`). The limit is
+  per Port, not per VPC: the datapath holds a Port's membership as a list of
+  group ids, and a verdict walks the destination's list against the source's.
+  When more groups select a Port, the controller enforces the 16 with the
+  lowest ids and sets the Port's `GroupsEnforced` condition to `False`
+  (`TooManyGroups`). Rules only admit, so the groups left out close the Port
+  further, never open it.
 
 ## Datapath (as built)
 
-Three maps:
-
 | Map | Key | Value |
 |-----|-----|-------|
-| `sg_members` | {net, vpc IP} (like `locals`) | `u64` group bitmap of the *member* |
-| `sg_rules` | {net, dst-group-id, proto, dst-port} | `u64` allowed-source bitmap (`port` 0 = any-port) |
+| `sg_members` | {net, VPC IP} (like `locals`) | the Port's group ids: up to 16, ascending, zero-terminated |
+| `sg_rules` | {net, src net, group, src group, proto, port} | presence admits `src group` to `group` (`port` 0 = any port) |
+| `sg_egress` | {src net, dst net, group, dst group, proto, port} | presence lets `group` send to `dst group` |
+| `sg_cidr` | LPM {net, group, proto, port, address prefix} | presence admits the addresses to `group` |
+| `sg_egress_cidr` | LPM {net, group, proto, port, address prefix} | presence lets `group` send to the addresses |
 | `sg_drops` | {net} (PERCPU) | `u64` policy-drop counter |
 
-Enforcement is **destination-side, in `to_pod`** — the hook every east-west
-delivery already traverses (same-node redirect, from_overlay hand-off), so
-placement independence holds with no Geneve TLV yet. Only genuine intra-VPC /
-peered pod-to-pod traffic is gated; gateway-forwarded ingress (`GW_MARK` —
-internet/DNS replies) is left alone (north-south, stateful-reply territory). For
-a gated packet, `sg_l4` decides whether to enforce (TCP new-connection only; UDP
-always) and reads the destination port, then `sg_admit`:
+A v4 range is stored in the NAT64 form, so its `/N` is `/(96+N)` behind the
+key's 96 fixed bits.
 
-1. `dstmap = sg_members[{net, dst}]`; zero ⇒ legacy allow (no groups) — done.
-2. `srcmap = sg_members[{net, src}]` — the intra-VPC source's groups; a peered
-   source misses (disjoint CIDR) and gets `srcmap = 0` ⇒ the AWS-shaped drop.
-3. For each set bit in `dstmap` (unrolled 1..62): union `sg_rules[{group, proto,
-   port}]` and `sg_rules[{group, proto, 0}]` (any-port) into `allowed`.
-4. Admit iff `allowed & srcmap`; else `TC_ACT_SHOT` and bump `sg_drops[net]`.
+Traffic between VPC pods is checked **at the destination**: in `to_pod`, the
+hook every east-west delivery traverses, and in `from_overlay` when the source
+node stamped its net (see the TLV below). Gateway-forwarded ingress (`GW_MARK`)
+is left alone. `sg_l4` decides whether to check at all (TCP new-connection
+only; UDP always) and reads the destination port. Then two verdicts, both of
+which must admit:
 
-`sg_admit` is a stack-lean `noinline` subprogram taking a single
-fully-initialized `sg_query` pointer — the same shape as `count_dir`, for the
-same combined-call-stack reason. Two verifier lessons from bringing it up on the
-6.12 kernel (which CI's 6.8 didn't catch): passing multiple scalar args to a
-BPF-to-BPF call tripped a register-liveness check (fixed by the single-struct
-arg), and a `__u16` temp kept in a caller-saved register across a
-`bpf_skb_load_bytes` call was clobbered (fixed by loading the port straight into
-the out-pointer). Loop cost is fine (12.8k insns, well under the 1M budget).
+- **`sg_admit`** (ingress). `sg_members[{dst net, dst}]` absent ⇒ admit: the
+  destination is in no group. Otherwise, for each of the destination's groups:
+  an `sg_cidr` entry covering the source address admits; else, for each of the
+  source's groups, an `sg_rules` entry for the pair admits. Each probe is made
+  for the exact port and for port 0.
+- **`sg_egress_admit`** (egress). `sg_members[{src net, src}]` absent ⇒ admit.
+  Otherwise, for each of the source's groups: an `sg_egress_cidr` entry
+  covering the destination address admits; else, for each of the destination's
+  groups, an `sg_egress` entry for the pair admits.
 
-The agent syncs the maps: `sg_members` from Ports (`status.groups`, folded into
-a bitmap), `sg_rules` from SecurityGroups (resolving `from.group` names to
-per-VPC ids), and seeds `sg_drops` per VPC — the same diff-against-pinned-map
-pattern as ServiceVIPs. The drop counter is exposed as
-`cozyplane_sg_drops_total` on the `:9411` metrics endpoint.
+A denied packet is dropped and counted in `sg_drops[net]`.
 
-**Why not source-side too?** §7 wants egress rules eventually; the identity TLV
-in the Geneve header (§7) is what makes *destination trust of source identity*
-robust when source-side marking is added. In v1 the destination derives the
-source's groups from its own `sg_members` map — consistent cluster-wide because
-the same controller feeds every agent. The TLV becomes necessary only when
-identities must cross a trust boundary (peered VPCs, v2).
+Traffic across the VPC boundary has one group-less side. Inbound (the fabric
+bridge, a floating IP, a LoadBalancer backend) calls `sg_admit` with the
+client marked as outside the VPC, so only `sg_cidr` can admit it. Outbound
+(the NAT gateway, a floating IP, the gateway pod) is checked at the source's
+`from_pod` by `ns_egress_ok`, which walks the source's groups over
+`sg_egress_cidr`.
+
+**Cost.** A verdict runs once per new TCP connection or per UDP packet. With
+`d` groups on the destination and `s` on the source it makes at most
+`2·d·(1+s)` lookups for ingress and `2·s·(1+d)` for egress, stopping at the
+first that admits; a Port in two or three groups costs a dozen or two.
+
+`sg_admit` and `sg_egress_admit` are `noinline` subprograms taking one
+`sg_query` pointer, the shape `count_dir` has for the same combined-call-stack
+reason; `ns_egress_ok` is inlined and makes no call, because `from_pod` cannot
+host one. Two verifier lessons from the 6.12 kernel (which CI's 6.8 didn't
+catch): several scalar arguments to a BPF-to-BPF call tripped a
+register-liveness check (hence the single struct argument), and a `__u16` temp
+kept in a caller-saved register across a `bpf_skb_load_bytes` call was
+clobbered (hence loading the port straight into the out-pointer).
+
+The agent syncs the maps: `sg_members` from Ports (`status.groups`), the rule
+maps from SecurityGroups (resolving group names to per-VPC ids), and it seeds
+`sg_drops` per VPC — the same diff-against-pinned-map pattern as ServiceVIPs.
+The drop counter is exposed as `cozyplane_sg_drops_total` on the `:9411`
+metrics endpoint.
+
+### Why a list of ids, and not a bitmap
+
+Until 2026-12-22 a Port's membership was a `u64` bitmap, one bit per group of
+the VPC, and a rule's value was the bitmap of groups it admitted. That capped a
+**VPC** at 62 groups (bit 0 unused, bit 63 a pseudo-group for "any outside
+address"), and the 63rd group got no id and was silently not enforced. A cloud
+network outgrows that quickly: one group per VM is a common pattern, and the
+platform adds groups of its own.
+
+The limit now sits where AWS puts it, on the interface. A rule is one map
+entry per (group, peer group, port), so the maps grow with the rules written
+and not with the groups in the VPC.
+
+## CIDR rules
+
+A `cidr` peer matches by address **wherever the peer is**:
+
+- a pod of the VPC, or of a peered VPC, by its VPC address;
+- anything else by the address it arrives with: the pre-masquerade client
+  address for inbound traffic, the destination address for outbound.
+
+So `from: {cidr: 0.0.0.0/0}` admits the pod's neighbours as well as the
+internet, and `to: {cidr: 10.0.0.0/24}` covering part of the VPC's own range
+lets a grouped pod reach the pods there, grouped or not. Either all-addresses
+CIDR on ingress admits both families; on egress `0.0.0.0/0` covers v4
+destinations and `::/0` covers both.
+
+Until 2026-12-22 a CIDR matched only traffic across the VPC boundary, and
+design.md §7 said rules never name internal ranges. That made `0.0.0.0/0` mean
+"everything but my neighbours", which no other cloud's security groups mean by
+it, and a rule naming a subnet of the VPC silently admitted nothing there.
+
+Two things to know:
+
+- **A VPC's range may equal a range outside it** — another tenant's, or the
+  cluster's pod range. A prefix then names hosts in both address spaces. That
+  was already true of a rule naming such a range before it matched in-VPC
+  peers; a tenant that wants only its own pods names a group.
+- **The address is as trustworthy as the group.** A pod's source address is
+  checked against its own veth at `from_pod` (see the RPF section), and group
+  membership is itself looked up by that address.
+
+Within one group, covering prefixes need no union: an entry is presence, and
+the longest match being present is enough. Across groups there is nothing to
+shadow, because the group is in the key. That retires the compiler-side union
+[#11](../../issues/11) needed.
 
 ## Control plane (as built)
 
 - `SecurityGroup` — namespaced (VPC owner's namespace), aggregated-apiserver
   storage + CRD (both modes). Port gains a `/status` subresource for
   `status.groups`.
-- **`SecurityGroupReconciler`**: per-VPC id allocation (live-read, ids 1..62,
-  deterministic duplicate repair) → `status.id`/`phase`.
+- **`SecurityGroupReconciler`**: per-VPC id allocation (live-read, ids
+  1..65535, deterministic duplicate repair) → `status.id`/`phase`.
 - **`PortMembershipReconciler`**: evaluates every SecurityGroup's `podSelector`
   in the Port's VPC against the Port's pod's **live labels** (falling back to
   the `sdn.cozystack.io/pod-labels` snapshot when the pod is absent) →
-  `Port.status.groups`. Re-runs when a Port is created, when any SecurityGroup
+  `Port.status.groups`, capped at 16 with the `GroupsEnforced` condition.
+  Re-runs when a Port is created, when any SecurityGroup
   in its VPC changes, and **when the pod's labels change** (a Pod watch mapped
   to Ports through the stamped `pod-namespace`/`pod-name` labels). The agent
   needs no change: any `status.groups` edit is a Port update, which its existing
@@ -230,14 +292,12 @@ validated on the dev cluster (2026-07-06).
 
 ### Why v1 can't do this, and why the TLV
 
-v1 keys everything by net: `sg_members[{net, ip}]` is the pod's bitmap in *that
-net's* id space, and a destination infers the source's bitmap from
-`sg_members[{dst net, src ip}]`. Two problems for a peered source (a different
-net, disjoint CIDR):
+v1 keyed everything by one net: a destination inferred the source's groups
+from `sg_members[{dst net, src ip}]`. Two problems for a peered source (a
+different net, disjoint CIDR):
 
 1. **Id-space collision.** Group id 3 in vpc-a and id 3 in vpc-b are different
-   groups; a single `u64` allowed-bitmap can't mix "vpc-a group 3" and "vpc-b
-   group 3". A rule that admits a peer group must name *which VPC's* id space.
+   groups. A rule that admits a peer group must name *which VPC's* id space.
 2. **Spoofable identity.** Among mutually-peered tenants (a peers b and c), a
    pod in c can put a source IP from b's CIDR on its packet. At a's destination,
    `net_of(src_ip)` resolves it to b, and the inference reads *b's* membership —
@@ -245,20 +305,17 @@ net, disjoint CIDR):
    inferred from a tenant-controlled field.
 
 The **Geneve identity TLV** solves (2): the source *node* (trusted
-infrastructure) stamps the real `{source net, source group bitmap}` — taken from
-the source pod's own veth, not the packet — into a Geneve option on encap. The
-destination reads it instead of guessing. (1) is solved by keying rules on the
-source net too.
+infrastructure) stamps the real source net — taken from the source pod's own
+veth, not the packet — into a Geneve option on encap. The destination reads it
+instead of guessing. (1) is solved by keying rules on the source net too.
 
 ### Rule model (both stages)
 
-`sg_rules` key gains **`src_net`**: `{dst_net, dst_group, src_net, proto, port}`
-→ allowed-source bitmap *in `src_net`'s id space*. A same-VPC rule has
-`src_net == dst_net` (unchanged behavior); a peer rule has `src_net = the peer
-VPC's VNI` and the bitmap holds the peer group's id. This is an ABI change to
-`sg_rules`, handled by the agent's recreate-incompatible-pinned-map path (#7).
-The agent compiles a peer rule by resolving the peer VPC's VNI (VPC lister) and
-the peer group's id (it already lists SecurityGroups cluster-wide).
+The `sg_rules` key carries **`src_net`**: `{net, src_net, group, src_group,
+proto, port}`. A same-VPC rule has `src_net == net`; a peer rule has `src_net`
+= the peer VPC's VNI and `src_group` = the peer group's id there. The agent
+compiles a peer rule by resolving the peer VPC's VNI (VPC lister) and the peer
+group's id (it already lists SecurityGroups cluster-wide).
 
 API: `SecurityGroupPeer` gains `VPC *VPCRef` (namespace+name). When set, `group`
 names a group in that peer VPC. The apiserver validates the ref has both a
@@ -282,38 +339,42 @@ The tunnel metadata is only readable in `from_overlay` (the geneve device
 ingress); once `deliver_local` redirects into the pod, `to_pod` sees a bare
 inner packet. So enforcement splits by path:
 
-- **Encap (`from_pod`)**: for a *grouped* source pod (bitmap ≠ 0 — the common
-  ungrouped case stamps nothing, so no hot-path cost), stamp a Geneve option
-  carrying `{srcnet (u32), srcmap (u64)}` — 12 bytes of option data — alongside
-  the existing tunnel key. `srcnet`/`srcmap` come from the source node's own
-  `ports`/`sg_members` (the pod's veth identity), so they're authoritative.
+- **Encap (`from_pod`)**: for a *grouped* source pod (the common ungrouped
+  case stamps nothing, so no hot-path cost), stamp a Geneve option carrying the
+  source net (`u32`) — 4 bytes of option data — alongside the existing tunnel
+  key. It comes from the source node's own `ports` map (the pod's veth), so it
+  is authoritative.
 - **`from_overlay` (cross-node)**: read the option
-  (`bpf_skb_get_tunnel_opt`). If present, use its `{srcnet, srcmap}`
-  authoritatively; enforce with `sg_admit` *before* `deliver_local`; on admit
-  set an `SG_OK` mark bit; on deny drop + count. If absent (ungrouped source or
-  a pre-TLV peer), fall through to `to_pod`'s inference.
-- **`to_pod`**: if the `SG_OK` bit is set, skip (already enforced authoritatively
-  upstream — `skb->mark` survives the redirect, the same mechanism `GW_MARK`
-  relies on). Otherwise enforce via inference (same-node traffic, and the
+  (`bpf_skb_get_tunnel_opt`). If present, look the source's groups up under
+  *its* net, `sg_members[{option's net, src ip}]`, and enforce with `sg_admit`
+  and `sg_egress_admit` *before* `deliver_local`; on admit set an `SG_OK` mark
+  bit; on deny drop + count. If absent (an ungrouped source), fall through to
+  `to_pod`'s inference.
+- **`to_pod`**: if the `SG_OK` bit is set, skip (already enforced upstream —
+  `skb->mark` survives the redirect, the same mechanism `GW_MARK` relies on).
+  Otherwise enforce with the inferred source net (same-node traffic, and the
   no-TLV fall-through). Same-node has no over-the-wire spoofing surface, so
   inference is safe there.
 
-This keeps `sg_admit` a single shared subprogram. The `from_pod` stamping (one
-`sg_members` lookup + a `bpf_skb_set_tunnel_opt` with a 16-byte opt) **loaded
-clean on the 6.12 kernel** — the stack budget held even though `from_pod` is the
-tightest hook.
+The option carries no groups. Until 2026-12-22 it carried the source's group
+bitmap, which the source node had looked up by the packet's source address —
+the same lookup the destination node can make in its own `sg_members`, which
+every agent fills from the same Ports. The option's type changed with its
+layout (1 → 3). A node still accepts type 1 and reads only its net, so a
+cluster mid-upgrade enforces in both directions: an old node ignores the new,
+shorter option and falls back to inference.
+
+This keeps `sg_admit` a single shared subprogram, and the `from_pod` stamping
+is one `sg_members` lookup and a `bpf_skb_set_tunnel_opt` with an 8-byte opt.
 
 **Trust result and its limit.** The TLV's **`src_net` is authoritative**: it
 comes from the source pod's veth (`ports` map) on the source node, not from the
 packet. So a mutually-peered tenant c cannot wear b's *net* — a rule keyed
 `src_net = b` never matches c's traffic (its TLV says c). That closes the
-cross-tenant impersonation the peering trust boundary is about. The source
-*group bitmap* is still looked up by the packet's source IP on the source node,
-so a pod could impersonate a **co-VPC** peer's group by spoofing that peer's IP
-— but that is within one tenant's own VPC (the tenant can already label any of
-its pods into the group), so it crosses no trust boundary. Closing it needs
-`from_pod` source-IP RPF (validate `src` against the veth's Port IP), which also
-hardens v1 intra-VPC — a noted follow-up, not done here.
+cross-tenant impersonation the peering trust boundary is about. The source's
+*groups* are looked up by the packet's source IP, so a pod could impersonate a
+**co-VPC** peer's group by spoofing that peer's IP; `from_pod` source-IP RPF
+(below) closes that.
 
 Same-node and no-TLV traffic keep inference (`to_pod`); same-node has no
 over-the-wire spoofing surface.
@@ -377,11 +438,9 @@ allocation (so a denied packet leaks no connection state):
 
 1. For the bridge path: gate only if `skb->mark & NS_MARK` (pod-originated);
    unmarked kubelet traffic is delivered untouched. Floating IPs gate always.
-2. `sg_admit` with the destination pod, the packet's L4 port, and a **north-south
-   source identity** — `srcmap = 1 << SG_WORLD` (the reserved pseudo-group, id
-   63) for the world case, plus an LPM lookup for specific ranges (stage 2). A
-   `from: {cidr: 0.0.0.0/0}` rule compiles to the `SG_WORLD` bit (the agent
-   already does this), so `allowed & srcmap` admits it. An ungrouped pod
+2. `sg_admit` with the destination pod, the packet's L4 port and the client
+   address, marked as outside the VPC: the client has no groups, so only an
+   `sg_cidr` entry of one of the pod's groups admits it. An ungrouped pod
    short-circuits to allow. No rule ⇒ drop (+ `sg_drops`). Stateless in the
    client IP, so every packet of a flow decides the same way — no SYN-gate.
 
@@ -390,33 +449,18 @@ non-floating traffic — those paths return earlier).
 
 ### Stages
 
-- **Stage 1 — world + kubelet exemption (built, dev-cluster-validated).**
-  `from: {cidr: 0.0.0.0/0}` / `::/0` via the reserved `SG_WORLD` pseudo-group
-  (scaffolding from v1); enforcement in `bridge_forward`/`floating_forward`
-  (+ v6) with the `NS_MARK` path exemption. The apiserver un-rejects the
-  all-addresses CIDR (specific ranges still rejected until stage 2). Validated:
-  a grouped pod with a TCP readiness probe stays Ready (kubelet exempt); a
-  default-network pod is dropped reaching it (N-S default-deny); adding
-  `from: {cidr: 0.0.0.0/0}` reopens it; an ungrouped pod is unaffected.
-- **Stage 2 — specific ranges (built, dev-cluster-validated).** An `sg_cidr` LPM map
-  keyed by `{net, proto, port, client prefix}` → the bitmap of destination
-  groups that admit that CIDR; the datapath ANDs it with the pod's own groups.
-  A v4 range is stored in the NAT64 form (`/N` → `/(96+N)` in the 128-bit client
-  space, behind the 64 fixed bits — a fully-matched key is prefixlen `64+96+N`).
-  The agent compiles specific `from: {cidr: 203.0.113.0/24}` rules; the apiserver
-  validates the CIDR parses. Two LPM lookups per packet (exact port + any-port),
-  after the world check. Validated: an exact `/32`, a covering `/24`, and
+- **Stage 1 — all addresses + kubelet exemption (built, dev-cluster-validated).**
+  `from: {cidr: 0.0.0.0/0}` / `::/0`; enforcement in
+  `bridge_forward`/`floating_forward` (+ v6) with the `NS_MARK` path exemption.
+  Validated: a grouped pod with a TCP readiness probe stays Ready (kubelet
+  exempt); a default-network pod is dropped reaching it (N-S default-deny);
+  adding `from: {cidr: 0.0.0.0/0}` reopens it; an ungrouped pod is unaffected.
+- **Stage 2 — specific ranges (built, dev-cluster-validated).** The `sg_cidr`
+  LPM map (see "Datapath"). Validated: an exact `/32`, a covering `/24`, and
   non-matching ranges all resolve correctly.
 
-  **Overlapping-CIDR union ([#11](../../issues/11)) — FIXED.** LPM returns only
-  the longest-matching prefix, so a `/24` from group B would shadow a covering
-  `/16` from group A, and a pod in group A alone was wrongly denied a client both
-  rules should admit. The map can't express "match all covering prefixes" in one
-  lookup, so the union is precomputed in the compiler (`unionContaining`): each
-  entry's bitmap gains the groups of every rule in the same `{net, proto, port}`
-  tier whose CIDR **contains** it. The longest-match entry then carries the union
-  of every rule covering its range — the `np_cidr` allow-propagation discipline,
-  applied to group bitmaps. Same-family, same-tier only; O(n²) per tier, n tiny.
+Both stages now share one path: the all-addresses CIDR is a `/0` entry in
+`sg_cidr`, and the pseudo-group it used to compile to is gone.
 
 ## v2: egress rules (built + dev-cluster-validated)
 
@@ -430,33 +474,20 @@ group. A flow A→B is delivered only when **both** B's ingress admits A **and**
 A's egress admits B (AWS ANDs the two directions). The peer form
 `to: {group, vpc: {...}}` reaches a peered VPC's group, exactly like ingress.
 
-Consequence to be explicit about: since v1 egress references *groups* only, a
-grouped pod cannot egress to an **ungrouped** destination (there is no group to
-name) — grouped and ungrouped pods become mutually isolated, which is the strict
-reading of default-deny-both-ways. `to: {cidr}` egress (reaching ungrouped /
-external destinations) is a later increment; it needs source-side / gateway
-enforcement, unlike the group case.
+A grouped pod reaches an **ungrouped** pod of its VPC only through a
+`to: {cidr}` rule covering it: there is no group to name.
 
 ### Datapath
 
-`sg_egress` mirrors `sg_rules`, keyed from the **source** side:
-`{src_net, dst_net, src_group, proto, port}` → the bitmap of destination groups
-(in `dst_net`'s id space) that the source group may reach. Enforcement stays in
-`to_pod` — it already has both identities — right beside the ingress check and
-under the same TCP SYN-gate (only new connections are checked; replies pass):
+`sg_egress` mirrors `sg_rules`, keyed from the **source** side (see
+"Datapath"). Enforcement stays at the destination — it has both identities —
+right beside the ingress check and under the same TCP SYN-gate (only new
+connections are checked; replies pass). A flow is delivered only if both
+`sg_admit` and `sg_egress_admit` pass.
 
-- **Ingress** (existing): `sg_admit` iterates the *destination's* groups and
-  admits if a rule's allowed-source bitmap intersects the source's groups.
-- **Egress** (new): `sg_egress_admit` iterates the *source's* groups and admits
-  if a rule's allowed-destination bitmap intersects the destination's groups.
-- Both short-circuit to allow when their subject is ungrouped, and a flow is
-  delivered only if both pass.
-
-The source identity is the same one ingress already uses (the `sg_members`
-inference, or the authoritative Geneve TLV for a cross-node peered source), so
-egress inherits the peered-group anti-spoof for free. Two group-loops now run on
-a gated SYN (ingress over the dst's groups, egress over the src's) — bounded and
-verifier-checked like the ingress loop.
+The source net is the one ingress already uses (inferred, or the authoritative
+Geneve TLV for a cross-node source), so egress inherits the peered-group
+anti-spoof for free.
 
 **Off-VPC transit is exempt from the egress check.** *(This is about the legacy
 **gateway-pod** path — the fallback for a pool-less `VPCGateway`. On the primary
@@ -525,14 +556,9 @@ exempt because they return *earlier* in `from_pod`:
   packet (stateless in the destination, so consistent).
 
 `from_pod` is the tightest hook (it cannot host a BPF-to-BPF call), so the check
-is **inlined and loop-free**: `ns_egress_ok` does one `sg_members` lookup for the
-source's groups, then up to two `sg_egress_cidr` LPM lookups (exact port +
-any-port) on the destination address, and admits if the returned source-group
-bitmap intersects the pod's groups. `sg_egress_cidr` is keyed
-`{src_net, proto, dst_port, destination CIDR}` → the bitmap of source groups that
-may egress there (v4 in NAT64 form, like `sg_cidr`); `0.0.0.0/0` is just a `/0`
-entry, so no pseudo-group is needed. No group-loop, so `from_pod`'s budget is
-safe.
+is **inlined**: `ns_egress_ok` does one `sg_members` lookup for the source's
+groups, then for each of them up to two `sg_egress_cidr` LPM lookups (exact
+port + any-port) on the destination address. `0.0.0.0/0` is just a `/0` entry.
 
 **Coverage — all THREE north-south egress paths.** Every way a VPC pod can leave
 calls `ns_egress_ok`, and each is an independent enforcement point:
@@ -566,18 +592,14 @@ in-VPC destination is still gated: `client`→`web` needs both directions).
 ## v2: `from_pod` source-IP RPF (anti-spoof) — BUILT
 
 The load-bearing gap. SecurityGroup **membership is keyed on the source
-address**: `sg_members[{net, src_ip}] -> group bitmap`. So a pod that forges a
+address**: `sg_members[{net, src_ip}] -> groups`. So a pod that forges a
 co-VPC neighbour's IP inherits that neighbour's groups — every ingress rule that
 admits them, and (via `sg_egress`) every north-south `to: {cidr}` allowance they
 hold. The address *is* the credential, and it was unauthenticated.
 
-The Geneve TLV does **not** close this, contrary to how "stage B, authoritative"
-reads at first glance. The TLV is anti-spoof against a *forwarder* forging the
-option in flight (a pod can't write Geneve options) — but the source node
-computes the stamped `srcmap` as `sg_members[{srcnet, p.src}]`, from the
-spoofable `p.src`. Forge the source IP and the source node stamps the *victim's*
-groups into the "authoritative" option. So the hole is not same-node-only; it is
-every path. RPF at `from_pod` is the one fix for all of them.
+The Geneve TLV does **not** close this: it vouches for the source's *net*,
+and the groups are looked up by the packet's source address on every path. RPF
+at `from_pod` is the one fix for all of them.
 
 **The check.** Every local pod's veth registers its `{net, VPC IP}` in `locals`
 (dual-stack: one entry per family), all pointing at that veth's ifindex. So the
@@ -585,9 +607,8 @@ source's honesty is a single lookup: `local_of(srcnet, p.src)` must return an
 endpoint whose `ifindex` is the veth the packet actually arrived on. A forged
 co-VPC address resolves to a *different* veth (or, for a remote/nonexistent
 address, to nothing) — ifindex mismatch, drop. Placement-independent by
-construction: the same-node path is now exactly as trustworthy as the wire, and
-even the cross-node encap no longer stamps a forged `srcmap`, because the packet
-never reaches the encap.
+construction: the same-node path is now exactly as trustworthy as the wire,
+because a forged packet never reaches delivery or the encap.
 
 Scope and exemptions:
 - **VPC pods only** (`srcnet != 0`). Gateway legs (`is_gw`) are exempt: they
@@ -623,5 +644,3 @@ FQDN sources (rejected — a DNS-snooping engine is out of scope); ICMP rules; a
 real conntrack to replace the TCP SYN-gate (shared with NetworkPolicy and the
 host firewall — solve once, not three times); peer-existence validation for peer
 refs; net-0 RPF for NetworkPolicy identity (same shape as above).
-See also: floating-pod egress gating (below), [#11](../../issues/11)
-(overlapping north-south cidr union, below).

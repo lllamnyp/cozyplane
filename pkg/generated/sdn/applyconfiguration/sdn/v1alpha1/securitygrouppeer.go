@@ -21,10 +21,7 @@ package v1alpha1
 // SecurityGroupPeerApplyConfiguration represents a declarative configuration of the SecurityGroupPeer type for use
 // with apply.
 //
-// SecurityGroupPeer identifies an admitted source. Exactly one of Group or CIDR
-// is set. Group names another SecurityGroup — in the same VPC by default, or in
-// a peered VPC when VPC is set (the source identity crosses the trust boundary
-// authoritatively via the Geneve TLV; see docs/security-groups.md).
+// SecurityGroupPeer identifies a rule's peer. Exactly one of Group or CIDR is set.
 type SecurityGroupPeerApplyConfiguration struct {
 	// Group is the name of another SecurityGroup — in this VPC, or in the VPC
 	// named by VPC.
@@ -32,9 +29,8 @@ type SecurityGroupPeerApplyConfiguration struct {
 	// VPC, when set, makes Group reference a group in that peered VPC (owner
 	// namespace + name). The referenced VPC must be a declared peer.
 	VPC *VPCRefApplyConfiguration `json:"vpc,omitempty"`
-	// CIDR admits north-south (bridge/floating) callers by their pre-masquerade
-	// client address. It does not match intra-VPC sources — those are identified
-	// by group. FQDN sources are a later increment.
+	// CIDR admits peers by address: pods of the VPC and its peers by their VPC
+	// address, callers from outside by their pre-masquerade client address.
 	CIDR *string `json:"cidr,omitempty"`
 }
 

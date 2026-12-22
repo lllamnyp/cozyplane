@@ -81,14 +81,21 @@ type PortSpec struct {
 
 // PortStatus is the controller-observed state of a Port.
 type PortStatus struct {
-	// Groups is the set of SecurityGroup numeric ids (1..63, within the Port's
-	// VPC) this Port is a member of, resolved by the controller from the pod's
-	// labels. The agent folds it into the datapath membership bitmap. Empty
-	// means "no groups" — legacy allow-all intra-VPC ingress.
+	// Groups is the ids of the SecurityGroups enforced on this Port, at most
+	// MaxSecurityGroupsPerPort. Empty means the Port is not filtered.
 	// +optional
 	// +listType=atomic
 	Groups []int32 `json:"groups,omitempty"`
+
+	// Conditions represent the latest available observations.
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
+
+// PortConditionGroupsEnforced is False when more SecurityGroups select the Port than MaxSecurityGroupsPerPort.
+const PortConditionGroupsEnforced = "GroupsEnforced"
 
 // +genclient
 // +genclient:nonNamespaced

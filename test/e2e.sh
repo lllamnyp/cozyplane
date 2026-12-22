@@ -1206,6 +1206,82 @@ websg "10.255.255.0/24"; sleep 4
 check_fail "cli -> sgweb.fabric with from:{cidr:unrelated/24} (specific CIDR denies)" \
   bash -c "$K exec cli -- wget -qO- -T3 http://$SGWEBFAB/ 2>/dev/null | grep -q ."
 
+# A cidr rule matches a pod of the VPC by its VPC address. web's only rule is
+# the unrelated /24 above, so nothing in the VPC reaches sgweb yet.
+SGNONE=$(vpcip sgnone)
+check_fail "sgnone -> sgweb with from:{cidr:unrelated/24} (in-VPC source outside the CIDR)" \
+  bash -c "$K -n team-a exec sgnone -- wget -qO- -T3 http://$SGWEB/ 2>/dev/null | grep -q ."
+websg "$SGNONE/32"; sleep 4
+check "sgnone -> sgweb with from:{cidr:sgnone/32} (in-VPC source admitted by CIDR)" "sgweb" httpid team-a sgnone "$SGWEB"
+check_fail "sgcli -> sgweb with from:{cidr:sgnone/32} (another in-VPC source stays out)" \
+  bash -c "$K -n team-a exec sgcli -- wget -qO- -T3 http://$SGWEB/ 2>/dev/null | grep -q ."
+websg "0.0.0.0/0"; sleep 4
+check "sgcli -> sgweb with from:{cidr:0.0.0.0/0} (all addresses include the VPC's own)" "sgweb" httpid team-a sgcli "$SGWEB"
+
+# Egress by CIDR reaches a pod of the VPC too, an ungrouped one included.
+check_fail "sgcli -> sgnone with no egress rule for it (grouped source, default-deny)" \
+  bash -c "$K -n team-a exec sgcli -- wget -qO- -T3 http://$SGNONE/ 2>/dev/null | grep -q ."
+$K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: SecurityGroup
+metadata: {name: client, namespace: team-a}
+spec:
+  vpcRef: {name: vpc-a}
+  podSelector: {matchLabels: {role: client}}
+  egress:
+  - {to: {group: web}, ports: [{protocol: TCP, port: 80}]}
+  - {to: {cidr: $SGNONE/32}, ports: [{protocol: TCP, port: 80}]}
+EOF
+sleep 4
+check "sgcli -> sgnone with to:{cidr:sgnone/32} (in-VPC destination admitted by CIDR)" "sgnone" httpid team-a sgcli "$SGNONE"
+
+# More groups in one VPC than a 64-bit membership bitmap held: 70 fillers push
+# the next ids past 62, and a rule between two such groups must still enforce.
+websg "10.255.255.0/24"
+for i in $(seq 1 70); do cat <<EOF
+---
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: SecurityGroup
+metadata: {name: filler-$i, namespace: team-a}
+spec:
+  vpcRef: {name: vpc-a}
+  podSelector: {matchLabels: {filler: "$i"}}
+EOF
+done | $K apply -f - >/dev/null
+for i in $(seq 1 30); do
+  n=$($K -n team-a get securitygroups -o jsonpath='{range .items[*]}{.status.id}{"\n"}{end}' | grep -c '^[1-9]')
+  [ "$n" -ge 72 ] && break; sleep 1
+done
+check_fail "sgcli -> sgweb before the high-id rule (web admits only an unrelated CIDR)" \
+  bash -c "$K -n team-a exec sgcli -- wget -qO- -T3 http://$SGWEB/ 2>/dev/null | grep -q ."
+$K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: SecurityGroup
+metadata: {name: hi-client, namespace: team-a}
+spec:
+  vpcRef: {name: vpc-a}
+  podSelector: {matchLabels: {role: client}}
+---
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: SecurityGroup
+metadata: {name: hi-web, namespace: team-a}
+spec:
+  vpcRef: {name: vpc-a}
+  podSelector: {matchLabels: {role: web}}
+  ingress: [{from: {group: hi-client}, ports: [{protocol: TCP, port: 80}]}]
+EOF
+for i in $(seq 1 30); do
+  g=$($K get ports -o jsonpath="{range .items[*]}{.spec.podName}{'='}{.status.groups}{'\n'}{end}" | awk -F= '$1=="sgweb"{print $2}')
+  case "$g" in *,*) break;; esac; sleep 1
+done
+sleep 3
+check "hi-web and hi-client hold ids past 62" "2" bash -c \
+  "$K -n team-a get securitygroups hi-web hi-client -o jsonpath='{range .items[*]}{.status.id}{\"\n\"}{end}' | awk '\$1>62' | wc -l"
+check "sgcli -> sgweb:80 admitted by a rule between two groups with ids past 62" "sgweb" httpid team-a sgcli "$SGWEB"
+check_fail "sgnone -> sgweb still denied with 74 groups in the VPC" \
+  bash -c "$K -n team-a exec sgnone -- wget -qO- -T3 http://$SGWEB/ 2>/dev/null | grep -q ."
+$K -n team-a delete securitygroups hi-web hi-client $(for i in $(seq 1 70); do printf 'filler-%s ' "$i"; done) >/dev/null 2>&1
+
 
 phase "LoadBalancer ingress: delivery for a status LB IP (lb-ingress.md)"
 # cozyplane consumes status.loadBalancer.ingress as written — here patched by

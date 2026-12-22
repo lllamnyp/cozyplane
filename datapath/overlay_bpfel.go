@@ -296,38 +296,38 @@ type overlaySgCidrKey struct {
 	_         structs.HostLayout
 	Prefixlen uint32
 	Net       uint32
+	Group     uint16
 	Port      uint16
 	Proto     uint16
-	Client    overlayAddr128
-}
-
-type overlaySgEgressCidrKey struct {
-	_         structs.HostLayout
-	Prefixlen uint32
-	SrcNet    uint32
-	Port      uint16
-	Proto     uint16
-	Dest      overlayAddr128
+	Pad       uint16
+	Addr      overlayAddr128
 }
 
 type overlaySgEgressKey struct {
-	_      structs.HostLayout
-	SrcNet uint32
-	DstNet uint32
-	Group  uint16
-	Port   uint16
-	Proto  uint8
-	Pad    [3]uint8
+	_        structs.HostLayout
+	SrcNet   uint32
+	DstNet   uint32
+	Group    uint16
+	DstGroup uint16
+	Port     uint16
+	Proto    uint8
+	Pad      uint8
+}
+
+type overlaySgIds struct {
+	_  structs.HostLayout
+	Id [16]uint16
 }
 
 type overlaySgRuleKey struct {
-	_      structs.HostLayout
-	Net    uint32
-	SrcNet uint32
-	Group  uint16
-	Port   uint16
-	Proto  uint8
-	Pad    [3]uint8
+	_        structs.HostLayout
+	Net      uint32
+	SrcNet   uint32
+	Group    uint16
+	SrcGroup uint16
+	Port     uint16
+	Proto    uint8
+	Pad      uint8
 }
 
 type overlaySvcFwdKey struct {

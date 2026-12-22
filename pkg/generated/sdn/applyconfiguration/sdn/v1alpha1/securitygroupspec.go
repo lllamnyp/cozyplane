@@ -25,26 +25,22 @@ import (
 // SecurityGroupSpecApplyConfiguration represents a declarative configuration of the SecurityGroupSpec type for use
 // with apply.
 //
-// SecurityGroupSpec declares an intra-VPC policy group: which ports are members
-// and, for a member, which sources may reach it.
+// SecurityGroupSpec declares a group: which pods are members, which sources may reach them and where they may send.
 type SecurityGroupSpecApplyConfiguration struct {
 	// VPCRef is the local VPC — it lives in the same namespace as this object,
 	// like VPCPeering. A group belongs to exactly one VPC.
 	VPCRef *LocalVPCRefApplyConfiguration `json:"vpcRef,omitempty"`
-	// PodSelector selects the member pods by their labels (evaluated at Port
-	// claim time — see the controller). An empty selector selects every pod in
-	// the VPC.
+	// PodSelector selects the member pods by their labels. An empty selector
+	// selects every pod in the VPC.
 	PodSelector *v1.LabelSelectorApplyConfiguration `json:"podSelector,omitempty"`
 	// Ingress is the list of allowed inbound sources. When *any* group selects a
 	// pod, that pod's ingress becomes default-deny and is opened only by the
 	// union of the ingress rules of the groups it belongs to.
 	Ingress []SecurityGroupRuleApplyConfiguration `json:"ingress,omitempty"`
-	// Egress is the list of allowed east-west destinations (the mirror of
-	// Ingress). When any group selects a pod, its east-west egress is also
-	// default-deny: it may reach another VPC pod only if a group it belongs to
-	// admits that pod's group here. A flow is delivered only when both the
-	// destination's ingress and the source's egress admit it. `to.cidr`
-	// (north-south/external egress) is a later increment.
+	// Egress is the list of allowed destinations. When any group selects a pod,
+	// its egress is default-deny, opened only by the union of the egress rules
+	// of the groups it belongs to. A flow between two pods is delivered only
+	// when both the destination's ingress and the source's egress admit it.
 	Egress []SecurityGroupEgressRuleApplyConfiguration `json:"egress,omitempty"`
 }
 

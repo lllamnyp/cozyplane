@@ -20,10 +20,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// MaxSecurityGroupsPerVPC is the number of distinct security-group identities a
-// VPC can have. The datapath carries membership as a bitmap; id 0 is reserved
-// for "no groups" (legacy allow), so ids run 1..63.
-const MaxSecurityGroupsPerVPC = 63
+// MaxSecurityGroupsPerVPC is the highest SecurityGroup id in a VPC; ids run from 1.
+const MaxSecurityGroupsPerVPC = 65535
+
+// MaxSecurityGroupsPerPort is how many SecurityGroups the datapath enforces on one Port.
+const MaxSecurityGroupsPerPort = 16
 
 // SecurityGroupPhase is the lifecycle phase of a SecurityGroup.
 // +kubebuilder:validation:Enum=Pending;Ready
@@ -46,16 +47,14 @@ const (
 	SecurityGroupConditionIDAllocated = "IDAllocated"
 )
 
-// SecurityGroupSpec declares an intra-VPC policy group: which ports are members
-// and, for a member, which sources may reach it.
+// SecurityGroupSpec declares a group: which pods are members, which sources may reach them and where they may send.
 type SecurityGroupSpec struct {
 	// VPCRef is the local VPC — it lives in the same namespace as this object,
 	// like VPCPeering. A group belongs to exactly one VPC.
 	VPCRef LocalVPCRef `json:"vpcRef"`
 
-	// PodSelector selects the member pods by their labels (evaluated at Port
-	// claim time — see the controller). An empty selector selects every pod in
-	// the VPC.
+	// PodSelector selects the member pods by their labels. An empty selector
+	// selects every pod in the VPC.
 	PodSelector metav1.LabelSelector `json:"podSelector"`
 
 	// Ingress is the list of allowed inbound sources. When *any* group selects a
@@ -65,12 +64,10 @@ type SecurityGroupSpec struct {
 	// +listType=atomic
 	Ingress []SecurityGroupRule `json:"ingress,omitempty"`
 
-	// Egress is the list of allowed east-west destinations (the mirror of
-	// Ingress). When any group selects a pod, its east-west egress is also
-	// default-deny: it may reach another VPC pod only if a group it belongs to
-	// admits that pod's group here. A flow is delivered only when both the
-	// destination's ingress and the source's egress admit it. `to.cidr`
-	// (north-south/external egress) is a later increment.
+	// Egress is the list of allowed destinations. When any group selects a pod,
+	// its egress is default-deny, opened only by the union of the egress rules
+	// of the groups it belongs to. A flow between two pods is delivered only
+	// when both the destination's ingress and the source's egress admit it.
 	// +optional
 	// +listType=atomic
 	Egress []SecurityGroupEgressRule `json:"egress,omitempty"`
@@ -79,7 +76,7 @@ type SecurityGroupSpec struct {
 // SecurityGroupEgressRule admits traffic from the group's members to a
 // destination, optionally narrowed to specific ports.
 type SecurityGroupEgressRule struct {
-	// To is the admitted destination (a group, optionally in a peered VPC).
+	// To is the admitted destination.
 	To SecurityGroupPeer `json:"to"`
 
 	// Ports narrows the rule to specific destination ports. Empty means every
@@ -102,10 +99,7 @@ type SecurityGroupRule struct {
 	Ports []SecurityGroupPort `json:"ports,omitempty"`
 }
 
-// SecurityGroupPeer identifies an admitted source. Exactly one of Group or CIDR
-// is set. Group names another SecurityGroup — in the same VPC by default, or in
-// a peered VPC when VPC is set (the source identity crosses the trust boundary
-// authoritatively via the Geneve TLV; see docs/security-groups.md).
+// SecurityGroupPeer identifies a rule's peer. Exactly one of Group or CIDR is set.
 type SecurityGroupPeer struct {
 	// Group is the name of another SecurityGroup — in this VPC, or in the VPC
 	// named by VPC.
@@ -117,9 +111,8 @@ type SecurityGroupPeer struct {
 	// +optional
 	VPC *VPCRef `json:"vpc,omitempty"`
 
-	// CIDR admits north-south (bridge/floating) callers by their pre-masquerade
-	// client address. It does not match intra-VPC sources — those are identified
-	// by group. FQDN sources are a later increment.
+	// CIDR admits peers by address: pods of the VPC and its peers by their VPC
+	// address, callers from outside by their pre-masquerade client address.
 	// +optional
 	CIDR string `json:"cidr,omitempty"`
 }
@@ -138,8 +131,8 @@ type SecurityGroupPort struct {
 
 // SecurityGroupStatus is the observed state of a SecurityGroup.
 type SecurityGroupStatus struct {
-	// ID is the per-VPC numeric identity (1..63), allocated by the controller —
-	// the wire identity the datapath keys on. Zero means unallocated.
+	// ID is the per-VPC numeric identity the datapath keys on, allocated by the
+	// controller. Zero means unallocated.
 	// +optional
 	ID int32 `json:"id,omitempty"`
 
@@ -163,13 +156,7 @@ type SecurityGroupStatus struct {
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
-// SecurityGroup is intra-VPC network policy, AWS-security-group-shaped: it
-// selects member pods by label and admits inbound traffic from other groups (in
-// the same VPC) or from north-south CIDRs. While no group selects a pod its
-// intra-VPC ingress is unrestricted (today's behavior); once any group selects
-// it, its ingress is default-deny, opened only by the union of its groups'
-// rules. Enforcement is destination-side in the eBPF datapath, so it is
-// placement-independent.
+// SecurityGroup is a VPC's network policy: it selects member pods by label and admits traffic by group or by CIDR.
 type SecurityGroup struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

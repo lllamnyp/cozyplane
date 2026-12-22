@@ -18,16 +18,20 @@ limitations under the License.
 
 package v1alpha1
 
+import (
+	v1 "k8s.io/client-go/applyconfigurations/meta/v1"
+)
+
 // PortStatusApplyConfiguration represents a declarative configuration of the PortStatus type for use
 // with apply.
 //
 // PortStatus is the controller-observed state of a Port.
 type PortStatusApplyConfiguration struct {
-	// Groups is the set of SecurityGroup numeric ids (1..63, within the Port's
-	// VPC) this Port is a member of, resolved by the controller from the pod's
-	// labels. The agent folds it into the datapath membership bitmap. Empty
-	// means "no groups" — legacy allow-all intra-VPC ingress.
+	// Groups is the ids of the SecurityGroups enforced on this Port, at most
+	// MaxSecurityGroupsPerPort. Empty means the Port is not filtered.
 	Groups []int32 `json:"groups,omitempty"`
+	// Conditions represent the latest available observations.
+	Conditions []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
 }
 
 // PortStatusApplyConfiguration constructs a declarative configuration of the PortStatus type for use with
@@ -42,6 +46,19 @@ func PortStatus() *PortStatusApplyConfiguration {
 func (b *PortStatusApplyConfiguration) WithGroups(values ...int32) *PortStatusApplyConfiguration {
 	for i := range values {
 		b.Groups = append(b.Groups, values[i])
+	}
+	return b
+}
+
+// WithConditions adds the given value to the Conditions field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the Conditions field.
+func (b *PortStatusApplyConfiguration) WithConditions(values ...*v1.ConditionApplyConfiguration) *PortStatusApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithConditions")
+		}
+		b.Conditions = append(b.Conditions, *values[i])
 	}
 	return b
 }

@@ -23,231 +23,131 @@ import (
 	"github.com/cilium/ebpf"
 )
 
-// Security groups (docs/security-groups.md). The agent projects Ports'
-// resolved membership into sg_members ({net, VPC IP} -> group bitmap) and
-// SecurityGroups' compiled rules into sg_rules ({net, dst group, proto, port}
-// -> allowed-source bitmap). Enforcement is destination-side in to_pod. Both
-// syncs are full-state diffs against the pinned map, like SyncServiceVIPs.
+// SGMaxPerPort mirrors SG_MAX_PER_PORT in bpf/overlay.c.
+const SGMaxPerPort = len(overlaySgIds{}.Id)
 
-// SGWorldGroup mirrors SG_WORLD in bpf/overlay.c: the reserved pseudo-group id
-// for north-south (cidr) sources. Real group ids run 1..SGWorldGroup-1.
-const SGWorldGroup = 63
+// sgCidrFixed mirrors SG_CIDR_FIXED in bpf/overlay.c.
+const sgCidrFixed = 96
 
-// SGMember is a Port's datapath membership: its VPC IP and group bitmap.
+// SGMember is a Port's datapath membership: its VPC IP and its groups, ascending and at most SGMaxPerPort.
 type SGMember struct {
 	Net    uint32
 	IP     net.IP
-	Groups uint64
+	Groups []uint16
 }
 
-// SGRule is one compiled datapath rule: for (net, src net, dst group, proto,
-// port), the bitmap of source groups (in src net's id space) allowed to reach
-// it. SrcNet == Net for a same-VPC rule, the peer VNI for a peer-group rule.
-// Port 0 is the any-port rule.
+// SGRule admits SrcGroup (an id in SrcNet) to Group on (Proto, Port); Port 0 is any port.
 type SGRule struct {
-	Net     uint32
-	SrcNet  uint32
-	Group   uint16
-	Proto   uint8
-	Port    uint16 // host order; stored network order
-	Allowed uint64
+	Net      uint32
+	SrcNet   uint32
+	Group    uint16
+	SrcGroup uint16
+	Proto    uint8
+	Port     uint16 // host order; stored network order
 }
 
-// SyncSGMembers makes sg_members exactly `members` (full-state diff): a Port
-// that loses all groups (or is deleted) has its entry pruned, so the datapath
-// falls back to legacy allow for that address.
+// SGEgress lets Group (an id in SrcNet) send to DstGroup (an id in DstNet) on (Proto, Port); Port 0 is any port.
+type SGEgress struct {
+	SrcNet   uint32
+	DstNet   uint32
+	Group    uint16
+	DstGroup uint16
+	Proto    uint8
+	Port     uint16 // host order; stored network order
+}
+
+// SGCidr admits the addresses of CIDR to or from Group on (Proto, Port); Port 0 is any port.
+type SGCidr struct {
+	Net   uint32
+	Group uint16
+	Proto uint8
+	Port  uint16 // host order; stored network order
+	CIDR  *net.IPNet
+}
+
+// SyncSGMembers makes sg_members exactly members.
 func (m *Manager) SyncSGMembers(members []SGMember) error {
-	want := map[overlayLocalKey]uint64{}
+	want := map[overlayLocalKey]overlaySgIds{}
 	for _, mem := range members {
-		if mem.Groups == 0 {
-			continue // no groups -> no entry (zero == legacy allow)
+		if len(mem.Groups) == 0 {
+			continue
+		}
+		if len(mem.Groups) > SGMaxPerPort {
+			return fmt.Errorf("sg member %s: %d groups, at most %d", mem.IP, len(mem.Groups), SGMaxPerPort)
 		}
 		ip, err := addr128(mem.IP)
 		if err != nil {
 			return fmt.Errorf("sg member IP: %w", err)
 		}
-		want[overlayLocalKey{Net: mem.Net, Ip: ip}] = mem.Groups
+		var ids overlaySgIds
+		copy(ids.Id[:], mem.Groups)
+		want[overlayLocalKey{Net: mem.Net, Ip: ip}] = ids
 	}
 	return syncMap(m.objs.SgMembers, want)
 }
 
-// SGCidr is one compiled north-south cidr rule: for (net, proto, port), a client
-// CIDR and the bitmap of destination groups that admit it (security groups v2
-// stage 2). The all-addresses CIDR takes the SG_WORLD path (SyncSGRules), not
-// this map.
-type SGCidr struct {
-	Net           uint32
-	Proto         uint8
-	Port          uint16 // host order; stored network order
-	CIDR          *net.IPNet
-	AllowedGroups uint64
+// sgCidrKey is the LPM key of e; a v4 range is stored in NAT64 form.
+func sgCidrKey(e SGCidr) (overlaySgCidrKey, error) {
+	ones, _ := e.CIDR.Mask.Size()
+	ip := e.CIDR.IP
+	prefix := uint32(ones)
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+		prefix += 96
+	}
+	a, err := addr128(ip)
+	if err != nil {
+		return overlaySgCidrKey{}, fmt.Errorf("cidr %q: %w", e.CIDR, err)
+	}
+	return overlaySgCidrKey{
+		Prefixlen: sgCidrFixed + prefix,
+		Net:       e.Net,
+		Group:     e.Group,
+		Port:      htons(e.Port),
+		Proto:     uint16(e.Proto),
+		Addr:      a,
+	}, nil
 }
 
-// SyncSGCidr makes the sg_cidr LPM map exactly `entries` (full-state diff). A v4
-// CIDR is encoded in the datapath's NAT64 form (client addresses are v4_to_128),
-// so its /N becomes /(96+N) in the 128-bit client space; the map key prefix is
-// the 64 fixed bits (net+port+proto) plus that client prefix.
-// cidrGroup is one north-south CIDR rule for containment analysis: a scope
-// (net for ingress, src_net for egress), the {proto, port} tier, the range, and
-// the source groups the rule admits.
-type cidrGroup struct {
-	scope  uint32
-	proto  uint8
-	port   uint16
-	cidr   *net.IPNet
-	groups uint64
-}
-
-// unionContaining fixes #11: the sg_cidr LPM returns exactly ONE entry (the
-// longest match), so a narrower prefix from an unrelated group SHADOWS a broader
-// one, and rules that should union do not. The map cannot express "match all
-// covering prefixes" in one lookup, so the union is precomputed here: each
-// entry's bitmap gains the groups of every rule in the same {scope, proto, port}
-// tier whose CIDR CONTAINS it. The longest-match entry then carries the union of
-// every rule covering its range. O(n^2) per tier, n tiny.
-func unionContaining(items []cidrGroup) []uint64 {
-	out := make([]uint64, len(items))
-	for i := range items {
-		e := items[i]
-		if e.cidr == nil {
+func syncSGCidr(mp *ebpf.Map, entries []SGCidr) error {
+	want := map[overlaySgCidrKey]uint8{}
+	for _, e := range entries {
+		if e.CIDR == nil {
 			continue
 		}
-		eOnes, _ := e.cidr.Mask.Size()
-		acc := e.groups
-		for j := range items {
-			if j == i {
-				continue
-			}
-			f := items[j]
-			if f.cidr == nil || f.scope != e.scope || f.proto != e.proto || f.port != e.port {
-				continue
-			}
-			fOnes, _ := f.cidr.Mask.Size()
-			// f contains e iff f is no more specific and e's network sits in f.
-			if fOnes <= eOnes && f.cidr.Contains(e.cidr.IP) {
-				acc |= f.groups
-			}
+		key, err := sgCidrKey(e)
+		if err != nil {
+			return err
 		}
-		out[i] = acc
+		want[key] = 1
 	}
-	return out
+	return syncMap(mp, want)
 }
 
+// SyncSGCidr makes sg_cidr exactly entries.
 func (m *Manager) SyncSGCidr(entries []SGCidr) error {
-	items := make([]cidrGroup, len(entries))
-	for i, e := range entries {
-		items[i] = cidrGroup{scope: e.Net, proto: e.Proto, port: e.Port, cidr: e.CIDR, groups: e.AllowedGroups}
-	}
-	groups := unionContaining(items)
-	want := map[overlaySgCidrKey]uint64{}
-	for i, e := range entries {
-		if e.CIDR == nil {
-			continue
-		}
-		ones, _ := e.CIDR.Mask.Size()
-		ip := e.CIDR.IP
-		var clientPrefix uint32
-		if v4 := ip.To4(); v4 != nil {
-			ip = v4
-			clientPrefix = 96 + uint32(ones) // NAT64 96-bit prefix ahead of the v4
-		} else {
-			clientPrefix = uint32(ones)
-		}
-		a, err := addr128(ip)
-		if err != nil {
-			return fmt.Errorf("sg_cidr client %q: %w", e.CIDR, err)
-		}
-		key := overlaySgCidrKey{
-			Prefixlen: 64 + clientPrefix,
-			Net:       e.Net,
-			Port:      htons(e.Port),
-			Proto:     uint16(e.Proto),
-			Client:    a,
-		}
-		want[key] |= groups[i]
-	}
-	return syncMap(m.objs.SgCidr, want)
+	return syncSGCidr(m.objs.SgCidr, entries)
 }
 
-// SGEgressCidr is one compiled north-south egress rule: source group members in
-// SrcNet may egress to a destination CIDR on (proto, port). AllowedGroups is the
-// bitmap of source groups (in SrcNet's id space) admitted there.
-type SGEgressCidr struct {
-	SrcNet        uint32
-	Proto         uint8
-	Port          uint16 // host order; stored network order
-	CIDR          *net.IPNet
-	AllowedGroups uint64
+// SyncSGEgressCidr makes sg_egress_cidr exactly entries.
+func (m *Manager) SyncSGEgressCidr(entries []SGCidr) error {
+	return syncSGCidr(m.objs.SgEgressCidr, entries)
 }
 
-// SyncSGEgressCidr makes the sg_egress_cidr LPM map exactly `entries` (full-state
-// diff), the egress twin of SyncSGCidr keyed by source net + destination CIDR.
-func (m *Manager) SyncSGEgressCidr(entries []SGEgressCidr) error {
-	items := make([]cidrGroup, len(entries))
-	for i, e := range entries {
-		items[i] = cidrGroup{scope: e.SrcNet, proto: e.Proto, port: e.Port, cidr: e.CIDR, groups: e.AllowedGroups}
-	}
-	groups := unionContaining(items)
-	want := map[overlaySgEgressCidrKey]uint64{}
-	for i, e := range entries {
-		if e.CIDR == nil {
-			continue
-		}
-		ones, _ := e.CIDR.Mask.Size()
-		ip := e.CIDR.IP
-		var destPrefix uint32
-		if v4 := ip.To4(); v4 != nil {
-			ip = v4
-			destPrefix = 96 + uint32(ones)
-		} else {
-			destPrefix = uint32(ones)
-		}
-		a, err := addr128(ip)
-		if err != nil {
-			return fmt.Errorf("sg_egress_cidr dest %q: %w", e.CIDR, err)
-		}
-		key := overlaySgEgressCidrKey{
-			Prefixlen: 64 + destPrefix,
-			SrcNet:    e.SrcNet,
-			Port:      htons(e.Port),
-			Proto:     uint16(e.Proto),
-			Dest:      a,
-		}
-		want[key] |= groups[i]
-	}
-	return syncMap(m.objs.SgEgressCidr, want)
-}
-
-// SyncSGRules makes sg_rules exactly `rules` (full-state diff).
+// SyncSGRules makes sg_rules exactly rules.
 func (m *Manager) SyncSGRules(rules []SGRule) error {
-	want := map[overlaySgRuleKey]uint64{}
+	want := map[overlaySgRuleKey]uint8{}
 	for _, r := range rules {
-		key := overlaySgRuleKey{Net: r.Net, SrcNet: r.SrcNet, Group: r.Group, Port: htons(r.Port), Proto: r.Proto}
-		want[key] |= r.Allowed // union rules that share a key
+		want[overlaySgRuleKey{Net: r.Net, SrcNet: r.SrcNet, Group: r.Group, SrcGroup: r.SrcGroup, Port: htons(r.Port), Proto: r.Proto}] = 1
 	}
 	return syncMap(m.objs.SgRules, want)
 }
 
-// SGEgress is one compiled datapath egress rule: for a source group in src net,
-// the bitmap of destination groups (in dst net's id space) it may reach on
-// (proto, port). SrcNet == DstNet for a same-VPC rule, the peer VNI for a
-// peered destination. Port 0 is the any-port rule.
-type SGEgress struct {
-	SrcNet  uint32
-	DstNet  uint32
-	Group   uint16 // source group id
-	Proto   uint8
-	Port    uint16 // host order; stored network order
-	Allowed uint64 // destination-group bitmap
-}
-
-// SyncSGEgress makes sg_egress exactly `rules` (full-state diff), the mirror of
-// SyncSGRules for the egress direction.
+// SyncSGEgress makes sg_egress exactly rules.
 func (m *Manager) SyncSGEgress(rules []SGEgress) error {
-	want := map[overlaySgEgressKey]uint64{}
+	want := map[overlaySgEgressKey]uint8{}
 	for _, r := range rules {
-		key := overlaySgEgressKey{SrcNet: r.SrcNet, DstNet: r.DstNet, Group: r.Group, Port: htons(r.Port), Proto: r.Proto}
-		want[key] |= r.Allowed
+		want[overlaySgEgressKey{SrcNet: r.SrcNet, DstNet: r.DstNet, Group: r.Group, DstGroup: r.DstGroup, Port: htons(r.Port), Proto: r.Proto}] = 1
 	}
 	return syncMap(m.objs.SgEgress, want)
 }
