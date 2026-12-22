@@ -41,6 +41,13 @@ const (
 	LabelFabricPodNamespace = "local.sdn.cozystack.io/pod-namespace"
 	// LabelFabricNode is the node the claiming pod is scheduled to.
 	LabelFabricNode = "local.sdn.cozystack.io/node"
+
+	// LabelFabricClaimNamespace selects a PortClaim's addresses by the claim's namespace; spec.claimRef is the owner.
+	LabelFabricClaimNamespace = "local.sdn.cozystack.io/claim-namespace"
+	// LabelFabricClaimName selects a PortClaim's addresses by the claim's name.
+	LabelFabricClaimName = "local.sdn.cozystack.io/claim-name"
+	// LabelFabricClaimUID selects a PortClaim's addresses by the claim's UID.
+	LabelFabricClaimUID = "local.sdn.cozystack.io/claim-uid"
 )
 
 // FabricIPName is the claim name of the underlay address `ip`. The NAME is the
@@ -58,21 +65,32 @@ type FabricIPSpec struct {
 	// a default-network pod, and the fabric handle of a VPC pod.
 	Address string `json:"address"`
 
-	// Node is the node the claiming pod runs on. Informational for a flat pool
-	// (delivery keys on the address, not the node), but it is what makes a
-	// stranded address diagnosable.
+	// Node is the node the address is delivered to; empty while a PortClaim's address has no pod.
 	// +optional
 	Node string `json:"node,omitempty"`
 
-	// PodNamespace, PodName and PodUID identify the claimant. The UID is the
-	// load-bearing one: GC keys on it, so a pod that reuses a name can never
-	// have its address reaped by the previous occupant's DEL.
+	// PodNamespace, PodName and PodUID identify the pod holding the address; GC keys on the UID.
 	// +optional
 	PodNamespace string `json:"podNamespace,omitempty"`
 	// +optional
 	PodName string `json:"podName,omitempty"`
 	// +optional
 	PodUID string `json:"podUID,omitempty"`
+
+	// MAC is the pod interface MAC pinned by the owning PortClaim.
+	// +optional
+	MAC string `json:"mac,omitempty"`
+
+	// ClaimRef is the PortClaim that owns the address; nil for an address only its pod holds.
+	// +optional
+	ClaimRef *PortClaimRef `json:"claimRef,omitempty"`
+}
+
+// PortClaimRef identifies a PortClaim.
+type PortClaimRef struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	UID       string `json:"uid"`
 }
 
 // +genclient

@@ -25,6 +25,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -56,6 +57,7 @@ import (
 	localv1alpha1 "github.com/lllamnyp/cozyplane/api/localsdn/v1alpha1"
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 	"github.com/lllamnyp/cozyplane/datapath"
+	"github.com/lllamnyp/cozyplane/internal/retry"
 	"github.com/lllamnyp/cozyplane/internal/sdnref"
 	localclientset "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/clientset/versioned"
 	localinformers "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/informers/externalversions"
@@ -118,6 +120,7 @@ func main() {
 		"listen address for the Prometheus /metrics endpoint; the agent is hostNetwork, so bind a specific node address to keep it off public interfaces; empty disables it")
 	flag.BoolVar(&metricsSecure, "metrics-secure", true,
 		"gate /metrics behind delegated authn/authz (TokenReview + SubjectAccessReview against the kube-apiserver); a scraper then needs a ServiceAccount token authorized for get on nonResourceURL /metrics")
+	bindEgressFlags()
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -127,6 +130,15 @@ func main() {
 
 	if nodeName == "" {
 		log.Error("NODE_NAME must be set (downward API)")
+		os.Exit(1)
+	}
+
+	if err := datapath.RequireIPv4(); errors.Is(err, datapath.ErrNoIPv4) {
+		log.Error("this node has no IPv4 address; the overlay between nodes is IPv4-only for now, so IPv6-only nodes are unsupported", "issue", ipv6UnderlayIssue)
+		os.Exit(1)
+	}
+	if err := datapath.RequireDefaultRoute(); errors.Is(err, datapath.ErrNoDefaultRoute) {
+		log.Error("this node has no IPv4 default route with a gateway; cozyplane requires one for now", "issue", noDefaultRouteIssue)
 		os.Exit(1)
 	}
 
@@ -140,15 +152,8 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Permit forwarding and accept asymmetric/encapsulated return traffic.
-	for path, val := range map[string]string{
-		"net/ipv4/ip_forward":             "1",
-		"net/ipv4/conf/all/rp_filter":     "0",
-		"net/ipv4/conf/default/rp_filter": "0",
-	} {
-		if err := datapath.WriteProcSys(path, val); err != nil {
-			log.Warn("set sysctl", "path", path, "err", err)
-		}
+	if err := datapath.WriteProcSys("net/ipv4/ip_forward", "1"); err != nil {
+		log.Warn("set sysctl", "path", "net/ipv4/ip_forward", "err", err)
 	}
 
 	if err := datapath.EnsureBPFFS(); err != nil {
@@ -168,10 +173,16 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	}
 	// Overlay FORWARD ACCEPTs: installed per family only where kube-proxy's
 	// KUBE-FORWARD chain (whose INVALID drop they counter) exists (#10).
-	if fams, err := datapath.EnsureForwardRules(); err != nil {
+	fams, err := datapath.EnsureForwardRules()
+	if err != nil {
 		return fmt.Errorf("ensure forward rules: %w", err)
-	} else if len(fams) > 0 {
-		log.Info("installed overlay FORWARD ACCEPTs (kube-proxy present)", "families", fams)
+	}
+	// kube-proxy's conntrack must see default-network replies, so it keeps the kernel path.
+	if err := mgr.SetNet0Direct(len(fams) == 0); err != nil {
+		return fmt.Errorf("select default-network delivery: %w", err)
+	}
+	if len(fams) > 0 {
+		log.Info("kube-proxy present: installed overlay FORWARD ACCEPTs; default-network overlay traffic goes through the kernel, which needs rp_filter=0 on "+datapath.GeneveDevice, "families", fams)
 	}
 	// Cluster-egress masquerade (#10): bpf (the default) programs it into the
 	// datapath below once the node IP is known; iptables installs the classic
@@ -241,9 +252,11 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 		return fmt.Errorf("kube client: %w", err)
 	}
 
-	self, err := client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	self, err := retry.GetNode(ctx, client, nodeName, retry.Backoff, func(err error) {
+		log.Warn("waiting for the kube-apiserver", "host", cfg.Host, "err", err)
+	})
 	if err != nil {
-		return fmt.Errorf("get self node %q: %w", nodeName, err)
+		return err
 	}
 	podCIDR := self.Spec.PodCIDR
 	if podCIDR == "" {
@@ -311,6 +324,15 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	if nodeV6 != "" {
 		if err := mgr.SetNodeIP6(net.ParseIP(nodeV6)); err != nil {
 			return fmt.Errorf("program node IPv6: %w", err)
+		}
+	}
+	if clusterCIDR != "" {
+		src4, err := datapath.DefaultRouteSrcIP()
+		if err != nil {
+			return fmt.Errorf("determine overlay route source address: %w", err)
+		}
+		if err := mgr.SyncOverlayRoutes(splitCIDRs(clusterCIDR), src4, net.ParseIP(nodeV6), mtu); err != nil {
+			log.Warn("route the cluster CIDR via the overlay device", "err", err)
 		}
 	}
 	if masqMode == "bpf" && clusterCIDR != "" {
@@ -418,6 +440,7 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	go healFabricIPs(ctx, client, lc,
 		localFactory.Local().V1alpha1().FabricIPs().Lister(),
 		nodeName, fabricHealInterval, log)
+	go watchFabricGuestAnnouncements(ctx, localFactory.Local().V1alpha1().FabricIPs().Lister(), lc, nodeName, log)
 
 	// Default-net NetworkPolicy (docs/network-policy.md): compile upstream
 	// NetworkPolicies into the pinned NP maps. Fatal on failure like
@@ -447,7 +470,8 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 
 		register := func(context.Context) error {
 			watchVPCs(factory, mgr, log)
-			watchVPCGateways(ctx, factory, mgr, nodePools, nodeIPs, nodeName, state.NodeIP, log)
+			watchVPCGateways(ctx, factory, mgr, log)
+			watchEgress(ctx, factory, localFactory, lc, mgr, nodePools, nodeIPs, nodeName, state.NodeIP, log)
 			watchPorts(ctx, factory, localFactory, sdnClient, client, mgr, nodeName, state.NodeIP, log)
 			watchPeerings(ctx, factory, mgr, log)
 			watchGateways(ctx, factory, mgr, nodeName, log)
@@ -486,6 +510,12 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 // separated. Peers map each to the node's Geneve endpoint (node_remotes) so a
 // pod's reply to that address is encapsulated instead of leaving pod-sourced.
 const nodeAddrsAnnotation = "cozyplane.io/node-addresses"
+
+// noDefaultRouteIssue tracks running on a node without an IPv4 default route.
+const noDefaultRouteIssue = "https://github.com/lllamnyp/cozyplane/issues/75"
+
+// ipv6UnderlayIssue tracks running the overlay between nodes over IPv6.
+const ipv6UnderlayIssue = "https://github.com/lllamnyp/cozyplane/issues/78"
 
 // advertiseNodeAddrs publishes this node's default-route source address in the
 // node annotation, so peers can encapsulate their pods' replies to this node.
@@ -716,28 +746,33 @@ func watchPorts(ctx context.Context, factory sdninformers.SharedInformerFactory,
 			}
 			return
 		}
-		// A persistent (VM) Port's locals entry follows spec.node — the
-		// staged-locals half of live migration: the target's entry appears
-		// only at cutover (programmed here from the veth's alias record),
-		// and the source's disappears at the same moment, so same-node
-		// delivery flips exactly when cross-node delivery does.
-		if port.Labels[sdnv1alpha1.LabelVMName] != "" && port.Spec.IP != "" {
+		// A claimed Port's locals entry follows spec.node (staged locals, docs/live-migration.md).
+		if port.Labels[sdnv1alpha1.LabelClaimUID] != "" && port.Spec.IP != "" {
 			if net_, ok := vniFromPortName(port.Name); ok {
 				vmIP := net.ParseIP(port.Spec.IP)
 				if port.Spec.Node == selfName {
 					if programmed, err := datapath.EnsureLocalFromVeth(net_, vmIP); err != nil {
-						log.Error("program persistent-port locals at cutover", "port", port.Name, "err", err)
+						log.Error("program claimed-port locals at cutover", "port", port.Name, "err", err)
 					} else if programmed {
-						log.Info("persistent port local delivery enabled (cutover)", "port", port.Name, "ip", port.Spec.IP)
+						log.Info("claimed port local delivery enabled (cutover)", "port", port.Name, "ip", port.Spec.IP)
 					}
 					// The route from when the VM lived elsewhere is stale now.
 					if err := mgr.DelRemote(net_, hostCIDR(port.Spec.IP)); err != nil {
-						log.Error("del stale remote for local persistent port", "port", port.Name, "err", err)
+						log.Error("del stale remote for local claimed port", "port", port.Name, "err", err)
 					}
 				} else if err := datapath.DelLocal(net_, vmIP); err != nil {
-					log.Error("del persistent-port locals (moved away)", "port", port.Name, "err", err)
+					log.Error("del claimed-port locals (moved away)", "port", port.Name, "err", err)
 				}
 			}
+		}
+		if port.Spec.Node == "" && port.Spec.IP != "" {
+			// A detached Port has no location to route to.
+			if net_, ok := vniFromPortName(port.Name); ok {
+				if err := mgr.DelRemote(net_, hostCIDR(port.Spec.IP)); err != nil {
+					log.Error("del remote for detached port", "port", port.Name, "err", err)
+				}
+			}
+			return
 		}
 		if port.Spec.Node == selfName || port.Spec.IP == "" || port.Spec.NodeIP == "" {
 			return // local ports are reached directly; skip incomplete ones
@@ -756,7 +791,7 @@ func watchPorts(ctx context.Context, factory sdninformers.SharedInformerFactory,
 	}
 
 	// migrateAway installs the source-forward safety net (docs/live-migration.md
-	// stage 2). When a VM Port's spec.node moves off this node, remote nodes'
+	// stage 2). When a claimed Port's spec.node moves off this node, remote nodes'
 	// `remotes` entries still point here until their agents catch the update.
 	// For that window this (former source) node re-encapsulates the VM's traffic
 	// to the new node from its overlay hook, so in-flight east-west traffic isn't
@@ -770,8 +805,8 @@ func watchPorts(ctx context.Context, factory sdninformers.SharedInformerFactory,
 		if !ok {
 			return
 		}
-		if newPort.Labels[sdnv1alpha1.LabelVMName] == "" {
-			return // only VM Ports migrate
+		if newPort.Labels[sdnv1alpha1.LabelClaimUID] == "" {
+			return // only claimed Ports migrate
 		}
 		if oldPort.Spec.Node != selfName || newPort.Spec.Node == selfName || newPort.Spec.Node == "" {
 			return // not a move off this node
@@ -830,103 +865,49 @@ func watchPorts(ctx context.Context, factory sdninformers.SharedInformerFactory,
 	})
 }
 
-// watchGuestAnnouncements drives the stage-3 cutover (docs/live-migration.md).
-// It reconciles, every couple of seconds, one GARP/NA listener per local VM
-// veth whose Port is active on another node — the set of migration-involved
-// veths on this node (a staged target waiting for the guest to arrive, or a
-// former source that would reclaim the VM if the migration rolls back). The
-// trigger is veth presence, not Port events, because a CNI ADD staging a
-// migration target emits no Port event. When the guest announces itself the
-// listener patches the Port's node to this one; the guest resumes on exactly
-// one node, so exactly one listener ever fires, and it is always the right one.
+// watchGuestAnnouncements moves a claimed Port active elsewhere to this node when its guest announces itself on a local veth.
 func watchGuestAnnouncements(ctx context.Context, ports sdnv1alpha1listers.PortLister, sdn sdnclientset.Interface, selfName, selfIP string, log *slog.Logger) {
-	var mu sync.Mutex
-	running := map[string]context.CancelFunc{} // Port name -> listener cancel
-
-	fire := func(name, ip string) {
-		// The guest is live on this node. Claim the Port; the controller's
-		// VMI-watch would reach the same value, just later.
-		patch := []byte(fmt.Sprintf(`{"spec":{"node":%q,"nodeIP":%q}}`, selfName, selfIP))
-		if _, err := sdn.SdnV1alpha1().Ports().Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-			log.Error("flip port to self on guest announcement", "port", name, "err", err)
-			return
-		}
-		log.Info("migration cutover driven by guest announcement", "port", name, "ip", ip, "node", selfName)
-	}
-
-	reconcile := func() {
+	desired := func() (map[string]announceTarget, bool) {
 		veths, err := datapath.ListLocalPortVeths()
 		if err != nil {
 			log.Error("list local veths for guest-announcement watch", "err", err)
-			return
+			return nil, false
 		}
-		// Index VM Ports active elsewhere by (net, ip).
-		type target struct {
-			ifindex int
-			mac     net.HardwareAddr
-			ip      net.IP
-		}
-		desired := map[string]target{} // Port name -> handle
 		all, err := ports.List(labels.Everything())
 		if err != nil {
-			return // lister not synced yet
+			return nil, false // lister not synced yet
 		}
+		// Index claimed Ports active elsewhere by (net, ip).
 		portFor := map[string]*sdnv1alpha1.Port{} // "net|ip" -> Port
 		for _, p := range all {
-			if p.Labels[sdnv1alpha1.LabelVMName] == "" || p.Spec.IP == "" || p.Spec.Node == selfName {
+			if p.Labels[sdnv1alpha1.LabelClaimUID] == "" || p.Spec.IP == "" || p.Spec.Node == "" || p.Spec.Node == selfName {
 				continue
 			}
 			if n, ok := vniFromPortName(p.Name); ok {
 				portFor[fmt.Sprintf("%d|%s", n, p.Spec.IP)] = p
 			}
 		}
+		out := map[string]announceTarget{} // Port name -> handle
 		for _, v := range veths {
 			for _, ip := range v.IPs {
-				p := portFor[fmt.Sprintf("%d|%s", v.Net, ip.String())]
-				if p == nil {
-					continue
+				if p := portFor[fmt.Sprintf("%d|%s", v.Net, ip.String())]; p != nil {
+					// Secondary addresses follow the announcement of the veth's first address.
+					out[p.Name] = announceTarget{ifindex: v.Ifindex, mac: v.MAC, ip: v.IPs[0]}
 				}
-				desired[p.Name] = target{ifindex: v.Ifindex, mac: v.MAC, ip: ip}
 			}
 		}
-
-		mu.Lock()
-		defer mu.Unlock()
-		for name, t := range desired {
-			if _, ok := running[name]; ok {
-				continue
-			}
-			wctx, cancel := context.WithCancel(ctx)
-			running[name] = cancel
-			log.Info("watching for migrated guest announcement", "port", name, "ip", t.ip.String())
-			go func(name, ip string, t target) {
-				err := datapath.WatchGuestAnnounce(wctx, t.ifindex, t.mac, t.ip)
-				mu.Lock()
-				delete(running, name) // let reconcile restart us if still desired
-				mu.Unlock()
-				if err == nil {
-					fire(name, ip)
-				}
-			}(name, t.ip.String(), t)
-		}
-		for name, cancel := range running {
-			if _, ok := desired[name]; !ok {
-				cancel()
-				delete(running, name)
-			}
-		}
+		return out, true
 	}
-
-	tick := time.NewTicker(2 * time.Second)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
+	fire := func(name string, t announceTarget) {
+		// The guest is live on this node; take the Port.
+		patch := []byte(fmt.Sprintf(`{"spec":{"node":%q,"nodeIP":%q}}`, selfName, selfIP))
+		if _, err := sdn.SdnV1alpha1().Ports().Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+			log.Error("flip port to self on guest announcement", "port", name, "err", err)
 			return
-		case <-tick.C:
-			reconcile()
 		}
+		log.Info("migration cutover driven by guest announcement", "port", name, "ip", t.ip.String(), "node", selfName)
 	}
+	superviseAnnouncements(ctx, desired, fire, log)
 }
 
 // releaseSeveredPort handles a terminating Port on this node: sever the live
@@ -2100,6 +2081,9 @@ func serveMetrics(ctx context.Context, mgr *datapath.Manager, vpcs sdnv1alpha1in
 			fmt.Fprintf(&b, "# HELP cozyplane_bpf_map_memlock_bytes_total Kernel memory ALL eBPF maps charge to the agent's cgroup.\n# TYPE cozyplane_bpf_map_memlock_bytes_total gauge\n")
 			fmt.Fprintf(&b, "cozyplane_bpf_map_memlock_bytes_total{node=%q} %d\n", nodeName, total)
 		}
+
+		// VPC egress: NAT gateways and route tables (docs/vpc-egress.md §8).
+		writeEgressMetrics(&b, nodeName)
 
 		// Security-group policy drops (#7), same per-VPC labeling.
 		if drops, err := mgr.SGDrops(); err == nil {

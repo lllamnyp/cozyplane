@@ -32,6 +32,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	localv1alpha1 "github.com/lllamnyp/cozyplane/api/localsdn/v1alpha1"
+	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 	localfake "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/clientset/versioned/fake"
 )
 
@@ -216,5 +217,31 @@ func TestPodFabricAddrsSkips(t *testing.T) {
 	}
 	if got := podFabricAddrs(scalar); len(got) != 1 || got[0] != "10.244.0.13" {
 		t.Errorf("scalar-only podIP: got %v, want [10.244.0.13]", got)
+	}
+}
+
+// A migration's source and target both report the claim's address; that is not a double allocation.
+func TestHealAcceptsAClaimsSecondPod(t *testing.T) {
+	pod := podOn("node0", "tenant", "launcher-b", "pod-b", "10.244.3.4")
+	pod.Annotations = map[string]string{sdnv1alpha1.AnnotationPortClaim: "vm1"}
+	kc := k8sfake.NewSimpleClientset(pod)
+	lc := localfake.NewSimpleClientset()
+	f := claimedFIP("10.244.3.4", "u1", "node1", "pod-a")
+	claims := claimMap{f.Name: f}
+
+	if err := healFabricIPsOnce(context.Background(), kc, lc, claims, "node0", healLogger()); err != nil {
+		t.Fatalf("heal: %v", err)
+	}
+	if fabricConflict.Load() != 0 {
+		t.Errorf("fabric_ips_conflicted = %d, want 0", fabricConflict.Load())
+	}
+
+	pod.Annotations[sdnv1alpha1.AnnotationPortClaim] = "vm2"
+	kc = k8sfake.NewSimpleClientset(pod)
+	if err := healFabricIPsOnce(context.Background(), kc, lc, claims, "node0", healLogger()); err != nil {
+		t.Fatalf("heal: %v", err)
+	}
+	if fabricConflict.Load() != 1 {
+		t.Errorf("a pod of another claim: fabric_ips_conflicted = %d, want 1", fabricConflict.Load())
 	}
 }

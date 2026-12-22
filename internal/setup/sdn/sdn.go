@@ -24,7 +24,11 @@ import (
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/claim"
 	floatingipstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/floatingip"
 	hostfirewallstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/hostfirewall"
+	natgatewaystorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/natgateway"
 	portstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/port"
+	portclaimstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/portclaim"
+	routestorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/route"
+	routetablestorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/routetable"
 	securitygroupstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/securitygroup"
 	servicevipstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/servicevip"
 	vpcstorage "github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpc"
@@ -90,11 +94,27 @@ func APIGroupInfo(scheme *runtime.Scheme, codec serializer.CodecFactory, restOpt
 	}
 	portTwin.Exists = claim.StoreExists(serviceVIPREST.Store)
 	vipTwin.Exists = claim.StoreExists(portREST.Store)
+	portClaimREST, portClaimStatusREST, err := portclaimstorage.NewREST(scheme, restOptionsGetter)
+	if err != nil {
+		panic(err)
+	}
 	securityGroupREST, securityGroupStatusREST, err := securitygroupstorage.NewREST(scheme, restOptionsGetter)
 	if err != nil {
 		panic(err)
 	}
 	hostFirewallREST, hostFirewallStatusREST, err := hostfirewallstorage.NewREST(scheme, restOptionsGetter)
+	if err != nil {
+		panic(err)
+	}
+	natGatewayREST, natGatewayStatusREST, err := natgatewaystorage.NewREST(scheme, restOptionsGetter)
+	if err != nil {
+		panic(err)
+	}
+	routeTableREST, routeTableStatusREST, err := routetablestorage.NewREST(scheme, restOptionsGetter)
+	if err != nil {
+		panic(err)
+	}
+	routeREST, routeStatusREST, err := routestorage.NewREST(scheme, restOptionsGetter)
 	if err != nil {
 		panic(err)
 	}
@@ -104,6 +124,8 @@ func APIGroupInfo(scheme *runtime.Scheme, codec serializer.CodecFactory, restOpt
 	v1alpha1storage["vpcs/status"] = vpcStatusREST
 	v1alpha1storage["ports"] = portREST
 	v1alpha1storage["ports/status"] = portStatusREST
+	v1alpha1storage["portclaims"] = portClaimREST
+	v1alpha1storage["portclaims/status"] = portClaimStatusREST
 	v1alpha1storage["vpcbindings"] = defaultregistry.RESTInPeace(vpcbindingstorage.NewREST(scheme, restOptionsGetter, auth))
 	v1alpha1storage["vpcgateways"] = vpcGatewayREST
 	v1alpha1storage["vpcgateways/status"] = vpcGatewayStatusREST
@@ -117,6 +139,12 @@ func APIGroupInfo(scheme *runtime.Scheme, codec serializer.CodecFactory, restOpt
 	v1alpha1storage["securitygroups/status"] = securityGroupStatusREST
 	v1alpha1storage["hostfirewalls"] = hostFirewallREST
 	v1alpha1storage["hostfirewalls/status"] = hostFirewallStatusREST
+	v1alpha1storage["natgateways"] = natGatewayREST
+	v1alpha1storage["natgateways/status"] = natGatewayStatusREST
+	v1alpha1storage["routetables"] = routeTableREST
+	v1alpha1storage["routetables/status"] = routeTableStatusREST
+	v1alpha1storage["routes"] = routeREST
+	v1alpha1storage["routes/status"] = routeStatusREST
 	apiGroupInfo.VersionedResourcesStorageMap["v1alpha1"] = v1alpha1storage
 
 	return &apiGroupInfo

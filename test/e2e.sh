@@ -9,6 +9,7 @@
 # Usage:
 #   test/e2e.sh                 # build image, create kind, run, tear down
 #   IMAGE=... test/e2e.sh       # use a prebuilt image (skip docker build)
+#   KPR_IMAGE=... test/e2e.sh   # use a prebuilt cozyplane-kpr image
 #   KEEP=1 test/e2e.sh          # leave the cluster up on exit
 #   REUSE=1 test/e2e.sh         # use the current cluster/install as-is
 set -uo pipefail
@@ -65,14 +66,14 @@ check_fail() {
 }
 
 httpid() { $K -n "$1" exec "$2" -- wget -qO- -T4 "http://$3/" 2>/dev/null; }
-fabric() { $K get ports -o jsonpath="{range .items[*]}{.spec.podName}{' '}{.spec.fabricIP}{'\n'}{end}" | awk -v p="$1" '$1==p{print $2}'; }
+fabric() { $K get fabricips -o jsonpath="{range .items[*]}{.spec.podName}{' '}{.spec.address}{'\n'}{end}" | awk -v p="$1" '$1==p{print $2}'; }
 vpcip()  { $K get ports -o jsonpath="{range .items[*]}{.spec.podName}{' '}{.spec.ip}{'\n'}{end}"       | awk -v p="$1" '$1==p{print $2}'; }
 
 SRV='mkdir -p /w && hostname > /w/index.html && httpd -f -p 80 -h /w'
 
-idpod() { # idpod <ns> <name> <node> [vpc-annotation]
+idpod() { # idpod <ns> <name> <node> [vpc-annotation [route-table]]
   local ann=""
-  [ -n "${4:-}" ] && ann="annotations: {sdn.cozystack.io/vpc: $4}"
+  [ -n "${4:-}" ] && ann="annotations: {sdn.cozystack.io/vpc: $4${5:+, sdn.cozystack.io/route-table: $5}}"
   $K apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: Pod
@@ -90,6 +91,15 @@ metadata: {name: $2, namespace: $1}
 spec: {cidrs: ["$3"]}
 EOF
 }
+# gateway <ns> <vpc>: open the VPC's boundary with NAT egress (docs/north-south.md).
+# kind assigns no LoadBalancer address, so egress rides the gateway pod.
+gateway() { $K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: VPCGateway
+metadata: {name: $2, namespace: $1}
+spec: {vpcRef: {name: $2}, nat: {enabled: true}}
+EOF
+}
 binding() { $K apply -f - >/dev/null <<EOF
 apiVersion: sdn.cozystack.io/v1alpha1
 kind: VPCBinding
@@ -98,8 +108,36 @@ spec: {vpcRef: {namespace: $1, name: $2}}
 EOF
 }
 
+# internet_table <ns> <vpc> <dst...>: create the route table <vpc>-public, whose
+# routes send <dst> to the internet target, which a FloatingIP's egress (and
+# its replies to inbound clients) needs (docs/vpc-egress.md §3.2). A pod takes
+# the table by annotation; the VPC's default table keeps the gateway's egress.
+internet_table() {
+  local ns="$1" v="$2"; shift 2
+  $K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: RouteTable
+metadata: {name: $v-public, namespace: $ns}
+spec: {vpcRef: {name: $v}}
+EOF
+  local i=0
+  for d in "$@"; do
+    i=$((i + 1))
+    $K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: Route
+metadata: {name: $v-public-$i, namespace: $ns}
+spec: {routeTableRef: {name: $v-public}, destination: "$d", target: {internet: {}}}
+EOF
+  done
+  for _ in $(seq 1 15); do
+    [ "$($K -n "$ns" get route "$v-public-1" -o jsonpath='{.status.state}' 2>/dev/null)" = Active ] && break
+    sleep 2
+  done
+}
+
 cleanup() {
-  docker rm -f v6tgt >/dev/null 2>&1
+  docker rm -f exttgt >/dev/null 2>&1
   [ "${KEEP:-0}" = "1" ] || kind delete cluster --name "$CLUSTER" >/dev/null 2>&1
 }
 
@@ -110,23 +148,8 @@ if [ "${REUSE:-0}" != "1" ]; then
     echo "== building image =="
     docker build -t "$IMAGE" "$ROOT" >/dev/null || exit 1
   fi
-  echo "== creating kind cluster =="
-  kind create cluster --name "$CLUSTER" --config "$ROOT/test/kind.yaml" >/dev/null || exit 1
-  kind load docker-image "$IMAGE" --name "$CLUSTER" >/dev/null || exit 1
-
-  echo "== installing cozyplane =="
-  $K apply -f "$ROOT/config/crd/" >/dev/null
-  # The tenant kinds are served ONLY by the aggregated apiserver now — they have
-  # no CRDs (docs/api-groups.md) — so the suite runs the real server. It
-  # self-signs and uses a single ephemeral etcd (deploy/apiserver.yaml), so this
-  # needs neither cert-manager nor the etcd operator.
-  sed "s#ghcr.io/lllamnyp/cozyplane:dev#${IMAGE}#g" "$ROOT/deploy/apiserver.yaml" | $K apply -f - >/dev/null
-  $K -n kube-system rollout status deploy/cozyplane-apiserver --timeout=180s || exit 1
-  for _ in $(seq 1 30); do $K get vpcs.sdn.cozystack.io >/dev/null 2>&1 && break; sleep 2; done
-  # Point every image reference at the e2e image.
-  for f in agent controller authz; do sed "s#ghcr.io/lllamnyp/cozyplane:dev#${IMAGE}#g" "$ROOT/deploy/$f.yaml" | $K apply -f - >/dev/null; done
-  $K -n kube-system rollout status ds/cozyplane-agent --timeout=180s || exit 1
-  $K -n kube-system rollout status deploy/cozyplane-controller --timeout=120s || exit 1
+  . "$ROOT/test/kind-up.sh"
+  kind_up || exit 1
 fi
 
 # Nodes: the kind naming when we made the cluster, else the first two Ready
@@ -158,7 +181,8 @@ vpc team-a vpc-c 10.1.0.0/24; binding team-a vpc-c
 vpc team-a vpc6a fd00:a::/64; binding team-a vpc6a
 vpc team-a vpc6b fd00:b::/64; binding team-a vpc6b
 # Colliding pods: a1 (vpc-a) and bw1 (vpc-b) both land .2 on the same node.
-idpod team-a a1  "$W"  vpc-a
+# a1 and v6a2 later hold FloatingIPs, so they name the table internet_table creates.
+idpod team-a a1  "$W"  vpc-a vpc-a-public
 idpod team-a a2  "$W2" vpc-a
 idpod team-b bw1 "$W"  vpc-b
 idpod team-b bw2 "$W"  vpc-b
@@ -166,7 +190,7 @@ idpod team-a c1  "$W2" vpc-c
 # v6 pods: v6a1/v6a2 in vpc6a on different nodes (cross-node overlay), v6b1 in
 # vpc6b (isolation, then peering).
 idpod team-a v6a1 "$W"  vpc6a
-idpod team-a v6a2 "$W2" vpc6a
+idpod team-a v6a2 "$W2" vpc6a vpc6a-public
 idpod team-a v6b1 "$W2" vpc6b
 # cli is pinned to W2, AWAY from the W-pinned VPC pods it probes: the v6
 # north-south reply rides the kernel FORWARD path only cross-node, and an
@@ -281,18 +305,23 @@ check_ok "cli(default) -> v6a1 v6 fabric ping (north-south ICMPv6)" \
   $K exec cli -- ping -c2 -W3 "$V6AFAB"
 
 phase "egress via per-VPC gateway"
-$K -n team-a patch vpc vpc-a --type=merge -p '{"spec":{"egress":{"natGateway":true}}}' >/dev/null
+# The off-cluster target is a container on the kind network: foreign to the
+# cluster, and reachable without the internet.
+docker run -d --rm --name exttgt --network kind busybox:1.36 \
+  sh -c 'mkdir -p /w && echo exttgt > /w/index.html && httpd -f -p 80 -h /w' >/dev/null 2>&1
+EXT4=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' exttgt 2>/dev/null)
+EGW6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' exttgt 2>/dev/null)
+gateway team-a vpc-a
 $K -n kube-system wait --for=condition=Ready pod -l app=cozyplane-gateway --timeout=120s >/dev/null 2>&1 || sleep 15
-check "a1(vpc-a, egress on) -> internet 1.1.1.1" "" bash -c "$K -n team-a exec a1 -- ping -c2 -W3 1.1.1.1 >/dev/null 2>&1 && echo"
-check_fail "bw1(vpc-b, no egress) -> internet 1.1.1.1" bash -c "$K -n team-b exec bw1 -- ping -c1 -W2 1.1.1.1 >/dev/null 2>&1"
+check_ok "a2(vpc-a, egress on) -> off-cluster $EXT4 (gateway + masq)" \
+  $K -n team-a exec a2 -- ping -c2 -W3 "$EXT4"
+check_fail "bw1(vpc-b, no egress) -> off-cluster $EXT4" bash -c "$K -n team-b exec bw1 -- ping -c1 -W2 $EXT4 >/dev/null 2>&1"
 # v6 gateway egress: a v6 VPC's off-net traffic exits via its gateway pod
 # (v6 .1 leg, ip6tables masquerade in the pod) and then the node's v6 bpf
 # masquerade — the pod ULA is no more routable outside than the v4 pod CIDR.
-# The target is an external container's ULA on the kind L2 (the docker bridge
+# The target is the external container's ULA on the kind L2 (the docker bridge
 # itself carries no v6 gateway address to ping).
-docker run -d --rm --name v6tgt --network kind busybox:1.36 sleep 900 >/dev/null 2>&1
-EGW6=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' v6tgt 2>/dev/null)
-$K -n team-a patch vpc vpc6a --type=merge -p '{"spec":{"egress":{"natGateway":true}}}' >/dev/null
+gateway team-a vpc6a
 $K -n kube-system wait --for=condition=Ready pod -l "app=cozyplane-gateway,sdn.cozystack.io/vpc=vpc6a" --timeout=120s >/dev/null 2>&1 || sleep 15
 check_ok "v6a1(vpc6a, egress on) -> off-cluster v6 $EGW6 (gateway + masq6)" \
   $K -n team-a exec v6a1 -- ping -6 -c3 -W3 "$EGW6"
@@ -306,17 +335,18 @@ phase "bpf cluster-egress masquerade (#10): netfilter does no NAT"
 # ICMP-error path: traceroute's hop 2 is the docker gateway, whose
 # time-exceeded arrives at the NODE address and must be un-SNAT'd (embedded
 # header included) back to the pod.
+# The traceroute aims at TEST-NET-1: only the docker gateway has to answer.
 for n in $(kind get nodes --name "$CLUSTER" 2>/dev/null); do
   check_fail "no COZYPLANE-MASQ nat rule on $n" \
     bash -c "docker exec $n iptables -t nat -S 2>/dev/null | grep -q COZYPLANE-MASQ"
 done
-check_ok "cli -> internet ping (bpf masq, ICMP echo)" $K exec cli -- ping -c2 -W3 1.1.1.1
-check_ok "cli -> internet TCP connect (bpf masq)" \
-  bash -c "$K exec cli -- sh -c 'nc -w3 1.1.1.1 80 </dev/null'"
+check_ok "cli -> off-cluster $EXT4 ping (bpf masq, ICMP echo)" $K exec cli -- ping -c2 -W3 "$EXT4"
+check "cli -> off-cluster $EXT4 TCP (bpf masq)" "exttgt" \
+  bash -c "$K exec cli -- wget -qO- -T4 http://$EXT4/ 2>/dev/null"
 MKNET=$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Subnet}}{{"\n"}}{{end}}' 2>/dev/null | grep -v : | head -1)
 MKGW="$(echo "${MKNET:-172.18.0.0/16}" | cut -d. -f1-2).0.1"
 check "cli traceroute hop2 = docker gw $MKGW (masq ICMP-error un-SNAT)" "ok" \
-  bash -c "$K exec cli -- traceroute -q1 -w3 -m2 1.1.1.1 2>/dev/null | grep -q \"($MKGW)\" && echo ok"
+  bash -c "$K exec cli -- traceroute -q1 -w3 -m2 192.0.2.1 2>/dev/null | grep -q \"($MKGW)\" && echo ok"
 # The v6 twin: a default pod's off-cluster v6 egress rides masq_snat6 to the
 # node's v6 address (pod ULAs are unroutable outside), and the reply
 # un-SNATs through masq_reverse6. Same external container as the gateway test.
@@ -351,10 +381,11 @@ spec:
   podName: cozyplane-gateway-dead-beef
   gateway: true
 EOF
-$K -n team-a patch vpc vpc-c --type=merge -p '{"spec":{"egress":{"natGateway":true}}}' >/dev/null
+gateway team-a vpc-c
 check_ok "vpc-c gateway Ready despite the stale .1 claim (GC freed it)" \
   $K -n kube-system wait --for=condition=Ready pod -l "app=cozyplane-gateway,sdn.cozystack.io/vpc=vpc-c" --timeout=120s
-check "c1(vpc-c, egress on) -> internet 1.1.1.1" "" bash -c "$K -n team-a exec c1 -- ping -c2 -W3 1.1.1.1 >/dev/null 2>&1 && echo"
+check_ok "c1(vpc-c, egress on) -> off-cluster $EXT4 (gateway + masq)" \
+  $K -n team-a exec c1 -- ping -c2 -W3 "$EXT4"
 
 phase "v6 floating IP: NDP advertisement, stateless DNAT, EIP egress"
 # The v6 twin of the floating phase: the address sits inside the kind network's
@@ -364,6 +395,7 @@ KNET6=$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Subnet}}
 {{end}}' 2>/dev/null | grep : | head -1)
 V6PFX=${KNET6%%::*}
 FIP6="${V6PFX}:f10a::10"
+internet_table team-a vpc6a "::/0"
 V6A2IP=$(vpcip v6a2)
 $K apply -f - >/dev/null <<EOF
 apiVersion: sdn.cozystack.io/v1alpha1
@@ -468,8 +500,8 @@ check_fail "a1 cannot resolve the unannotated plainsvc (nothing auto-projects)" 
 check_fail "a1 cannot resolve kube-dns.kube-system (cluster domain is authoritative, never forwarded)" \
   bash -c "$K -n team-a exec a1 -- nslookup kube-dns.kube-system.svc.cluster.local >/dev/null 2>&1"
 # Non-cluster names defer upstream (the node's own resolv.conf). Must be a
-# dotted name: busybox nslookup never queries a bare single-label name. The
-# suite already requires internet (image pulls, the 1.1.1.1 egress checks).
+# dotted name: busybox nslookup never queries a bare single-label name. This
+# check needs the internet.
 check_ok "a1 resolves the off-cluster name example.com (upstream forwarder)" \
   $K -n team-a exec a1 -- nslookup example.com
 # Steering matches only the cluster DNS address: a tenant's own :53 (here an
@@ -576,12 +608,11 @@ $K patch service vipsvc -n team-a --type=merge -p '{"spec":{"sessionAffinity":"N
 phase "net-0 ClusterIP DNAT (kube-proxy-replacement.md, increment 3 Half A)"
 # svc_forward/svc_return un-gated for net 0 serve default-network ClusterIPs
 # per-packet — the path a bridge-bound VM guest takes (its traffic never makes
-# a host socket syscall, so socket-LB can't rewrite it; this harness attaches
-# no socket-LB at all, so a plain wget models it exactly). Isolation from the
-# kube-proxy that runs here: the VIP under test is OUTSIDE the service CIDR and
-# fed straight into the pinned svc_vips map at net 0 (as cozyplane-kpr does in
-# production) — kube-proxy knows nothing of it and no route delivers it, so a
-# response can only be the eBPF DNAT, in both directions.
+# a host socket syscall, so socket-LB can't rewrite it). Isolation from kpr's
+# socket-LB: the VIP under test is OUTSIDE the service CIDR and fed straight
+# into the pinned svc_vips map at net 0 — no Service carries it, so socket-LB
+# never rewrites the connect and no route delivers it; a response can only be
+# the eBPF DNAT, in both directions.
 idpod default n0web "$W"      # default-network backend (no vpc annotation)
 $K wait --for=condition=Ready pod/n0web --timeout=120s >/dev/null
 N0IP=$($K get pod n0web -o jsonpath='{.status.podIP}')
@@ -601,7 +632,7 @@ KEYHEX="00 00 00 00 $(nat64hex "$FAKEVIP") 06 00 00 50"
 VALHEX="01 00 00 00 00 00 00 00 $(nat64hex "$N0IP") 00 50 00 00 $(printf '00 %.0s' $(seq 1 300))"
 docker exec "$W2" /bpftool map update pinned /sys/fs/bpf/cozyplane/svc_vips key hex $KEYHEX value hex $VALHEX any
 
-check "net-0 client -> fake ClusterIP $FAKEVIP (svc_forward DNAT + svc_return un-DNAT; kube-proxy blind to it)" "n0web" \
+check "net-0 client -> fake ClusterIP $FAKEVIP (svc_forward DNAT + svc_return un-DNAT; no Service behind it)" "n0web" \
   bash -c "$K exec cli -- wget -qO- -T4 http://$FAKEVIP/ 2>/dev/null"
 docker exec "$W2" /bpftool map delete pinned /sys/fs/bpf/cozyplane/svc_vips key hex $KEYHEX
 check_fail "the fake VIP goes dark once its net-0 svc_vips entry is removed (it WAS the eBPF path)" \
@@ -665,7 +696,7 @@ got=""; for _ in $(seq 1 8); do $K -n team-a exec v6ra -- ip -6 route show defau
 # renders the address long-form, so install the lease and let the kernel
 # canonicalize before comparing (a real guest's client installs it the same
 # way).
-$K -n team-a exec v6ra -- sh -c 'printf "#!/bin/sh\nset > /tmp/env6\n" > /tmp/s6.sh && chmod +x /tmp/s6.sh && ip -6 addr flush dev eth0 scope global && udhcpc6 -i eth0 -n -q -t 5 -T 2 -s /tmp/s6.sh >/dev/null 2>&1; leased=$(grep -oE "fd00[0-9a-f:]+" /tmp/env6 | head -1); [ -n "$leased" ] && ip -6 addr add "$leased/128" dev eth0 2>/dev/null' 
+$K -n team-a exec v6ra -- sh -c 'printf "#!/bin/sh\nset > /tmp/env6\n" > /tmp/s6.sh && chmod +x /tmp/s6.sh && ip -6 addr flush dev eth0 scope global && udhcpc6 -i eth0 -n -q -t 5 -T 2 -s /tmp/s6.sh >/dev/null 2>&1; leased=$(grep "^ipv6=" /tmp/env6 | grep -oE "fd00[0-9a-f:]+" | head -1); [ -n "$leased" ] && ip -6 addr add "$leased/128" dev eth0 2>/dev/null' 
 check "DHCPv6 leased the pinned address $V6RAIP" "ok" \
   bash -c "$K -n team-a exec v6ra -- ip -6 addr show dev eth0 2>/dev/null | grep -q '$V6RAIP/128' && echo ok"
 sleep 2
@@ -717,6 +748,7 @@ phase "floating IP: external ingress, source-preserving"
 KNET=$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Subnet}}{{"\n"}}{{end}}' 2>/dev/null | grep -v : | head -1)
 KPFX=$(echo "${KNET:-172.18.0.0/16}" | cut -d. -f1-2)
 FIP="${KPFX}.240.10"
+internet_table team-a vpc-a "0.0.0.0/0"
 A1IP=$(vpcip a1)
 $K apply -f - >/dev/null <<EOF
 apiVersion: sdn.cozystack.io/v1alpha1
@@ -762,6 +794,171 @@ docker rm -f eipcap >/dev/null 2>&1
 extlast=$(docker run --rm --network kind nicolaka/netshoot traceroute -q1 -w3 -m6 "$FIP" 2>/dev/null | tail -1)
 if echo "$extlast" | grep -q "$FIP"; then pass "external UDP-traceroute reaches $FIP (floating error rewrite)"; else fail "external UDP-traceroute reaches $FIP (last hop: $extlast)"; fi
 
+phase "secondary interfaces: one pod in two VPCs (secondary-interfaces.md)"
+mhpod() { # mhpod <name> <node> <primary vpc> <networks> [port-claims]
+  $K apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $1
+  namespace: team-a
+  annotations:
+    sdn.cozystack.io/vpc: "$3"
+    k8s.v1.cni.cncf.io/networks: '$4'
+    sdn.cozystack.io/port-claims: "${5:-}"
+spec:
+  nodeName: $2
+  containers: [{name: c, image: busybox:1.36, command: ["sh","-c","$SRV"]}]
+EOF
+}
+ifip()  { $K -n team-a exec "$1" -- ip -4 -o addr show dev "$2" 2>/dev/null | awk '{print $4}' | cut -d/ -f1; }
+ifips() { $K -n team-a exec "$1" -- ip -4 -o addr show dev "$2" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort; }
+ifmac() { $K -n team-a exec "$1" -- cat "/sys/class/net/$2/address" 2>/dev/null; }
+hasstatus() { $K -n team-a get pod "$1" -o jsonpath='{.metadata.annotations.k8s\.v1\.cni\.cncf\.io/network-status}' | grep -q "$2" "$3"; }
+claimport() { $K get ports -l "sdn.cozystack.io/claim-namespace=$1,sdn.cozystack.io/claim-name=$2" -o jsonpath="{.items[*].$3}"; }
+podports()  { $K get ports -l "sdn.cozystack.io/pod-name in ($1),!sdn.cozystack.io/claim-uid" -o jsonpath='{.items[*].metadata.name}'; }
+# refused_with <pod> <fragment>: the pod's sandbox creation fails with a message containing fragment.
+refused_with() {
+  for _ in $(seq 1 30); do
+    $K -n team-a get events --field-selector "involvedObject.name=$1" \
+      -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' 2>/dev/null | grep -qF "$2" && return 0
+    sleep 2
+  done
+  return 1
+}
+secveths() { for n in $(kind get nodes --name "$CLUSTER" 2>/dev/null); do docker exec "$n" ip -o link; done | grep -c ': cps'; }
+MH_C1=$($K -n team-a get pod c1 -o jsonpath='{.metadata.annotations.sdn\.cozystack\.io/vpc-ip}')
+MH_A2=$($K -n team-a get pod a2 -o jsonpath='{.metadata.annotations.sdn\.cozystack\.io/vpc-ip}')
+
+mhpod mh "$W" vpc-a vpc-c
+$K -n team-a wait --for=condition=Ready pod/mh --timeout=120s >/dev/null
+MH_A=$(ifip mh eth0); MH_C=$(ifip mh net1)
+check "mh's secondary interface is addressed in vpc-c" "10.1.0" bash -c "echo $MH_C | cut -d. -f1-3"
+check "mh's primary interface stays in vpc-a" "10.0.0" bash -c "echo $MH_A | cut -d. -f1-3"
+check "mh's default route stays on eth0" "eth0" \
+  bash -c "$K -n team-a exec mh -- ip -4 route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p'"
+check "mh -> c1 leaves through the secondary interface" "c1" httpid team-a mh "$MH_C1"
+check "c1 -> $MH_C reaches mh on its secondary interface (cross-node)" "mh" httpid team-a c1 "$MH_C"
+check "mh -> a2 still works on the primary interface" "a2" httpid team-a mh "$MH_A2"
+check "a2 -> $MH_A reaches mh on its primary interface" "mh" httpid team-a a2 "$MH_A"
+check_fail "c1 (vpc-c) cannot reach mh's vpc-a address" bash -c "$K -n team-a exec c1 -- wget -qO- -T3 http://$MH_A/ | grep -q mh"
+check "cli -> mh's fabric IP reaches mh" "mh" \
+  bash -c "$K exec cli -- wget -qO- -T4 http://$($K -n team-a get pod mh -o jsonpath='{.status.podIP}')/ 2>/dev/null"
+check_ok "network-status reports the secondary interface" \
+  hasstatus mh -F "\"name\":\"team-a/vpc-c\",\"interface\":\"net1\",\"ips\":[\"$MH_C\"]"
+check_ok "network-status marks eth0 as the default" hasstatus mh -E '"interface":"eth0".*"default":true'
+check "the secondary Port is labelled with its interface" "$MH_C" \
+  $K get ports -l sdn.cozystack.io/pod-name=mh,sdn.cozystack.io/pod-interface=net1 -o jsonpath='{.items[*].spec.ip}'
+
+vpc team-a vpc-o 10.0.0.128/25; binding team-a vpc-o
+mhpod mhsame "$W" vpc-a vpc-a
+mhpod mhover "$W" vpc-a vpc-o
+mhpod mhdeny "$W" vpc-a team-b/vpc-b
+mhpod mhips  "$W" vpc-a '[{"name":"vpc-c","ips":["10.1.0.77"]}]'
+check_ok "a second interface in the primary's VPC is refused" refused_with mhsame "through one interface"
+check_ok "a secondary VPC overlapping the primary's is refused" refused_with mhover "overlaps"
+check_ok "a secondary VPC without a VPCBinding is refused" refused_with mhdeny "no VPCBinding"
+check_ok "a requested address is refused, not ignored" refused_with mhips "ips"
+check "a refused pod leaves no Port behind" "" podports "mhsame,mhover,mhdeny,mhips"
+$K -n team-a delete pod mhsame mhover mhdeny mhips --wait=false >/dev/null 2>&1
+$K -n team-a delete vpcbinding vpc-o >/dev/null 2>&1; $K -n team-a delete vpc vpc-o >/dev/null 2>&1
+
+# A claimed secondary interface: same address and MAC for a migration target, cut over by the guest's announcement.
+$K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: pcs, namespace: team-a}
+spec: {vpcRef: {name: vpc-c}}
+---
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: pcs2, namespace: team-a}
+spec: {vpcRef: {name: vpc-c}, parentRef: {name: pcs}}
+EOF
+mhpod mhc "$W" vpc-a vpc-c pcs
+$K -n team-a wait --for=condition=Ready pod/mhc --timeout=120s >/dev/null
+S_IP=$(claimport team-a pcs spec.ip); S2_IP=$(claimport team-a pcs2 spec.ip); S_MAC=$(ifmac mhc net1)
+check "the claimed secondary interface carries its address and the secondary address hung off it" \
+  "$(printf '%s\n' "$S_IP" "$S2_IP" | sort | tr -d '[:space:]')" ifips mhc net1
+check "c1 -> $S2_IP reaches mhc on the secondary address of its secondary interface" "mhc" httpid team-a c1 "$S2_IP"
+check "the PortClaim's status pins the secondary interface's identity" "$S_IP/$S_MAC" \
+  bash -c "$K -n team-a get portclaim pcs -o jsonpath='{.status.ip}/{.status.mac}'"
+check "c1 -> $S_IP reaches mhc" "mhc" httpid team-a c1 "$S_IP"
+mhpod mhd "$W2" vpc-a vpc-c pcs
+$K -n team-a wait --for=condition=Ready pod/mhd --timeout=120s >/dev/null
+check "a staged target's secondary interface has the same address and MAC" "$S_IP/$S_MAC" \
+  bash -c "echo $(ifip mhd net1 | head -1)/$(ifmac mhd net1)"
+check "while both run, $S_IP still reaches mhc (c1 shares mhd's node)" "mhc" httpid team-a c1 "$S_IP"
+$K -n team-a exec mhd -- arping -U -c 3 -I net1 "$S_IP" >/dev/null 2>&1
+for _ in $(seq 1 20); do [ "$(httpid team-a c1 "$S_IP")" = "mhd" ] && break; sleep 1; done
+check "the target's announcement on its secondary interface moves $S_IP to mhd" "mhd" httpid team-a c1 "$S_IP"
+check "the claimed Port follows to the target's node" "$W2" claimport team-a pcs spec.node
+check "the interface's secondary address moves with it" "mhd" httpid team-a c1 "$S2_IP"
+$K -n team-a delete pod mhc --wait=true >/dev/null
+check "the source's exit leaves $S_IP with mhd" "mhd" httpid team-a c1 "$S_IP"
+
+# Forced deletion removes the pod object before the CNI DEL runs. mh stays for the map-recreation phase.
+$K -n team-a delete pod mhd --force --grace-period=0 >/dev/null 2>&1
+for _ in $(seq 1 30); do [ -z "$(podports mhc)$(claimport team-a pcs spec.node)" ] && break; sleep 2; done
+check "teardown deletes the unclaimed Ports of both pods" "" podports "mhc,mhd"
+check "the claimed secondary Port survives its pods, detached" "$S_IP|" \
+  bash -c "echo \"$(claimport team-a pcs spec.ip)|$(claimport team-a pcs spec.node)\""
+if ext; then
+  for _ in $(seq 1 30); do [ "$(secveths)" = "1" ] && break; sleep 2; done
+  check "only mh's secondary host veth is left on the nodes" "1" secveths
+else
+  skip "secondary host veth cleanup"
+fi
+$K -n team-a delete portclaim pcs2 pcs --wait=true --timeout=60s >/dev/null
+
+# Secondary addresses on the primary interface: a claim whose parentRef names the pod's claim.
+mapod() { # mapod <name> <node> <claim>
+  $K apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $1
+  namespace: team-a
+  annotations: {sdn.cozystack.io/port-claim: "$3"}
+spec:
+  nodeName: $2
+  containers: [{name: c, image: busybox:1.36, command: ["sh","-c","$SRV"]}]
+EOF
+}
+pclaim() { # pclaim <name> <spec>
+  $K apply -f - <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: $1, namespace: team-a}
+spec: $2
+EOF
+}
+pclaim pcp '{vpcRef: {name: vpc-c}}' >/dev/null
+pclaim pcx '{vpcRef: {name: vpc-c}, parentRef: {name: pcp}}' >/dev/null
+check_fail "a secondary address cannot set a MAC" pclaim pcbad '{vpcRef: {name: vpc-c}, parentRef: {name: pcp}, mac: "02:00:00:00:e2:e3"}'
+mapod ma "$W" pcp
+$K -n team-a wait --for=condition=Ready pod/ma --timeout=120s >/dev/null
+P_IP=$(claimport team-a pcp spec.ip); X_IP=$(claimport team-a pcx spec.ip)
+check "ma's eth0 carries its primary and its secondary address" "$(printf '%s\n' "$P_IP" "$X_IP" | sort | tr -d '[:space:]')" ifips ma eth0
+check "c1 -> $X_IP reaches ma on its secondary address" "ma" httpid team-a c1 "$X_IP"
+check "c1 -> $P_IP reaches ma on its primary address" "ma" httpid team-a c1 "$P_IP"
+check_ok "ma reaches c1 from its secondary address" $K -n team-a exec ma -- ping -c2 -W2 -I "$X_IP" "$MH_C1"
+mapod mb "$W2" pcp
+$K -n team-a wait --for=condition=Ready pod/mb --timeout=120s >/dev/null
+check "while both run, $X_IP still reaches ma" "ma" httpid team-a c1 "$X_IP"
+$K -n team-a exec mb -- arping -U -c 3 -I eth0 "$P_IP" >/dev/null 2>&1
+for _ in $(seq 1 20); do [ "$(httpid team-a c1 "$X_IP")" = "mb" ] && break; sleep 1; done
+check "the target's announcement of its primary address moves the secondary address too" "mb" httpid team-a c1 "$X_IP"
+check "and the primary address" "mb" httpid team-a c1 "$P_IP"
+$K -n team-a delete pod ma --wait=true >/dev/null
+check "the source's exit leaves $X_IP with mb" "mb" httpid team-a c1 "$X_IP"
+$K -n team-a delete portclaim pcx --wait=false >/dev/null
+for _ in $(seq 1 20); do [ -z "$(httpid team-a c1 "$X_IP")" ] && break; sleep 1; done
+check_fail "a deleted claim's secondary address stops being delivered" bash -c "$K -n team-a exec c1 -- wget -qO- -T3 http://$X_IP/ | grep -q mb"
+check "the primary address outlives the secondary address's claim" "mb" httpid team-a c1 "$P_IP"
+$K -n team-a delete pod mb --wait=true >/dev/null
+$K -n team-a delete portclaim pcp --wait=true --timeout=60s >/dev/null
+
 phase "map recreation: agent restart heals existing pods (no reboot)"
 # Simulate the effect of a map-ABI upgrade: remove the CNI-written pinned maps
 # (exactly what reconcilePins does to incompatible pins — the load then creates
@@ -784,6 +981,9 @@ check "a1 -> $WEB after map recreation (rebuilt fabric_of, DNS steering intact)"
   bash -c "$K -n team-a exec a1 -- wget -qO- -T4 http://$WEB/ 2>/dev/null | grep -qE '^dns[12]\$' && echo ok"
 check "a1 -> vipsvc after map recreation (agents re-sync svc_vips)" "ok" \
   bash -c "$K -n team-a exec a1 -- wget -qO- -T4 http://vipsvc.team-a.svc.cluster.local/ 2>/dev/null | grep -qE '^dns[12]\$' && echo ok"
+check "c1 -> $MH_C after map recreation (secondary veth rebuilt without a fabric route)" "mh" httpid team-a c1 "$MH_C"
+check "mh -> c1 after map recreation (secondary interface egress)" "c1" httpid team-a mh "$MH_C1"
+check "a2 -> $MH_A after map recreation (the two-homed pod's primary intact)" "mh" httpid team-a a2 "$MH_A"
 check_fail "cli(default) -> VPC IP still blocked after map recreation" \
   bash -c "$K exec cli -- wget -qO- -T3 http://10.0.0.2/ 2>/dev/null | grep -q ."
 
@@ -871,8 +1071,8 @@ phase "security groups: north-south egress to.cidr (v2)"
 # lands on the gateway pod's veth with a non-VPC destination, and without the
 # fix the east-west egress check dropped it (grouped source -> ungrouped dst) —
 # breaking all TCP/UDP north-south egress. TCP, not ICMP: ICMP is never gated.
-check_fail "sgcli -> 1.1.1.1:80 TCP with no egress cidr rule (north-south default-deny)" \
-  bash -c "$K -n team-a exec sgcli -- nc -w3 1.1.1.1 80 </dev/null"
+check_fail "sgcli -> off-cluster $EXT4:80 TCP with no egress cidr rule (north-south default-deny)" \
+  bash -c "$K -n team-a exec sgcli -- nc -w3 $EXT4 80 </dev/null"
 # Open external egress for the client group with a to:{cidr} rule.
 $K apply -f - >/dev/null <<EOF
 apiVersion: sdn.cozystack.io/v1alpha1
@@ -886,8 +1086,8 @@ spec:
   - {to: {cidr: 0.0.0.0/0}, ports: [{protocol: TCP, port: 80}]}
 EOF
 sleep 3
-check_ok "sgcli -> 1.1.1.1:80 TCP after to:{cidr:0.0.0.0/0} (north-south egress opens)" \
-  bash -c "$K -n team-a exec sgcli -- nc -w3 1.1.1.1 80 </dev/null"
+check_ok "sgcli -> off-cluster $EXT4:80 TCP after to:{cidr:0.0.0.0/0} (north-south egress opens)" \
+  bash -c "$K -n team-a exec sgcli -- nc -w3 $EXT4 80 </dev/null"
 # Restore client to east-west-only egress for the assertions that follow.
 $K apply -f - >/dev/null <<EOF
 apiVersion: sdn.cozystack.io/v1alpha1
@@ -1012,18 +1212,7 @@ phase "LoadBalancer ingress: delivery for a status LB IP (lb-ingress.md)"
 # hand, simulating ANY provider (CCM, MetalLB, a human with a console) — and
 # delivers per externalTrafficPolicy: Local at from_uplink, client source
 # preserved end to end. The backend echoes the peer address it saw, so source
-# preservation is a body assertion. kpr feeds the per-node local-backend rows;
-# deployed late in the suite so its socket-LB can't perturb earlier checks.
-if [ -z "${KPR_IMAGE:-}" ]; then
-  echo "== building cozyplane-kpr =="
-  (cd "$ROOT" && CGO_ENABLED=0 go -C kpr build -o cozyplane-kpr . \
-    && docker build -q -t cozyplane-kpr:dev -f kpr/Dockerfile kpr >/dev/null) \
-    || fail "cozyplane-kpr image build"
-  KPR_IMAGE=cozyplane-kpr:dev
-fi
-kind load docker-image "$KPR_IMAGE" --name "$CLUSTER" >/dev/null 2>&1
-sed "s#image: cozyplane-kpr:dev#image: ${KPR_IMAGE}#" "$ROOT/deploy/kpr-daemonset.yaml" | $K apply -f - >/dev/null
-$K -n kube-system rollout status ds/cozyplane-kpr --timeout=180s >/dev/null 2>&1 || fail "cozyplane-kpr rollout"
+# preservation is a body assertion. kpr feeds the per-node local-backend rows.
 
 # TEST-NET-2: deliberately NOT on the kind L2 — nothing ARPs for it; the
 # client routes it via a node, exactly what a provider's attraction does.
@@ -1094,18 +1283,11 @@ check_fail "sourceRanges drops an undeclared client" \
 $K -n default patch svc lbweb --type=json -p '[{"op":"remove","path":"/spec/loadBalancerSourceRanges"}]' >/dev/null
 sleep 3
 
-# External NodePort: the same rows keyed by the node's own address. The
-# kube-proxy NODEPORTS counter must stay flat — tc runs before netfilter, so
-# a served curl that leaves it unmoved was served by cozyplane.
+# External NodePort: the same rows keyed by the node's own address.
 NP=$($K -n default get svc lbweb -o jsonpath='{.spec.ports[0].nodePort}')
-npcount() { docker exec "$W" iptables -t nat -L KUBE-NODEPORTS -v -x 2>/dev/null | awk 'NR>2{n+=$1}END{print n+0}'; }
-np0=$(npcount)
 got=$(docker exec lbcli curl -s -m3 "http://$WIP:$NP/" 2>/dev/null | tr -d '\r')
 [ "$got" = "saw $LBCLIP" ] && pass "external NodePort $WIP:$NP served, source preserved" \
   || fail "external NodePort $WIP:$NP served, source preserved (got '$got')"
-np1=$(npcount)
-[ "$np0" = "$np1" ] && pass "kube-proxy KUBE-NODEPORTS counter flat: cozyplane served it" \
-  || fail "kube-proxy KUBE-NODEPORTS counter moved ($np0 -> $np1): kube-proxy served it"
 check_fail "NodePort on the backend-less node does not serve (etp: Local)" \
   docker exec lbcli curl -s -m3 "http://$W2IP:$NP/"
 
@@ -1188,6 +1370,8 @@ spec:
   ports: [{port: 80, targetPort: 8080}]
 EOF
 $K -n team-a wait --for=condition=Ready pod/lbvpc --timeout=120s >/dev/null 2>&1
+# A Service reaches VPC pods only through a gateway that admits LoadBalancer traffic.
+$K -n team-a patch vpcgateway vpc-a --type=merge -p '{"spec":{"ingress":{"loadBalancer":true}}}' >/dev/null
 $K -n team-a patch svc lbvpc --subresource=status --type=merge \
   -p "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"$LBIP2\"}]}}}" >/dev/null
 docker exec lbcli ip route add "$LBIP2/32" via "$WIP" >/dev/null 2>&1
@@ -1234,10 +1418,7 @@ $K -n default patch svc lbclu --subresource=status --type=merge \
 docker exec lbcli ip route add "$LBIP3/32" via "$W2IP" >/dev/null 2>&1
 # DSR is strictly opt-in and the DS ships CLUSTER_DSR=false: while gated
 # off, cozyplane writes no row on the backend-less node, so no
-# source-preserving delivery can happen. (This kind cluster still runs
-# kube-proxy, so the un-intercepted traffic falls through to its iptables
-# — served, but masqueraded. The preserved client source is DSR's
-# unforgeable signature; on a cozyplane-only cluster the node refuses.)
+# source-preserving delivery can happen.
 sleep 5
 got=$(docker exec lbcli curl -s -m3 "http://$LBIP3/" 2>/dev/null | tr -d '\r')
 [ "$got" = "saw $LBCLIP" ] && fail "etp Cluster gated off, yet delivery preserved the source (DSR leaked past the gate)" \
@@ -1245,10 +1426,11 @@ got=$(docker exec lbcli curl -s -m3 "http://$LBIP3/" 2>/dev/null | tr -d '\r')
 $K -n kube-system set env ds/cozyplane-kpr -c kpr CLUSTER_DSR=true >/dev/null
 $K -n kube-system rollout status ds/cozyplane-kpr --timeout=180s >/dev/null 2>&1 \
   || fail "cozyplane-kpr rollout after CLUSTER_DSR=true"
+# The restarted kpr takes a moment to program DSR.
 got=""
 for _ in $(seq 1 10); do
   got=$(docker exec lbcli curl -s -m3 "http://$LBIP3/" 2>/dev/null | tr -d '\r')
-  echo "$got" | grep -q "saw" && break
+  [ "$got" = "saw $LBCLIP" ] && break
   sleep 2
 done
 [ "$got" = "saw $LBCLIP" ] && pass "etp Cluster via the backend-less node: DSR to the backend, source preserved" \
@@ -1898,6 +2080,108 @@ np_served hftest hfsrv "http://$HFCLIIP:8080/" && pass "deleting the egress obje
 $K label node "$W" cozyplane-e2e/hf- >/dev/null 2>&1
 docker rm -f hfext >/dev/null 2>&1
 $K delete ns hftest --wait=false >/dev/null 2>&1
+
+phase "PortClaim: a claimed identity outlives its pods"
+claimpod() { # claimpod <ns> <name> <node> <claim>
+  $K apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: $2, namespace: $1, annotations: {sdn.cozystack.io/port-claim: $4}}
+spec:
+  nodeName: $3
+  containers: [{name: c, image: busybox:1.36, command: ["sh","-c","$SRV"]}]
+EOF
+}
+podanno()   { $K -n "$1" get pod "$2" -o jsonpath="{.metadata.annotations.sdn\.cozystack\.io/$3}"; }
+$K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: pc1, namespace: team-a}
+spec: {vpcRef: {name: vpc-c}}
+---
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: pc2, namespace: team-a}
+spec: {vpcRef: {name: vpc-c}, mac: "02:00:00:00:e2:e2", ip: "10.1.0.200"}
+EOF
+# pca names only its claim: the VPC comes from the PortClaim.
+claimpod team-a pca "$W2" pc1
+claimpod team-a pcr "$W" pc2
+$K -n team-a wait --for=condition=Ready pod/pca pod/pcr --timeout=120s >/dev/null
+PC_IP=$(podanno team-a pca vpc-ip); PC_MAC=$(podanno team-a pca vpc-mac)
+check "pca is addressed in the claim's VPC (vpc-c)" "10.1.0" bash -c "echo $PC_IP | cut -d. -f1-3"
+check "c1 -> $PC_IP reaches pca" "pca" httpid team-a c1 "$PC_IP"
+check "a PortClaim's requested IP and MAC are honoured" "10.1.0.200/02:00:00:00:e2:e2" \
+  bash -c "echo $(podanno team-a pcr vpc-ip)/$(podanno team-a pcr vpc-mac)"
+
+$K -n team-a delete pod pca --wait=true >/dev/null
+for _ in $(seq 1 20); do [ -z "$(claimport team-a pc1 spec.node)" ] && break; sleep 1; done
+check "the claimed Port survives its pod, detached" "$PC_IP|" \
+  bash -c "echo \"$(claimport team-a pc1 spec.ip)|$(claimport team-a pc1 spec.node)\""
+check "the PortClaim's status keeps the pinned identity" "$PC_IP/$PC_MAC" \
+  bash -c "$K -n team-a get portclaim pc1 -o jsonpath='{.status.ip}/{.status.mac}'"
+
+claimpod team-a pcb "$W" pc1
+$K -n team-a wait --for=condition=Ready pod/pcb --timeout=120s >/dev/null
+check "a new pod on another node gets the same IP and MAC" "$PC_IP/$PC_MAC" \
+  bash -c "echo $(podanno team-a pcb vpc-ip)/$(podanno team-a pcb vpc-mac)"
+check "c1 -> $PC_IP now reaches pcb" "pcb" httpid team-a c1 "$PC_IP"
+
+$K -n team-a delete pod pcb pcr --wait=true >/dev/null
+$K -n team-a delete portclaim pc1 pc2 --wait=true --timeout=60s >/dev/null
+check "deleting the PortClaim frees its Port" "" claimport team-a pc1 metadata.name
+
+phase "PortClaim on the default network: address and MAC outlive the pod"
+$K create ns pcdef >/dev/null 2>&1
+$K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: vm1, namespace: pcdef}
+spec: {}
+EOF
+podips() { $K -n "$1" get pod "$2" -o jsonpath='{range .status.podIPs[*]}{.ip}{","}{end}'; }
+podmac() { $K -n "$1" exec "$2" -- cat /sys/class/net/eth0/address; }
+cliget() { $K exec cli -- wget -qO- -T4 "http://$1/" 2>/dev/null; }
+claimpod pcdef da "$W" vm1
+$K -n pcdef wait --for=condition=Ready pod/da --timeout=120s >/dev/null
+D_IPS=$(podips pcdef da); D_IP=${D_IPS%%,*}; D_MAC=$(podmac pcdef da)
+check "the PortClaim's status pins da's addresses and MAC" "$D_IPS/$D_MAC" \
+  bash -c "$K -n pcdef get portclaim vm1 -o jsonpath='{range .status.ips[*]}{@}{\",\"}{end}/{.status.mac}'"
+check "cli -> $D_IP reaches da" "da" cliget "$D_IP"
+
+# A second pod while da runs is a migration target: same identity, and da keeps the traffic.
+claimpod pcdef db "$W2" vm1
+$K -n pcdef wait --for=condition=Ready pod/db --timeout=120s >/dev/null
+check "a staged target gets the same addresses and MAC" "$D_IPS/$D_MAC" \
+  bash -c "echo $(podips pcdef db)/$(podmac pcdef db)"
+check "while both run, $D_IP still reaches da (cli shares db's node)" "da" cliget "$D_IP"
+
+$K -n pcdef delete pod da --wait=true >/dev/null
+for _ in $(seq 1 20); do [ "$(cliget "$D_IP")" = "db" ] && break; sleep 1; done
+check "after the source exits, $D_IP reaches db" "db" cliget "$D_IP"
+
+$K -n pcdef delete pod db --wait=true >/dev/null
+claimpod pcdef dc "$W" vm1
+$K -n pcdef wait --for=condition=Ready pod/dc --timeout=120s >/dev/null
+check "a restarted pod gets the same addresses and MAC" "$D_IPS/$D_MAC" \
+  bash -c "echo $(podips pcdef dc)/$(podmac pcdef dc)"
+for _ in $(seq 1 20); do [ "$(cliget "$D_IP")" = "dc" ] && break; sleep 1; done
+check "cli -> $D_IP reaches dc" "dc" cliget "$D_IP"
+
+# A second pod on the holder's node (a rolling update with surge) takes the address; the first keeps running.
+claimpod pcdef dd "$W" vm1
+$K -n pcdef wait --for=condition=Ready pod/dd --timeout=120s >/dev/null
+for _ in $(seq 1 20); do [ "$(cliget "$D_IP")" = "dd" ] && break; sleep 1; done
+check "a second pod on the holder's node takes $D_IP" "dd" cliget "$D_IP"
+$K -n pcdef delete pod dc --wait=true >/dev/null
+check "the old pod's exit leaves $D_IP with dd" "dd" cliget "$D_IP"
+
+$K -n pcdef delete pod dd --wait=true >/dev/null
+$K -n pcdef delete portclaim vm1 --wait=true --timeout=60s >/dev/null
+# By address, not label: a record handed to a pod would also lose the claim's labels.
+D_LEFT=$($K get fabricips -o jsonpath='{range .items[*]}{.spec.address}{"\n"}{end}' | grep -Fx -f <(tr ',' '\n' <<<"${D_IPS%,}"))
+check "deleting the PortClaim frees its addresses" "" echo "$D_LEFT"
+$K delete ns pcdef --wait=false >/dev/null 2>&1
 
 phase "revocation"
 $K -n team-a delete vpcbinding vpc-a >/dev/null

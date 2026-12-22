@@ -92,6 +92,11 @@ replaces kube-ovn for VPC networking, and it can own Services too: `cozyplane-kp
 See the [roadmap](docs/roadmap.md) and the [open issues](../../issues) for what's
 outstanding.
 
+## Known limitations
+
+- A node needs an IPv4 default route (`0.0.0.0/0` with a gateway); the agent exits at startup without one. On a node with several links, the others get only part of the datapath: notably, a default-network pod's traffic routed out another link is not masqueraded. Tracked in [#75](https://github.com/lllamnyp/cozyplane/issues/75).
+- The overlay between nodes runs only over IPv4, so every node needs an IPv4 address and IPv6-only nodes are unsupported; the agent exits at startup on one. Pods, VPCs and fabric IPs can be IPv6. Tracked in [#78](https://github.com/lllamnyp/cozyplane/issues/78).
+
 ## Documentation
 
 Start with [design.md](docs/design.md) (the vision and the **design tenets**), then
@@ -105,9 +110,11 @@ Start with [design.md](docs/design.md) (the vision and the **design tenets**), t
 | [docs/control-plane.md](docs/control-plane.md) | The aggregated-apiserver control-plane design |
 | [docs/roadmap.md](docs/roadmap.md) | Checklist of what's built and what's outstanding, with open-issue index |
 | [docs/north-south.md](docs/north-south.md) | The VPC's one declared boundary: `VPCGateway`, eBPF egress NAT identity, metering, and why cozyplane announces nothing |
+| [docs/vpc-egress.md](docs/vpc-egress.md) | *Design* — VPC egress as first-class objects: `NATGateway`, `RouteTable`/`Route`, the `internet` target, and the SNAT mechanism (expiry, port blocks, the node cap) |
 | [docs/external-addresses.md](docs/external-addresses.md) | *Design* — how external addresses are sourced (a delegated Service); cozyplane allocates/attracts/reserves none |
 | [docs/multitenancy.md](docs/multitenancy.md) | The tenancy rules, each justified or dropped (a namespace *is* the tenant) |
-| [docs/live-migration.md](docs/live-migration.md) | VM live migration via persistent Ports (IP + MAC preservation) |
+| [docs/secondary-interfaces.md](docs/secondary-interfaces.md) | A pod or VM with interfaces in several VPCs: the annotation contract, what the platform does and what the guest does |
+| [docs/live-migration.md](docs/live-migration.md) | VM live migration and restarts via PortClaims (IP + MAC preservation) |
 | [docs/policy-layers.md](docs/policy-layers.md) | How the three policy layers compose, and the shared trust model |
 | [docs/security-groups.md](docs/security-groups.md) | Intra-VPC policy (security groups) |
 | [docs/network-policy.md](docs/network-policy.md) | Upstream `NetworkPolicy` on the default network |
@@ -130,7 +137,7 @@ address form, etc.) live in [CLAUDE.md](CLAUDE.md).
 ```
 bpf/            eBPF datapath (C, CO-RE) — tc classifier + maps; compiled object is committed and go:embed'd
 datapath/       Go: load/pin eBPF, manage Geneve + maps, program bridges/locals/remotes/floating/peers
-cmd/cni/        CNI plugin binary (per-pod ADD/DEL; VPC attach, persistent-Port bind)
+cmd/cni/        CNI plugin binary (per-pod ADD/DEL; VPC attach, PortClaim bind)
 cmd/agent/      node agent DaemonSet (loads datapath, watches Nodes/VPCs/Ports/…)
 cmd/sdn-controller/  controllers: VNI assignment, peering, floating IPs, live-migration cutover/GC
 cmd/apiserver/  aggregated API server — serves the sdn.cozystack.io API

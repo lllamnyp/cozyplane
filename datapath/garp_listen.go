@@ -21,9 +21,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
-	"strings"
 
-	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
@@ -50,14 +48,14 @@ type LocalPortVeth struct {
 // (a VM whose Port is active on another node) without depending on Port events,
 // which are not emitted when a CNI ADD stages a migration target.
 func ListLocalPortVeths() ([]LocalPortVeth, error) {
-	links, err := netlink.LinkList()
+	links, err := linkList()
 	if err != nil {
 		return nil, fmt.Errorf("list links: %w", err)
 	}
 	var out []LocalPortVeth
 	for _, l := range links {
 		name := l.Attrs().Name
-		if !strings.HasPrefix(name, podVethPrefix) && !strings.HasPrefix(name, gwVethPrefix) {
+		if !isPortVeth(name) {
 			continue
 		}
 		rawNet, ips, mac, ok := parseVethAlias(l.Attrs().Alias)
@@ -113,10 +111,7 @@ func WatchGuestAnnounce(ctx context.Context, ifindex int, expectMAC net.Hardware
 	}
 }
 
-// guestAnnouncedItself reports whether frame is the migrated guest announcing
-// (vmIP, expectMAC): a gratuitous ARP (sender protocol addr == vmIP) for v4, or
-// an unsolicited NA (target addr == vmIP) for v6, with the L2/ARP source MAC
-// matching the pinned Port MAC in both cases.
+// guestAnnouncedItself reports whether frame is a gratuitous ARP or unsolicited NA for vmIP from expectMAC.
 func guestAnnouncedItself(frame []byte, expectMAC net.HardwareAddr, vmIP net.IP, v4 bool) bool {
 	if len(frame) < 14 {
 		return false
@@ -134,8 +129,9 @@ func guestAnnouncedItself(frame []byte, expectMAC net.HardwareAddr, vmIP net.IP,
 			return false
 		}
 		sha := net.HardwareAddr(arp[8:14])
-		spa := net.IP(arp[14:18])
-		return spa.Equal(vmIP.To4()) && macEqual(sha, expectMAC)
+		spa, tpa := net.IP(arp[14:18]), net.IP(arp[24:28])
+		// Gratuitous: the target is the sender's own address, unlike the guest resolving a neighbour.
+		return spa.Equal(vmIP.To4()) && tpa.Equal(spa) && macEqual(sha, expectMAC)
 	}
 
 	// v6: an ICMPv6 Neighbor Advertisement (type 136) whose target is vmIP.
@@ -147,7 +143,7 @@ func guestAnnouncedItself(frame []byte, expectMAC net.HardwareAddr, vmIP net.IP,
 		return false
 	}
 	icmp6 := frame[54:]
-	if icmp6[0] != 136 { // not a Neighbor Advertisement
+	if icmp6[0] != 136 || icmp6[4]&0x40 != 0 { // not a Neighbor Advertisement, or a solicited one
 		return false
 	}
 	target := net.IP(icmp6[8:24])

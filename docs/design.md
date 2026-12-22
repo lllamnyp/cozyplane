@@ -111,6 +111,18 @@ VPC gateway.
   fabric address — migration changes the pod (and thus the fabric address) but
   must not change the VM's NIC.
 
+### A default-network pod has one address
+
+A pod outside every VPC has only the fabric address: it is both `status.podIP`
+and the address on the pod's interface. An ordinary pod gets a new one per pod.
+A pod naming a `PortClaim` with no VPC keeps the claim's fabric address and MAC
+instead, so a VM on the default network survives a restart and a live migration
+the way a VPC VM does ([live-migration.md](live-migration.md) § "The default
+network"). The address is still cluster-unique, with one exception: during a
+migration the source and target pods of the claim both report it as
+`status.podIP`, and the network delivers it to the one node the claim's
+`FabricIP` names.
+
 This is exactly the cloud model: the hypervisor host injects itself into the
 tenant network as a hidden gateway; the tenant's "IP" is VPC-scoped and stable;
 the control plane reaches the guest through the host, never the reverse.
@@ -287,14 +299,21 @@ Two layers of remedy:
 
 ## 9. Replacing Multus
 
-The CNI natively understands **multiple attachments per pod**:
+The CNI natively understands **multiple attachments per pod**
+([secondary-interfaces.md](secondary-interfaces.md)):
 
-- A pod may attach to the system network, to one VPC, or to several (e.g. a
-  tenant router/NFV workload bridging two VPCs, or a workload needing a separate
-  storage network).
-- Attachments are declared via annotation/CRD (`NetworkAttachment`), realized as
-  additional interfaces by the single CNI — no meta-CNI, no `net-attach-def`
-  chaining. Multus goes away.
+- A pod attaches to the system network or to one VPC with its primary
+  interface, and may attach to further VPCs with secondary interfaces (e.g. a
+  workload needing a separate storage network).
+- Secondary interfaces are declared in the pod annotation
+  `k8s.v1.cni.cncf.io/networks`, each element read as a VPC reference, and
+  realized by the single CNI in its one ADD — no meta-CNI, no
+  `NetworkAttachmentDefinition`, no `NetworkAttachment` kind. The CNI reports
+  the result in `k8s.v1.cni.cncf.io/network-status`. Multus is not a dependency
+  and will not become one.
+- The platform assigns each interface an address and a MAC and delivers its
+  traffic. Routing between interfaces is the guest's; the fabric drops transit
+  traffic, so a router or NFV workload bridging two VPCs is not served by this.
 
 ## 10. Controlled doors: Services, DNS, metadata, egress
 
@@ -368,8 +387,9 @@ client-masquerade removed.
   `attach` verb governs every address a tenant can wear. The address is reserved
   permanently by the controller, but it is delivered only while its target IP is a
   **live Port**. No live target ⇒ the address is held but silent (clients time out
-  cleanly rather than hitting a black hole). A persistent Port (a VM NIC) makes it
-  a stable Elastic IP that follows the VM across live migration.
+  cleanly rather than hitting a black hole). A claimed Port (a VM NIC with a
+  PortClaim) makes it a stable Elastic IP that follows the VM across restarts and
+  live migration.
 
 ## 11. Open questions, answered
 
@@ -404,7 +424,8 @@ CRDs (sketch):
 - `VPC` / `Subnet` — tenant network(s): CIDRs, dual-stack, MTU, routing.
 - `PortBinding` — pinned `{VPC, IP, MAC}` ↔ workload identity; migration-stable.
 - `SecurityGroup` — metadata-selected ports; rules over identities/FQDNs/CIDRs.
-- `NetworkAttachment` — binds pods to networks (Multus replacement).
+- ~~`NetworkAttachment`~~ — not built; secondary interfaces are declared by
+  annotation (§9).
 - `GatewayPolicy` / `ServiceExposure` — what crosses the VPC gateway (DNS, API,
   metadata, egress).
 - `VPCPeering` — explicit cross-VPC connectivity.

@@ -23,7 +23,7 @@ import (
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
 	"github.com/lllamnyp/cozyplane/internal/sdnref"
-	"k8s.io/apimachinery/pkg/api/equality"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
@@ -78,12 +78,16 @@ func (securityGroupStrategy) PrepareForCreate(ctx context.Context, obj runtime.O
 	// Status (including the allocated id) is controller-owned via /status.
 	sg := obj.(*sdn.SecurityGroup)
 	sg.Status = sdn.SecurityGroupStatus{}
+	sg.Generation = 1
 }
 
 func (securityGroupStrategy) PrepareForUpdate(ctx context.Context, obj, old runtime.Object) {
 	newSG := obj.(*sdn.SecurityGroup)
 	oldSG := old.(*sdn.SecurityGroup)
 	newSG.Status = oldSG.Status
+	if !apiequality.Semantic.DeepEqual(newSG.Spec, oldSG.Spec) {
+		newSG.Generation = oldSG.Generation + 1
+	}
 }
 
 func (securityGroupStrategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
@@ -183,7 +187,7 @@ func (securityGroupStrategy) Canonicalize(obj runtime.Object) {
 func (securityGroupStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
 	newSG := obj.(*sdn.SecurityGroup)
 	oldSG := old.(*sdn.SecurityGroup)
-	errs := validateSecurityGroup(newSG, equality.Semantic.DeepEqual(newSG.Spec, oldSG.Spec))
+	errs := validateSecurityGroup(newSG, apiequality.Semantic.DeepEqual(newSG.Spec, oldSG.Spec))
 	// The VPC binding is the group's identity anchor; changing it would
 	// re-home the group and orphan its allocated id. Replace instead.
 	if newSG.Spec.VPCRef != oldSG.Spec.VPCRef {

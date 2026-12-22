@@ -26,6 +26,11 @@ const (
 	// "<owner-ns>/<vpc>".
 	AnnotationVPC = "sdn.cozystack.io/vpc"
 
+	// AnnotationRouteTable on a pod names the RouteTable, in the VPC's
+	// namespace, that routes the pod's traffic. Absent means the VPC's default
+	// table (docs/vpc-egress.md §2.4).
+	AnnotationRouteTable = "sdn.cozystack.io/route-table"
+
 	// AnnotationGatewayFor on a (default-network, system-namespace) pod makes
 	// it the egress gateway of a VPC: it gets a second interface carrying the
 	// VPC's reserved .1 address. Same value syntax as AnnotationVPC. Honored
@@ -33,23 +38,9 @@ const (
 	// VPC has spec.egress.natGateway enabled.
 	AnnotationGatewayFor = "sdn.cozystack.io/gateway-for"
 
-	// AnnotationVPCIP and AnnotationVPCMAC are stamped BY the CNI ONTO the pod: the
-	// VPC address and MAC it just allocated. They are how a tenant learns its own
-	// network identity (docs/multitenancy.md R1).
-	//
-	// Without them a tenant cannot discover its own address at all. `status.podIP`
-	// is the FABRIC IP — the underlay handle the platform routes and kubelet probes
-	// — not the address the pod's own interface carries and not the address anything
-	// inside the VPC uses. The real identity lives on the cluster-scoped Port, which
-	// a tenant may never read (R2), so it would be invisible.
-	//
-	// They are a CACHE, never a source of truth: the Port is authoritative, nothing
-	// reads these back, and their lifetime is exactly the claim's — the pod dies and
-	// they die with it. That is deliberate. A namespaced object COPYING the address
-	// would be the stale-copy bug rebuilt (we deleted Port.spec.fabricIP for exactly
-	// that reason); an annotation on the object the address belongs to cannot drift
-	// away from its owner.
-	AnnotationVPCIP  = "sdn.cozystack.io/vpc-ip"
+	// AnnotationVPCIP is an annotation key holding a copy of the object's VPC IP.
+	AnnotationVPCIP = "sdn.cozystack.io/vpc-ip"
+	// AnnotationVPCMAC is an annotation key holding a copy of the pod's VPC MAC.
 	AnnotationVPCMAC = "sdn.cozystack.io/vpc-mac"
 
 	// LabelVPC is the referenced VPC's name.
@@ -76,21 +67,27 @@ const (
 	// need not track later pod-label edits in v1. JSON-encoded map[string]string.
 	AnnotationPodLabels = "sdn.cozystack.io/pod-labels"
 
-	// LabelVMName marks a *persistent* Port and records the VM identity it is
-	// pinned to (the KubeVirt VM name, within LabelPodNamespace). A virt-launcher
-	// pod's CNI ADD binds to the persistent Port for its VM instead of claiming a
-	// fresh one, so the VPC IP + MAC survive pod churn and live migration. The
-	// persistent-Port controller selects on this to drive migration cutover and GC.
+	// AnnotationPortClaim on a pod names the PortClaim, in the pod's namespace, whose Port the pod binds; set by the pod's author.
+	AnnotationPortClaim = "sdn.cozystack.io/port-claim"
+
+	// AnnotationPortClaims on a pod lists, comma-separated, the PortClaims its secondary interfaces bind; each binds the interface in the claim's VPC.
+	AnnotationPortClaims = "sdn.cozystack.io/port-claims"
+
+	// LabelPodInterface is the pod interface a Port serves; absent on the Port of the primary interface's first address. Written by the CNI plugin.
+	LabelPodInterface = "sdn.cozystack.io/pod-interface"
+
+	// LabelClaimNamespace is the namespace of the PortClaim a Port belongs to; written by the CNI plugin.
+	LabelClaimNamespace = "sdn.cozystack.io/claim-namespace"
+	// LabelClaimName is the name of the PortClaim a Port belongs to; written by the CNI plugin.
+	LabelClaimName = "sdn.cozystack.io/claim-name"
+	// LabelClaimUID is the UID of the PortClaim a Port belongs to; written by the CNI plugin.
+	LabelClaimUID = "sdn.cozystack.io/claim-uid"
+
+	// LabelVMName marks a Port created for a VM before PortClaim existed; read only to adopt it into a PortClaim.
 	LabelVMName = "sdn.cozystack.io/vm-name"
 
-	// KubeVirt labels on a virt-launcher pod, read to recognize a VM NIC and drive
-	// migration. The stable VM identity is (namespace, KubeVirtLabelVMName); the
-	// pod carrying the active binding has KubeVirtLabelNodeName equal to its own
-	// node (KubeVirt sets it on the migration target only after cutover).
-	KubeVirtLabelApp      = "kubevirt.io" // value "virt-launcher" on VM pods
-	KubeVirtLabelVMName   = "vm.kubevirt.io/name"
-	KubeVirtLabelNodeName = "kubevirt.io/nodeName"
-	KubeVirtLabelVMIUID   = "kubevirt.io/created-by" // the VMI UID (stable across migration)
+	// FinalizerPortClaim holds a PortClaim until its Port is gone.
+	FinalizerPortClaim = "sdn.cozystack.io/port"
 
 	// FinalizerSever holds a Port until the agent on its node has severed the
 	// live datapath (or confirmed there is nothing to sever). A revocation

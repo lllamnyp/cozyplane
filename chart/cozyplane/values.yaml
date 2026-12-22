@@ -2,7 +2,7 @@
 # Digest-pinned (no floating tag). Built and published by .github/workflows/
 # release.yml on every push to main; see docs/packaging.md for how the digest is
 # refreshed and why pinning it does not change it.
-image: ghcr.io/lllamnyp/cozyplane@sha256:55132be06a41a1edf4a57f2120d02996f3c6ffb98ab553f4c1dda581fec257d4
+image: ghcr.io/lllamnyp/cozyplane@sha256:c20ccf972b64c16c3662b08f340340277d7a5c19a23c5bcda2d26ab299c3683b
 imagePullPolicy: IfNotPresent
 imagePullSecrets: []
 
@@ -22,17 +22,20 @@ cniConfName: "10-cozyplane.conflist"
 # in-cluster kubernetes.default ClusterIP (10.96.0.1) — correct once a service
 # proxy serves it. When cozyplane is the CNI AND there is no kube-proxy, that
 # ClusterIP is unserved until cozyplane-kpr (which needs the agent) is up, a
-# bootstrap cycle — so point the agent at a real endpoint (Talos: KubePrism
-# localhost:7445).
+# bootstrap cycle — so point the agent at a real endpoint. host takes an IPv4
+# or IPv6 literal (brackets optional), a hosts-file name such as localhost
+# (Talos KubePrism: localhost:7445), or an FQDN, which resolves through the
+# node's resolv.conf, never the cluster DNS (docs/deploy-on-cozystack.md,
+# "Reaching the API server").
 kubeApiServer:
   host: ""
   port: ""
 
 # The cluster DNS domain (kubelet's clusterDomain) — the zone the split-horizon
 # resolver answers authoritatively for VPC pods. Empty (the default)
-# autodetects it from the resolver's own kubelet-written search path (the
-# DaemonSet runs ClusterFirstWithHostNet, so the cluster domain is present
-# despite hostNetwork); set explicitly only to override.
+# autodetects it once the aggregated apiserver is up, from the cluster DNS's
+# PTR record for the kubernetes Service; set it explicitly to override, or
+# where the cluster DNS serves no reverse zones.
 clusterDomain: ""
 
 # Cluster networking facts for pod egress to the outside world. Not reliably

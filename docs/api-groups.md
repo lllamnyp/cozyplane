@@ -85,6 +85,11 @@ whose claiming pod is gone. The fabric side simply never had an object to reap.
 - The controller GCs an object whose pod is gone (pod UID, not name — the
   stale-DEL-vs-reused-name lesson from `Port` applies unchanged), so a leaked
   address is visible (`kubectl get fabricips`) and reclaimable.
+- A `PortClaim` without a VPC owns its FabricIPs instead of a pod: they name it
+  in `spec.claimRef`, carry the claim's labels for selection and the pinned MAC
+  in `spec.mac`, and have no `pod-uid` label, so neither the CNI DEL nor the GC
+  releases them; the PortClaim controller does
+  ([live-migration.md](live-migration.md) § "The default network").
 - The CNI stops shelling out to `host-local` for the default network and claims
   through the API — which it already talks to on every ADD anyway, to read the
   pod.
@@ -182,7 +187,7 @@ the pod UID:
 - the **datapath's restart rebuild** never read the Port at all — it re-derives
   from the veth alias records — so it needed no change.
 
-**The sharpest instance of the bug this kills:** the persistent-Port controller
+**The sharpest instance of the bug this kills:** the VM-Port cutover controller
 used to *copy the fabric IP into the Port on every live-migration cutover*
 (`port.Spec.FabricIP = active.Status.PodIP`), because the launcher's address
 churns while the VPC IP and MAC do not. That whole sync is deleted. A cutover

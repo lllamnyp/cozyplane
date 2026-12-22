@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -46,6 +47,12 @@ const (
 	podVethPrefix = "cph"
 	gwVethPrefix  = "cpg"
 )
+
+// isPortVeth reports whether name is a cozyplane host veth: a pod's primary, a gateway leg, or a secondary interface.
+func isPortVeth(name string) bool {
+	return strings.HasPrefix(name, podVethPrefix) || strings.HasPrefix(name, gwVethPrefix) ||
+		strings.HasPrefix(name, SecondaryVethPrefix)
+}
 
 // FormatVethAlias renders the rebuild record for a pod's host veth. rawNet is
 // the ports-map value: the network id, with PortGatewayFlag set for a gateway
@@ -129,30 +136,38 @@ func EnsureLocalFromVeth(net_ uint32, ip net.IP) (bool, error) {
 	return true, SetLocal(net_, ip, ifindex, mac)
 }
 
-// vethForAddr finds the local host veth whose rebuild alias covers (net, ip),
-// returning its ifindex and the pinned MAC. ok is false when no such veth
-// exists on this node (e.g. the CNI ADD hasn't landed here).
+// vethForAddr returns the newest local host veth whose rebuild alias covers (net, ip) and its pinned MAC; ok is false when none does.
 func vethForAddr(net_ uint32, ip net.IP) (ifindex int, mac net.HardwareAddr, ok bool, err error) {
-	links, err := netlink.LinkList()
-	if err != nil {
-		return 0, nil, false, fmt.Errorf("list links: %w", err)
+	all, err := vethsForAddr(net_, ip)
+	if err != nil || len(all) == 0 {
+		return 0, nil, false, err
 	}
+	v := all[len(all)-1]
+	return v.Ifindex, v.MAC, true, nil
+}
+
+// vethsForAddr lists the local host veths whose rebuild alias covers (net, ip), oldest (lowest ifindex) first.
+func vethsForAddr(net_ uint32, ip net.IP) ([]LocalPortVeth, error) {
+	links, err := linkList()
+	if err != nil {
+		return nil, fmt.Errorf("list links: %w", err)
+	}
+	var out []LocalPortVeth
 	for _, l := range links {
 		name := l.Attrs().Name
-		if !strings.HasPrefix(name, podVethPrefix) && !strings.HasPrefix(name, gwVethPrefix) {
+		if !isPortVeth(name) {
 			continue
 		}
 		rawNet, ips, amac, aok := parseVethAlias(l.Attrs().Alias)
 		if !aok || PortNet(rawNet) != net_ {
 			continue
 		}
-		for _, aip := range ips {
-			if aip.Equal(ip) {
-				return l.Attrs().Index, amac, true, nil
-			}
+		if slices.ContainsFunc(ips, ip.Equal) {
+			out = append(out, LocalPortVeth{Net: PortNet(rawNet), IPs: ips, MAC: amac, Ifindex: l.Attrs().Index})
 		}
 	}
-	return 0, nil, false, nil
+	slices.SortFunc(out, func(a, b LocalPortVeth) int { return a.Ifindex - b.Ifindex })
+	return out, nil
 }
 
 // RebuildStats reports what a local-state rebuild did.
@@ -170,7 +185,7 @@ type RebuildStats struct {
 // ::/0 — `default dev <veth>` at metric 256, which outranks a host's RA
 // default and hijacks node v6 egress. Deleting the address removes that route.
 func healLinkLocalGW(l netlink.Link) (bool, error) {
-	addrs, err := netlink.AddrList(l, netlink.FAMILY_V6)
+	addrs, err := addrList(l, netlink.FAMILY_V6)
 	if err != nil {
 		return false, fmt.Errorf("list addrs: %w", err)
 	}
@@ -215,14 +230,14 @@ func healLinkLocalGW(l netlink.Link) (bool, error) {
 // the node's rebuild.
 func (m *Manager) RebuildLocalState() (RebuildStats, error) {
 	var stats RebuildStats
-	links, err := netlink.LinkList()
+	links, err := linkList()
 	if err != nil {
 		return stats, fmt.Errorf("list links: %w", err)
 	}
 	var errs []error
 	for _, l := range links {
 		name := l.Attrs().Name
-		if !strings.HasPrefix(name, podVethPrefix) && !strings.HasPrefix(name, gwVethPrefix) {
+		if !isPortVeth(name) {
 			continue
 		}
 		idx := l.Attrs().Index
@@ -385,7 +400,7 @@ func cozyVethByIndex(ifindex int) netlink.Link {
 		return nil
 	}
 	name := l.Attrs().Name
-	if !strings.HasPrefix(name, podVethPrefix) && !strings.HasPrefix(name, gwVethPrefix) {
+	if !isPortVeth(name) {
 		return nil
 	}
 	return l
@@ -440,9 +455,11 @@ func rebuildVeth(l netlink.Link, idx int, rawNet uint32, ips []net.IP, mac net.H
 			return err
 		}
 	}
-	// Only a plain VPC pod has a fabric bridge (default pods are their fabric
-	// identity; a gateway VPC leg has none), and it has exactly one VPC IP.
-	if PortNet(rawNet) == 0 || rawNet&PortGatewayFlag != 0 || len(ips) != 1 {
+	// Only a plain VPC pod's primary veth has a fabric bridge (default pods are
+	// their fabric identity; a gateway VPC leg and a secondary interface have
+	// none). It leads to the first address; the rest are secondary addresses.
+	if PortNet(rawNet) == 0 || rawNet&PortGatewayFlag != 0 || len(ips) == 0 ||
+		strings.HasPrefix(l.Attrs().Name, SecondaryVethPrefix) {
 		return nil
 	}
 	fabric, err := fabricRouteIP(l, ips)
@@ -466,7 +483,7 @@ func rebuildVeth(l netlink.Link, idx int, rawNet uint32, ips []net.IP, mac net.H
 // No scope filter — a v6 device route reports scope global, not link (only v4
 // host routes carry SCOPE_LINK).
 func fabricRouteIP(l netlink.Link, podIPs []net.IP) (string, error) {
-	routes, err := netlink.RouteList(l, netlink.FAMILY_ALL)
+	routes, err := routeList(l, netlink.FAMILY_ALL)
 	if err != nil {
 		return "", fmt.Errorf("list routes: %w", err)
 	}

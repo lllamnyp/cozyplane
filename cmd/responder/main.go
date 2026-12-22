@@ -34,7 +34,6 @@ import (
 	"github.com/miekg/dns"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -44,6 +43,7 @@ import (
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 	"github.com/lllamnyp/cozyplane/datapath"
 	"github.com/lllamnyp/cozyplane/internal/responder"
+	"github.com/lllamnyp/cozyplane/internal/retry"
 	localclient "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/clientset/versioned"
 	localinformers "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/informers/externalversions"
 	sdnclient "github.com/lllamnyp/cozyplane/pkg/generated/sdn/clientset/versioned"
@@ -69,22 +69,7 @@ func run() error {
 	if nodeName == "" {
 		return fmt.Errorf("NODE_NAME must be set (downward API)")
 	}
-	// The cluster domain: explicit env wins; otherwise autodetect from this
-	// container's own kubelet-written resolv.conf. The DaemonSet runs
-	// dnsPolicy: ClusterFirstWithHostNet, so despite hostNetwork the file
-	// carries the cluster search path (…, svc.<domain>, <domain>) — distinct
-	// from the *node's* resolv.conf mounted at RESOLV_CONF for upstreams.
-	domain := os.Getenv("CLUSTER_DOMAIN")
-	if domain == "" {
-		domain = detectClusterDomain("/etc/resolv.conf")
-	}
-	if domain == "" {
-		domain = "cluster.local"
-	}
-
-	// The node's resolv.conf (mounted by the DaemonSet — the pod-level
-	// dnsPolicy points the container's own resolv.conf at the cluster DNS,
-	// which is not what external names should be forwarded to).
+	// The node's resolvers, forwarded to for non-cluster names.
 	resolvConf := os.Getenv("RESOLV_CONF")
 	if resolvConf == "" {
 		resolvConf = "/etc/resolv.conf"
@@ -93,7 +78,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	log.Printf("cluster domain %q, upstreams %v", domain, upstreams)
+	log.Printf("upstreams %v", upstreams)
 
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
@@ -114,10 +99,13 @@ func run() error {
 
 	// Bind exactly the node InternalIPs the agent programs into the datapath
 	// (dns_steer's rewrite targets); same source of truth, no drift.
-	nodeIP, nodeIP6, err := nodeInternalIPs(kube, nodeName)
+	node, err := retry.GetNode(context.Background(), kube, nodeName, retry.Backoff, func(err error) {
+		log.Printf("waiting for the kube-apiserver at %s: %v", cfg.Host, err)
+	})
 	if err != nil {
 		return err
 	}
+	nodeIP, nodeIP6 := nodeInternalIPs(node)
 	if nodeIP == "" && nodeIP6 == "" {
 		return fmt.Errorf("node %q has no InternalIP", nodeName)
 	}
@@ -216,6 +204,22 @@ func run() error {
 		return fmt.Errorf("informer caches did not sync")
 	}
 
+	// Detected after the sync, which waits for the aggregated apiserver to
+	// serve sdn.cozystack.io; the cluster DNS is up well before that.
+	domain := os.Getenv("CLUSTER_DOMAIN")
+	if domain == "" {
+		svcIPs := func(ns, name string) []net.IP { return serviceClusterIPs(svcInf.GetIndexer(), ns, name) }
+		if err := retry.Until(context.Background(), retry.Backoff, func(ctx context.Context) (err error) {
+			domain, err = responder.DetectClusterDomain(ctx, svcIPs, "53")
+			return err
+		}, func(err error) {
+			log.Printf("detecting the cluster domain (PTR of the kubernetes Service via kube-dns; set CLUSTER_DOMAIN to skip): %v", err)
+		}); err != nil {
+			return err
+		}
+	}
+	log.Printf("cluster domain %q", domain)
+
 	state := &informerState{ports: portInf.GetIndexer(), svcs: svcInf.GetIndexer(), eps: epsInf.GetIndexer(), peerings: peeringInf.GetIndexer(), svips: svipInf.GetIndexer(), fips: fipInf.GetIndexer()}
 	res := &responder.Resolver{Domain: domain, Upstreams: upstreams, State: state}
 
@@ -242,11 +246,7 @@ func run() error {
 }
 
 // nodeInternalIPs returns the node's InternalIP per family.
-func nodeInternalIPs(kube kubernetes.Interface, nodeName string) (v4, v6 string, err error) {
-	node, err := kube.CoreV1().Nodes().Get(context.Background(), nodeName, metav1.GetOptions{})
-	if err != nil {
-		return "", "", fmt.Errorf("get node %q: %w", nodeName, err)
-	}
+func nodeInternalIPs(node *corev1.Node) (v4, v6 string) {
 	for _, a := range node.Status.Addresses {
 		if a.Type != corev1.NodeInternalIP {
 			continue
@@ -261,12 +261,11 @@ func nodeInternalIPs(kube kubernetes.Interface, nodeName string) (v4, v6 string,
 			v6 = a.Address
 		}
 	}
-	return v4, v6, nil
+	return v4, v6
 }
 
 // upstreamsFromResolvConf reads the node's forwarders — the same upstreams
-// kube-dns itself uses. In the DaemonSet the container runs with
-// dnsPolicy: Default, so /etc/resolv.conf is the node's.
+// kube-dns itself uses.
 func upstreamsFromResolvConf(path string) ([]string, error) {
 	cc, err := dns.ClientConfigFromFile(path)
 	if err != nil {
@@ -329,20 +328,27 @@ func (s *informerState) Peers(vpc sdnv1alpha1.VPCRef) []sdnv1alpha1.VPCRef {
 	return out
 }
 
-// detectClusterDomain parses kubelet's search path for the "svc.<domain>"
-// entry. Empty when the file has no cluster search path (e.g. dnsPolicy
-// Default), in which case the caller falls back.
-func detectClusterDomain(path string) string {
-	cc, err := dns.ClientConfigFromFile(path)
-	if err != nil {
-		return ""
+// serviceClusterIPs returns the ClusterIPs of the Service ns/name in svcs.
+func serviceClusterIPs(svcs cache.Indexer, ns, name string) []net.IP {
+	obj, ok, err := svcs.GetByKey(ns + "/" + name)
+	if err != nil || !ok {
+		return nil
 	}
-	for _, s := range cc.Search {
-		if rest, ok := strings.CutPrefix(s, "svc."); ok && rest != "" {
-			return rest
+	svc, ok := obj.(*corev1.Service)
+	if !ok {
+		return nil
+	}
+	addrs := svc.Spec.ClusterIPs
+	if len(addrs) == 0 && svc.Spec.ClusterIP != "" {
+		addrs = []string{svc.Spec.ClusterIP}
+	}
+	var ips []net.IP
+	for _, a := range addrs {
+		if ip := net.ParseIP(a); ip != nil {
+			ips = append(ips, ip)
 		}
 	}
-	return ""
+	return ips
 }
 
 // PortByFabricIP identifies the querying VPC pod from the underlay source

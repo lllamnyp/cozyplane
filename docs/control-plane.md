@@ -75,7 +75,7 @@ It never exits because an API group is missing.
 |---|---|---|
 | FabricIP GC (`local.sdn.cozystack.io`) | running | running |
 | health / readiness | Ready | Ready |
-| VPC, VPCBinding, VPCPeering, VPCGateway, PortGC, PersistentPort, PortMembership, SecurityGroup, ServiceVIP, FloatingIP, Gateway | **not registered** | running |
+| VPC, VPCBinding, VPCPeering, VPCGateway, PortGC, PortClaim, PortMembership, SecurityGroup, ServiceVIP, FloatingIP, Gateway | **not registered** | running |
 
 The degraded set is everything that needs only the kube API and the CRD-served
 group — today the FabricIP GC, which reclaims an underlay address whose pod is
@@ -214,7 +214,8 @@ Two tiers: **declarative** (authored by tenants/operators, desired state) and
 > **Built vs sketched.** This section predates the implementation and still carries
 > shapes that were never built. **`Subnet`, `NetworkAttachment` and `GatewayPolicy`
 > do not exist** — a VPC carries its CIDRs directly, a pod attaches by annotation +
-> `VPCBinding`, and the VPC's door is the shipped **`VPCGateway`**. Treat the
+> `VPCBinding` (secondary interfaces too:
+> [secondary-interfaces.md](secondary-interfaces.md)), and the VPC's door is the shipped **`VPCGateway`**. Treat the
 > unbuilt three as vocabulary from `design.md` §10, not as API.
 
 ### Declarative
@@ -227,9 +228,9 @@ Two tiers: **declarative** (authored by tenants/operators, desired state) and
 - **`Subnet`** *(not built)* — `{ vpcRef, cidr, gateway, allocRanges[], dns }`.
 - **`SecurityGroup`** — `{ selector (labels, VPC-scoped), ingress[], egress[] }`;
   rules reference other SGs / FQDNs / external CIDRs — never internal IPs.
-- **`NetworkAttachment`** — binds a workload class to `{ vpcRef, subnetRef,
-  securityGroups[] }`. The Multus replacement; referenced from a pod by
-  annotation. A pod may reference several.
+- **`NetworkAttachment`** *(not built, not planned)* — binds a workload class to
+  `{ vpcRef, subnetRef, securityGroups[] }`. Secondary interfaces are declared
+  in `k8s.v1.cni.cncf.io/networks` instead.
 - **`VPCPeering`**, **`GatewayPolicy`** — cross-VPC and the controlled doors
   (DNS/metadata/API/egress) from `design.md` §10.
 - **`VPCGateway`** — `{ vpcRef, loadBalancerClass?, nat.enabled, ingress.loadBalancer }`.
@@ -243,6 +244,12 @@ Two tiers: **declarative** (authored by tenants/operators, desired state) and
   exactly one boundary (the oldest gateway wins). See [north-south.md](north-south.md).
   (`ExternalPool`, the old admin-defined CIDR list both this and FloatingIP drew
   from, is **deleted** — external-addresses.md §9.)
+- **`PortClaim`** — `{ vpcRef?, mac?, ip?, parentRef? }`, status `{ ip, ips, mac, Bound }`.
+  A namespaced claim on one interface identity, the PersistentVolumeClaim to the
+  Port's PersistentVolume: a pod names it with `sdn.cozystack.io/port-claim`, its
+  Port lives as long as the claim, and its status publishes the pinned IP and MAC
+  while no pod exists. Without `vpcRef` it keeps a default-network address, and
+  the claim's FabricIPs play the Port's part ([live-migration.md](live-migration.md)).
 - **`HostFirewall`** (cluster-scoped, operator-only) — `{ nodeSelector,
   ingress[] (cidr/except → proto/port) }`. Ingress policy for the nodes
   themselves — the node-scoped sibling of NetworkPolicy (net-0 pods) and
@@ -265,16 +272,13 @@ Two tiers: **declarative** (authored by tenants/operators, desired state) and
     owner (pod or VM NIC), persistent }`.
   - `status`: `{ ip[], mac, identity, dnsName, binding{ node, podUID, fabricIP,
     state }, programmed }`.
-  - **Lifecycle by persistence:**
-    - *Ephemeral* (ordinary pod): created at CNI ADD, `ownerRef` → pod, garbage
-      collected with the pod.
-    - *Persistent* (VM NIC): pre-created by a controller watching
-      `VirtualMachine`s, named after the VM+NIC, holds the **pinned** MAC/IP.
-      Each virt-launcher pod's CNI ADD *binds* to it rather than creating one —
-      this is how MAC/IP survive pod churn and live migration.
-
-A persistent `Port` *is* the "PortBinding" concept from `design.md` — one kind,
-two lifecycles, rather than two kinds.
+  - **Lifecycle** (as built):
+    - *Ephemeral* (a pod without a PortClaim): created at CNI ADD, deleted at
+      CNI DEL or by the Port GC once its pod is gone.
+    - *Claimed* (a pod naming a `PortClaim`): created at the first binding pod's
+      ADD with the claim's labels and a **pinned** MAC/IP; later pods *bind* to
+      it rather than creating one, and it is deleted with the claim — this is
+      how MAC/IP survive pod churn, restarts and live migration.
 
 ### Port subresources
 
@@ -299,7 +303,7 @@ What happens when a tenant pod is scheduled to node N:
    `{ VPC, Subnet, SecurityGroups }`.
 4. Agent obtains the Port:
    - ordinary pod → **CREATE** a `Port` (server allocates IP/MAC/identity/name);
-   - VM → look up the persistent Port and **`/bind`** it.
+   - pod naming a `PortClaim` → bind the claim's Port (as built: no `/bind`).
    Either way the agent ends with `{ vpcIP, mac, identity, dnsName, fabricIP }`.
 5. Agent programs the datapath:
    - veth into the netns; configure **VPC IP + MAC**, default route to the subnet
@@ -341,7 +345,9 @@ prove it on the target runtime first.
   - *Port/IPAM* — mostly server-side at CREATE; the controller handles GC, DNS
     reconciliation, and identity assignment.
   - *Migration controller* — drives `/migrate` cutovers (§5).
-  - *VM-Port controller* — watches `VirtualMachine`s, pre-creates persistent Ports.
+  - *PortClaim controller* (as built) — ties a claimed Port, or a default-network
+    claim's FabricIPs, to its claim and to the claim's active pod; cozyplane
+    watches no `VirtualMachine`s.
 
 Because allocation is transactional in the apiserver, controllers stay
 level-triggered reconcilers over already-consistent state — they never arbitrate
@@ -555,6 +561,13 @@ VAP. A VAP targeting `sdn.cozystack.io` cannot fire and would be a silent no-op.
 The registries live in `pkg/registry/sdn/{vpc,port,vpcbinding,vpcgateway,…}`; VPC
 carries a `/status` subresource so the controller's `Status().Update()` works
 unchanged; the Port name is the atomic IP claim (etcd name-uniqueness).
+
+The same holds for `metadata.generation`: nothing outside the strategies sets it.
+Every kind's strategy sets it to 1 on create and increments it on an update that
+changes the spec, as the built-in registries do; a `/status` update never touches
+it. Controllers stamp each condition's `observedGeneration` on every reconcile,
+including one whose computed status did not change, so a condition stamped with an
+older generation means the controller has not yet reconciled the current spec.
 
 ## 7. First milestone to build
 

@@ -32,6 +32,10 @@ func TestGuestAnnouncedItself(t *testing.T) {
 	// accept the announcement form cozyplane itself emits.
 	garp := garpFrame(mac, v4.To4())
 	na := unsolicitedNAFrame(mac, v6.To16())
+	request := garpFrame(mac, v4.To4())
+	copy(request[14+24:14+28], net.ParseIP("10.70.0.1").To4()) // the guest resolving its gateway
+	solicited := unsolicitedNAFrame(mac, v6.To16())
+	solicited[54+4] |= 0x40
 
 	tests := []struct {
 		name   string
@@ -50,6 +54,8 @@ func TestGuestAnnouncedItself(t *testing.T) {
 		{"arp frame under v6 expectation", garp, mac, v6, false, false},
 		{"na frame under v4 expectation", na, mac, v4, true, false},
 		{"truncated", garp[:20], mac, v4, true, false},
+		{"arp request for another address", request, mac, v4, true, false},
+		{"solicited na", solicited, mac, v6, false, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

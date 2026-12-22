@@ -27,16 +27,16 @@ type FabricIPSpecApplyConfiguration struct {
 	// escaped form). This is the underlay identity of a pod: `status.podIP` for
 	// a default-network pod, and the fabric handle of a VPC pod.
 	Address *string `json:"address,omitempty"`
-	// Node is the node the claiming pod runs on. Informational for a flat pool
-	// (delivery keys on the address, not the node), but it is what makes a
-	// stranded address diagnosable.
+	// Node is the node the address is delivered to; empty while a PortClaim's address has no pod.
 	Node *string `json:"node,omitempty"`
-	// PodNamespace, PodName and PodUID identify the claimant. The UID is the
-	// load-bearing one: GC keys on it, so a pod that reuses a name can never
-	// have its address reaped by the previous occupant's DEL.
+	// PodNamespace, PodName and PodUID identify the pod holding the address; GC keys on the UID.
 	PodNamespace *string `json:"podNamespace,omitempty"`
 	PodName      *string `json:"podName,omitempty"`
 	PodUID       *string `json:"podUID,omitempty"`
+	// MAC is the pod interface MAC pinned by the owning PortClaim.
+	MAC *string `json:"mac,omitempty"`
+	// ClaimRef is the PortClaim that owns the address; nil for an address only its pod holds.
+	ClaimRef *PortClaimRefApplyConfiguration `json:"claimRef,omitempty"`
 }
 
 // FabricIPSpecApplyConfiguration constructs a declarative configuration of the FabricIPSpec type for use with
@@ -82,5 +82,21 @@ func (b *FabricIPSpecApplyConfiguration) WithPodName(value string) *FabricIPSpec
 // If called multiple times, the PodUID field is set to the value of the last call.
 func (b *FabricIPSpecApplyConfiguration) WithPodUID(value string) *FabricIPSpecApplyConfiguration {
 	b.PodUID = &value
+	return b
+}
+
+// WithMAC sets the MAC field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the MAC field is set to the value of the last call.
+func (b *FabricIPSpecApplyConfiguration) WithMAC(value string) *FabricIPSpecApplyConfiguration {
+	b.MAC = &value
+	return b
+}
+
+// WithClaimRef sets the ClaimRef field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ClaimRef field is set to the value of the last call.
+func (b *FabricIPSpecApplyConfiguration) WithClaimRef(value *PortClaimRefApplyConfiguration) *FabricIPSpecApplyConfiguration {
+	b.ClaimRef = value
 	return b
 }

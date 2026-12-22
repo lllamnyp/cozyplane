@@ -62,12 +62,13 @@ func (m *Manager) Gateways() (map[uint32]bool, error) {
 	return out, it.Err()
 }
 
-// AttachOverlay attaches the from_overlay classifier at the ingress of the
-// Geneve device (gateway re-mark + local-gateway delivery after decap). Must
-// run after EnsureGeneve.
+// AttachOverlay attaches from_overlay and to_overlay to the Geneve device; run after EnsureGeneve.
 func (m *Manager) AttachOverlay() error {
 	if m.geneveIfindex == 0 {
 		return fmt.Errorf("geneve device not initialized")
 	}
-	return AttachIngress(m.geneveIfindex, m.objs.CozyplaneFromOverlay)
+	if err := AttachIngress(m.geneveIfindex, m.objs.CozyplaneFromOverlay); err != nil {
+		return err
+	}
+	return AttachEgress(m.geneveIfindex, m.objs.CozyplaneToOverlay)
 }

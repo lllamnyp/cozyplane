@@ -48,13 +48,17 @@ func SeverLocal(net_ uint32, vpcIP net.IP, fabricIP string) (bool, error) {
 		return false, nil
 	}
 
-	if err := SetPortNet(ifindex, QuarantineNet); err != nil {
-		return false, fmt.Errorf("quarantine port: %w", err)
+	// Losing a secondary address leaves the interface and its other addresses in service.
+	if !dropSecondaryAddr(ifindex, vpcIP) {
+		if err := SetPortNet(ifindex, QuarantineNet); err != nil {
+			return false, fmt.Errorf("quarantine port: %w", err)
+		}
 	}
 	if err := DelLocal(net_, vpcIP); err != nil {
 		return false, fmt.Errorf("remove local: %w", err)
 	}
-	if fabricIP != "" {
+	// The pod's bridge leads to its primary interface; a secondary Port leaves it alone.
+	if fabricIP != "" && bridgeLeadsTo(fabricIP, net_, vpcIP) {
 		if link, e := netlink.LinkByIndex(ifindex); e == nil {
 			_ = DelBridge(fabricIP, link.Attrs().Name)
 		}

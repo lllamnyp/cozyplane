@@ -90,6 +90,15 @@ func DelLocal(net_ uint32, podIP net.IP) error {
 	return nil
 }
 
+// DelLocalOn removes a pod from the locals map if its entry points at ifindex.
+func DelLocalOn(net_ uint32, podIP net.IP, ifindex int) error {
+	idx, _, found, err := GetLocal(net_, podIP)
+	if err != nil || !found || idx != ifindex {
+		return err
+	}
+	return DelLocal(net_, podIP)
+}
+
 // localKey builds the (network id, IP) key. The IP is in the 16-byte NAT64-mapped
 // form the eBPF program keys on (network order in memory).
 func localKey(net_ uint32, ip net.IP) (overlayLocalKey, error) {

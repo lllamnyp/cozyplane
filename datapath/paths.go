@@ -16,11 +16,27 @@ limitations under the License.
 
 package datapath
 
-import "net"
+import (
+	"net"
+
+	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
+)
 
 // OverlayMAC is the fixed MAC shared by every node's Geneve device. It must
 // match OVERLAY_DMAC in bpf/overlay.c.
 var OverlayMAC = net.HardwareAddr{0x02, 0xcf, 0xcf, 0xcf, 0xcf, 0xcf}
+
+// GatewayMAC is the MAC of every host veth on every node, the pod's gateway. It
+// must match GATEWAY_MAC in bpf/overlay.c.
+var GatewayMAC = mustParseMAC(sdnv1alpha1.GatewayMAC)
+
+func mustParseMAC(s string) net.HardwareAddr {
+	mac, err := net.ParseMAC(s)
+	if err != nil {
+		panic(err)
+	}
+	return mac
+}
 
 const (
 	// PinRoot is the bpffs directory where the datapath program and maps are
@@ -46,6 +62,9 @@ const (
 	// config map indices — must match bpf/overlay.c.
 	cfgGeneveIfindex = uint32(0)
 	cfgVNI           = uint32(1)
+	// cfgNATVPCQuota is the live NAT flows one VPC may hold on this node
+	// (docs/vpc-egress.md §4.2); 0 = no limit.
+	cfgNATVPCQuota   = uint32(11)
 	cfgUplinkIfindex = uint32(2)
 	// cfgNodeIP is the node's v4 InternalIP (raw network-order bytes, native
 	// read): the Geneve/DNS-steer node handle. Distinct from cfgMasqIP below.
@@ -77,6 +96,8 @@ const (
 	// cfgHFEgEnabled arms host-firewall EGRESS: the node's own new flows are
 	// default-deny (node→node and node→local-pod stay exempt).
 	cfgHFEgEnabled = uint32(10)
+	// cfgNet0Direct is 1 when from_overlay redirects default-network traffic to local pods.
+	cfgNet0Direct = uint32(12)
 )
 
 // ResolverPort is the port the split-horizon resolver binds on the node

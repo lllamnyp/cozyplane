@@ -57,6 +57,8 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&VPCPeeringList{},
 		&Port{},
 		&PortList{},
+		&PortClaim{},
+		&PortClaimList{},
 		&FloatingIP{},
 		&FloatingIPList{},
 		&ServiceVIP{},
@@ -65,6 +67,12 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&SecurityGroupList{},
 		&HostFirewall{},
 		&HostFirewallList{},
+		&NATGateway{},
+		&NATGatewayList{},
+		&RouteTable{},
+		&RouteTableList{},
+		&Route{},
+		&RouteList{},
 	)
 
 	return nil

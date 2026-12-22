@@ -89,13 +89,40 @@ that is **KubePrism** (a node-local apiserver load balancer at `localhost:7445`)
 and responder as `KUBERNETES_SERVICE_HOST/PORT`. On a non-Talos cluster, point
 `kubeApiServer` at whatever node-local apiserver reachability you have (e.g. a
 per-node HAProxy, or a control-plane VIP). Leave it empty only where a service
-proxy already serves the ClusterIP at agent start.
+proxy already serves the ClusterIP at agent start. Any of the forms in
+[Reaching the API server](#reaching-the-api-server) works.
 
 Trade-off: the memory etcd's `sdn.cozystack.io` objects (VPCs, Ports, …) survive
 single-pod restarts (3-replica raft) but **not a full-cluster restart**. A
 persistent (`storageClassName`) mode is a follow-up once storage is sequenced
 after the CNI. For a demo/eval this is fine; for durable VPC state, plan the
 persistent-etcd follow-up.
+
+## Reaching the API server
+
+`kubeApiServer.{host,port}` (cozyplane chart, agent + responder) and
+`apiServerURL` (cozyplane-kpr chart) name the apiserver the hostNetwork
+components dial before any ClusterIP is served. Supported host forms:
+
+| Form | `kubeApiServer.host` | kpr `apiServerURL` | Resolved by |
+|------|----------------------|--------------------|-------------|
+| IPv4 literal | `192.0.2.10` | `https://192.0.2.10:6443` | nothing |
+| IPv6 literal | `fd00::10` (brackets optional) | `https://[fd00::10]:6443` | nothing |
+| localhost (Talos KubePrism) | `localhost` | `https://localhost:7445` | the node's `/etc/hosts` |
+| FQDN | `api.example.org` | `https://api.example.org:6443` | the node's resolv.conf |
+
+An FQDN may have A records, AAAA records or both; Go's dialer tries both
+families, so a dual-stack name works on a single-stack node. The apiserver
+certificate must name the host as written.
+
+The hostname never resolves through the cluster DNS: its ClusterIP is served
+by cozyplane-kpr and its pods are networked by the agent, so neither is up
+when these components start. Both DaemonSets run `dnsPolicy: Default`, so the
+name resolves exactly as it does for the kubelet: the node's `/etc/hosts`,
+then the resolvers the kubelet is configured with. Until the name resolves
+and the apiserver answers, the agent and responder log and retry with backoff
+(1 s doubling to 30 s); kpr retries for a minute and then exits for the
+kubelet to restart it.
 
 ## Install
 

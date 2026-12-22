@@ -115,7 +115,7 @@ a reconcile; no pod restart.
   — and it keeps the CRD-mode install working when the controller cannot see
   pods.
 - The CNI **refreshes both the identity labels and the snapshot when it
-  re-binds a persistent Port** to a new launcher pod, so a migrated VM's
+  re-binds a claimed Port** to a new pod, so a migrated VM's
   membership follows its *current* pod rather than the first one that ever
   claimed the Port.
 - Enforcement is still destination-side and placement-independent; only the
@@ -599,6 +599,19 @@ Scope and exemptions:
   the hook's other `local_of`/`sg_members` keys already use), and the drop is
   counted inline against `sg_drops[srcnet]` — the existing per-VPC counter,
   since a spoof is a security-group drop. A dedicated metric can split later.
+
+## Secondary interfaces: selection by pod labels no longer fits
+
+Selecting a group's members by pod labels assumed one interface per pod. A pod
+with [secondary interfaces](secondary-interfaces.md) has one Port per VPC, each
+evaluated by the groups of its own VPC against the same pod labels, so two
+interfaces of one VM cannot be told apart by anything but their VPC, and a VPC
+a VM is newly attached to admits everything to it until a group there selects
+the VM.
+
+**SecurityGroups will have to change**: groups attached to Ports (and
+PortClaims) instead of selected by labels, in `v1alpha2` of the affected kinds.
+Not started.
 
 ## v2 backlog (remaining)
 
