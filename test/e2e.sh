@@ -1402,7 +1402,10 @@ spec:
       command:
         - sh
         - -c
-        - socat TCP-LISTEN:8080,fork,reuseaddr SYSTEM:'echo HTTP/1.0 200 OK; echo; echo saw \$SOCAT_PEERADDR'
+        - |
+          socat UDP-LISTEN:8081,fork,reuseaddr SYSTEM:'echo udp saw \$SOCAT_PEERADDR' &
+          socat TCP-LISTEN:8083,fork,reuseaddr SYSTEM:'wc -c' &
+          socat TCP-LISTEN:8080,fork,reuseaddr SYSTEM:'echo HTTP/1.0 200 OK; echo; echo saw \$SOCAT_PEERADDR'
 ---
 apiVersion: v1
 kind: Service
@@ -1410,19 +1413,87 @@ metadata: {name: lbclu, namespace: default}
 spec:
   type: LoadBalancer
   selector: {app: lbclu}
-  ports: [{port: 80, targetPort: 8080}]
+  ports:
+    - {name: http, port: 80, targetPort: 8080}
+    - {name: udp, port: 81, targetPort: 8081, protocol: UDP}
+    - {name: sink, port: 83, targetPort: 8083}
 EOF
 $K -n default wait --for=condition=Ready pod/lbclu --timeout=120s >/dev/null 2>&1
 $K -n default patch svc lbclu --subresource=status --type=merge \
   -p "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"$LBIP3\"}]}}}" >/dev/null
 docker exec lbcli ip route add "$LBIP3/32" via "$W2IP" >/dev/null 2>&1
-# DSR is strictly opt-in and the DS ships CLUSTER_DSR=false: while gated
-# off, cozyplane writes no row on the backend-less node, so no
-# source-preserving delivery can happen.
+# The DS ships CLUSTER_DSR=false: the backend-less node forwards to the
+# backend's node and the reply comes back through it (#69).
+got=""
+for _ in $(seq 1 10); do
+  got=$(docker exec lbcli curl -s -m3 "http://$LBIP3/" 2>/dev/null | tr -d '\r')
+  [ "$got" = "saw $LBCLIP" ] && break
+  sleep 2
+done
+[ "$got" = "saw $LBCLIP" ] && pass "etp Cluster via the backend-less node, DSR off: forwarded, source preserved" \
+  || fail "etp Cluster via the backend-less node, DSR off (got '${got:-nothing}', client $LBCLIP)"
+got=$(docker exec lbcli sh -c "echo hi | timeout 6 socat -t2 - UDP:$LBIP3:81" 2>/dev/null | tr -d '\r')
+[ "$got" = "udp saw $LBCLIP" ] && pass "etp Cluster UDP via the backend-less node, DSR off" \
+  || fail "etp Cluster UDP via the backend-less node, DSR off (got '${got:-nothing}')"
+check "etp Cluster, DSR off: a 3 MB upload through the backend-less node arrives whole" "3000000" \
+  docker exec lbcli sh -c "head -c 3000000 /dev/zero | timeout 20 socat -t5 - TCP:$LBIP3:83,connect-timeout=3"
+NP3=$($K -n default get svc lbclu -o jsonpath='{.spec.ports[0].nodePort}')
+got=$(docker exec lbcli curl -s -m3 "http://$W2IP:$NP3/" 2>/dev/null | tr -d '\r')
+[ "$got" = "saw $LBCLIP" ] && pass "default-policy NodePort $W2IP:$NP3 (Cluster) via the backend-less node, DSR off" \
+  || fail "default-policy NodePort via the backend-less node, DSR off (got '${got:-nothing}', client $LBCLIP)"
+# The same Service under Local keeps its contract: the backend-less node does not serve.
+$K -n default patch svc lbclu --type=merge -p '{"spec":{"externalTrafficPolicy":"Local"}}' >/dev/null
 sleep 5
-got=$(docker exec lbcli curl -s -m3 "http://$LBIP3/" 2>/dev/null | tr -d '\r')
-[ "$got" = "saw $LBCLIP" ] && fail "etp Cluster gated off, yet delivery preserved the source (DSR leaked past the gate)" \
-  || pass "etp Cluster gated off (CLUSTER_DSR=false): no source-preserving delivery (got '${got:-nothing}')"
+check_fail "etp Local via the backend-less node is still not served" \
+  docker exec lbcli curl -s -m3 "http://$LBIP3/"
+$K -n default patch svc lbclu --type=merge -p '{"spec":{"externalTrafficPolicy":"Cluster"}}' >/dev/null
+# A VPC-pod backend, the client entering via $W2 and the pod on $W: the VPC's
+# gateway and SecurityGroups decide on the pod's node, against the client's address.
+LBIP4="198.51.100.10"
+$K apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: lbvpcclu, namespace: team-a}
+spec:
+  type: LoadBalancer
+  selector: {app: lbvpc}
+  ports: [{port: 80, targetPort: 8080}]
+EOF
+$K -n team-a patch svc lbvpcclu --subresource=status --type=merge \
+  -p "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"$LBIP4\"}]}}}" >/dev/null
+docker exec lbcli ip route add "$LBIP4/32" via "$W2IP" >/dev/null 2>&1
+got=""
+for _ in $(seq 1 10); do
+  got=$(docker exec lbcli curl -s -m3 "http://$LBIP4/" 2>/dev/null | tr -d '\r')
+  [ "$got" = "saw $LBCLIP" ] && break
+  sleep 2
+done
+[ "$got" = "saw $LBCLIP" ] && pass "VPC-pod backend via the backend-less node, DSR off: forwarded into the VPC, source preserved" \
+  || fail "VPC-pod backend via the backend-less node, DSR off (got '${got:-nothing}', client $LBCLIP)"
+lbvpc_sg() {
+  $K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: SecurityGroup
+metadata: {name: lbvpc-fwd, namespace: team-a}
+spec:
+  vpcRef: {name: vpc-a}
+  podSelector: {matchLabels: {app: lbvpc}}
+  ingress: [{from: {cidr: $1}, ports: [{protocol: TCP, port: 8080}]}]
+EOF
+  sleep 5
+}
+lbvpc_sg "$W2IP/32"
+check_fail "forwarded into a VPC: a from.cidr rule naming the receiving node does not admit the client" \
+  docker exec lbcli curl -s -m3 "http://$LBIP4/"
+lbvpc_sg "$LBCLIP/32"
+check "forwarded into a VPC: a from.cidr rule naming the client admits it" "saw$LBCLIP" \
+  docker exec lbcli curl -s -m3 "http://$LBIP4/"
+$K -n team-a delete securitygroup lbvpc-fwd >/dev/null
+$K -n team-a patch vpcgateway vpc-a --type=merge -p '{"spec":{"ingress":{"loadBalancer":false}}}' >/dev/null
+sleep 5
+check_fail "VPC whose gateway admits no LoadBalancer ingress refuses it via the backend-less node, DSR off" \
+  docker exec lbcli curl -s -m3 "http://$LBIP4/"
+$K -n team-a patch vpcgateway vpc-a --type=merge -p '{"spec":{"ingress":{"loadBalancer":true}}}' >/dev/null
 $K -n kube-system set env ds/cozyplane-kpr -c kpr CLUSTER_DSR=true >/dev/null
 $K -n kube-system rollout status ds/cozyplane-kpr --timeout=180s >/dev/null 2>&1 \
   || fail "cozyplane-kpr rollout after CLUSTER_DSR=true"
@@ -1436,10 +1507,24 @@ done
 [ "$got" = "saw $LBCLIP" ] && pass "etp Cluster via the backend-less node: DSR to the backend, source preserved" \
   || fail "etp Cluster DSR delivery (got '$got', client $LBCLIP)"
 # NodePort under Cluster (the upstream default) serves from ANY node.
-NP3=$($K -n default get svc lbclu -o jsonpath='{.spec.ports[0].nodePort}')
 got=$(docker exec lbcli curl -s -m3 "http://$W2IP:$NP3/" 2>/dev/null | tr -d '\r')
 [ "$got" = "saw $LBCLIP" ] && pass "default-policy NodePort $W2IP:$NP3 (Cluster) served from the backend-less node" \
   || fail "default-policy NodePort via backend-less node (got '$got', client $LBCLIP)"
+# A VPC-pod backend behind DSR: the client enters via $W2, the pod is on $W.
+# The VPC's gateway decides on the node the pod is on, as it does without DSR.
+got=""
+for _ in $(seq 1 10); do
+  got=$(docker exec lbcli curl -s -m3 "http://$LBIP4/" 2>/dev/null | tr -d '\r')
+  [ "$got" = "saw $LBCLIP" ] && break
+  sleep 2
+done
+[ "$got" = "saw $LBCLIP" ] && pass "VPC-pod backend via the backend-less node: DSR into the VPC, source preserved" \
+  || fail "VPC-pod backend DSR delivery (got '$got', client $LBCLIP)"
+$K -n team-a patch vpcgateway vpc-a --type=merge -p '{"spec":{"ingress":{"loadBalancer":false}}}' >/dev/null
+sleep 5
+check_fail "VPC whose gateway admits no LoadBalancer ingress refuses it via the backend-less node (DSR)" \
+  docker exec lbcli curl -s -m3 "http://$LBIP4/"
+$K -n team-a patch vpcgateway vpc-a --type=merge -p '{"spec":{"ingress":{"loadBalancer":true}}}' >/dev/null
 docker rm -f lbcli >/dev/null 2>&1
 
 # --- Default-net NetworkPolicy (docs/network-policy.md, increment 1) ---

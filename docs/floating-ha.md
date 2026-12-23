@@ -129,6 +129,10 @@ The reply needs **no new code**. It leaves the pod, hits `from_pod`, and
 that node's own uplink — statelessly, with the client as the destination. The reply
 goes **direct to the client**, never touching whoever attracted the address.
 
+Since route tables ([vpc-egress.md](vpc-egress.md) §3.2) the rewrite runs in
+`vpc_egress`, and only when the Port's route for the client is `internet`. Under a
+`natGateway` route the reply leaves from the NAT gateway's address instead.
+
 That is DSR: the attractor carries only the (small) request half of each flow, while
 the (large) response half leaves from the hosting nodes.
 

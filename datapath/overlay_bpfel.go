@@ -434,6 +434,7 @@ const (
 	overlayMapLbProg                = "lb_prog"
 	overlayMapLbScratch             = "lb_scratch"
 	overlayMapLbSrc                 = "lb_src"
+	overlayMapLbVia                 = "lb_via"
 	overlayMapLocals                = "locals"
 	overlayMapMasqSrcs              = "masq_srcs"
 	overlayMapMigrateFwd            = "migrate_fwd"
@@ -569,6 +570,7 @@ type overlayMapSpecs struct {
 	LbProg         *ebpf.MapSpec `ebpf:"lb_prog"`
 	LbScratch      *ebpf.MapSpec `ebpf:"lb_scratch"`
 	LbSrc          *ebpf.MapSpec `ebpf:"lb_src"`
+	LbVia          *ebpf.MapSpec `ebpf:"lb_via"`
 	Locals         *ebpf.MapSpec `ebpf:"locals"`
 	MasqSrcs       *ebpf.MapSpec `ebpf:"masq_srcs"`
 	MigrateFwd     *ebpf.MapSpec `ebpf:"migrate_fwd"`
@@ -660,6 +662,7 @@ type overlayMaps struct {
 	LbProg         *ebpf.Map `ebpf:"lb_prog"`
 	LbScratch      *ebpf.Map `ebpf:"lb_scratch"`
 	LbSrc          *ebpf.Map `ebpf:"lb_src"`
+	LbVia          *ebpf.Map `ebpf:"lb_via"`
 	Locals         *ebpf.Map `ebpf:"locals"`
 	MasqSrcs       *ebpf.Map `ebpf:"masq_srcs"`
 	MigrateFwd     *ebpf.Map `ebpf:"migrate_fwd"`
@@ -727,6 +730,7 @@ func (m *overlayMaps) Close() error {
 		m.LbProg,
 		m.LbScratch,
 		m.LbSrc,
+		m.LbVia,
 		m.Locals,
 		m.MasqSrcs,
 		m.MigrateFwd,

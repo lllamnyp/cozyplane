@@ -390,6 +390,7 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	// encapsulate their pods' replies to this node over the overlay (node_remotes)
 	// instead of emitting a pod-sourced frame the underlay may drop.
 	advertiseNodeAddrs(ctx, client, nodeName, log)
+	advertiseLBForward(ctx, client, nodeName, log)
 
 	// The local layer (docs/api-groups.md): FabricIP claims are the flat pool's
 	// delivery table — one remotes entry per pod, keyed by address. This is the
@@ -533,6 +534,28 @@ func advertiseNodeAddrs(ctx context.Context, client kubernetes.Interface, nodeNa
 		return
 	}
 	log.Info("advertised node address", "addr", src.String())
+}
+
+// lbForwardAnnotation tells every node's service proxy that this node's datapath forwards externalTrafficPolicy: Cluster traffic.
+const lbForwardAnnotation = "cozyplane.io/lb-forward"
+
+// advertiseLBForward sets lbForwardAnnotation on this node, retrying until it is written.
+func advertiseLBForward(ctx context.Context, client kubernetes.Interface, nodeName string, log *slog.Logger) {
+	patch := []byte(fmt.Sprintf(`{"metadata":{"annotations":{%q:"1"}}}`, lbForwardAnnotation))
+	go func() {
+		for {
+			_, err := client.CoreV1().Nodes().Patch(ctx, nodeName, types.MergePatchType, patch, metav1.PatchOptions{})
+			if err == nil {
+				return
+			}
+			log.Warn("advertise LoadBalancer forwarding; externalTrafficPolicy Cluster stays node-local here", "err", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Second):
+			}
+		}
+	}()
 }
 
 // nodeAddresses returns the set of a node's own addresses that node_remotes

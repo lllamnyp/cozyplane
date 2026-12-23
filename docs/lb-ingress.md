@@ -2,7 +2,8 @@
 
 **Status: IMPLEMENTED** — increments 1 and 2 (both families, net-0 and
 VPC-pod backends), `loadBalancerSourceRanges`, external NodePort, and
-`externalTrafficPolicy: Cluster` via DSR, source preserved in every mode.
+`externalTrafficPolicy: Cluster` (forwarded through the receiving node by
+default, DSR as an opt-in), source preserved in every mode.
 Tracks [#13](../../issues/13). As-built notes are inline below.
 
 ## Scope: delivery, not provisioning
@@ -102,50 +103,130 @@ Each node's kpr derives its rows from objects as written:
   `ns_denied[loadbalancer]`. Naming a VPC pod as a Service backend is no longer
   enough to reach it: the tenant must have opened its own door
   ([north-south.md](north-south.md) tenet 7).
+  **Both gates run on the node the pod is on.** `bridges` is node-local, so the
+  node that received the packet cannot tell that a remote backend is a VPC pod:
+  under `etp: Cluster` it forwards, and `lb_dsr` on the backend's node
+  applies the same two gates and counts the crossing. The packet still carries
+  the client's address there, so a `from.cidr` rule matches the client and
+  never a node. While agents are being
+  upgraded, a backend node that still runs a version without the check in
+  `lb_dsr` admits DSR'd traffic regardless of the switch.
+  **A VPC backend that has left the node is dropped.** After a live migration's
+  cutover the row can still name the source pod until whoever writes the
+  EndpointSlice catches up; the source node then has the pod's `bridges` entry
+  but no `locals` entry. `lb_ingress` and `lb_dsr` drop such a packet, before
+  any rewrite or flow state. They do not forward it to the target: the reply
+  would have to leave the target node as the frontend, which needs the state
+  DSR pins there and the underlay permission DSR needs
+  ([live-migration.md](live-migration.md) § LoadBalancer traffic).
 - **v6**: same composition; both families in scope (increment 2).
 
-### `externalTrafficPolicy: Cluster` — DSR, still source-preserving
+### `externalTrafficPolicy: Cluster` — any node, any ready backend
 
-`Cluster` mode is DNAT to any ready backend cluster-wide. The textbook
-implementation adds a client SNAT at the ingress node so the reply returns
-through it — kube-proxy's shape, which forfeits the client source and needs
-a flow conntrack plus a port range carved against the egress masquerade.
-cozyplane does **DSR** instead (Cilium's Geneve-DSR shape), keeping source
-preservation even in `Cluster` mode:
+`Cluster` means the node that receives the traffic delivers it to any ready
+backend in the cluster. The textbook implementation adds a client SNAT at the
+receiving node so the reply returns through it — kube-proxy's shape, which
+forfeits the client source and needs a port range carved against the egress
+masquerade. cozyplane keeps the client source in both of its modes, which
+differ only in where the reply leaves the cluster:
 
-- **kpr** writes `Cluster` rows with the **cluster-wide** ready backend set
-  (`Local` keeps the node-local set — that stays the only difference between
-  the modes in the tables). NodePort's upstream *default* is `Cluster`, so
-  default NodePort services are now served too.
-- **`lb_ingress`** selects as usual (sourceRanges and the `svc_fwd` flow pin
-  at the ingress node are unchanged, so stickiness holds). A backend that
-  resolves locally takes the existing path. A remote one is DNAT'd (client
-  source untouched) and encapsulated to its node — `remotes` at net 0
-  already maps pod addresses to nodes — with a Geneve option carrying
-  `{lbIP, port}`, the identity the reply must assume.
+| | reply leaves from | needs from the underlay |
+|---|---|---|
+| **forwarding** (default) | the node that received the request | nothing beyond what `Local` needs |
+| **DSR** (`CLUSTER_DSR=true` on kpr) | the backend's node | every backend-hosting node may source the frontend address |
+
+Common to both:
+
+- **kpr** writes `Cluster` rows with the cluster-wide ready backend set (`Local`
+  keeps the node-local set). NodePort's upstream default is `Cluster`, and a
+  plain ClusterIP Service carrying `spec.externalIPs` has no policy and is
+  treated as `Cluster` too.
+- **`lb_ingress`** selects among all of them (sourceRanges and the `svc_fwd`
+  flow pin at the receiving node are unchanged, so one connection stays on one
+  backend). A backend that resolves locally takes the existing path. A remote
+  one is DNAT'd (client source untouched) and encapsulated to its node —
+  `remotes` at net 0 already maps pod addresses to nodes — with a Geneve option
+  carrying `{lbIP, port}`, the identity the reply must assume.
 - **`from_overlay`** (net-0 branch), on seeing the LB option, tail calls
   `cozyplane_lb_dsr` (`lb_prog` slot 1): resolve the inner destination — a
-  `bridges` hit is a VPC-pod backend (SG-gated here, where the pod is local;
-  DNAT fabric → VPC IP) — pin `svc_rev` with the option's identity (`lb=1`,
-  lookup-first so steady-state packets don't rewrite the LRU), and deliver
-  locally.
-- **The reply exits the backend's own node**: `lb_return` finds the pin and
-  answers *as the LB IP* out the local uplink — unchanged code; pinning the
-  identity where the backend lives is the whole trick.
+  `bridges` hit is a VPC-pod backend (the VPC's `vpc_ingress` switch and its
+  SecurityGroups are checked here, where the pod is local, against the client's
+  own address, and the crossing is counted here; DNAT fabric → VPC IP) — pin
+  `svc_rev` with the option's identity, and deliver locally.
 
-**Strictly opt-in.** DSR's fleet-wide spoof requirement (caveat 1 below) is
-an underlay property cozyplane cannot detect, and denial fails as a silent
-black hole — so `Cluster` DSR ships default-off, gated by `CLUSTER_DSR=true`
-on cozyplane-kpr. Ungated, `Cluster` rows carry the node-local backend set:
-`Local` delivery semantics under `Cluster`'s API contract — a node serves
-the backends it hosts (source preserved), a backend-less node refuses,
-nothing black-holes. (On a cluster still running kube-proxy, un-intercepted
-LB traffic simply falls through to its iptables — served cluster-wide,
-masqueraded: kube-proxy's own `Cluster` semantics.) Enable it only where every node may source the LB
-range on the wire (e.g. the dev cluster's floating VLAN).
+**Forwarding, the default.** kpr sets `SVC_F_LB_VIA` on the row; `lb_ingress`
+passes it on as `LB_OPT_F_VIA` in the option and pins the flow's arrival link
+on the receiving node (`svc_rev`, `lb=3`, keyed by the frontend). On the
+backend's node `lb_dsr` pins `lb=2` and records the node the packet came from
+in `lb_via`. The reply meets that pin in `lb_return` at the backend's
+`from_pod`: the source is restored to the frontend there, and the packet is
+encapsulated back to the recorded node with the gateway bit set on the
+default network's VNI, which marks nothing else on that net. `from_overlay`
+on the receiving node tail calls slot 1 on that bit, and `lb_reply_exit`
+sends the packet out by the link the request arrived on. The frontend address
+is therefore sourced only by the node that attracted it, exactly as under
+`Local`.
+
+- **State.** No address or port is translated beyond the DNAT every mode does,
+  so there is no port pool to exhaust. Per flow: `svc_fwd` and one `svc_rev`
+  entry on the receiving node, one `svc_rev` and one `lb_via` entry on the
+  backend's node, all LRU. A reply whose `lb_via` entry was evicted is dropped
+  until the next packet from the client rewrites it; a reply whose arrival-link
+  entry was evicted leaves by the frontend address's own link.
+- **Per packet.** Client to backend: the `svc_vips` and `svc_fwd` lookups of
+  every mode, one encapsulation, and on the backend's node the option read plus
+  the `svc_rev` and `lb_via` lookups. Backend to client: the `svc_rev` lookup
+  every pod packet to an off-cluster address already pays, one `lb_via` lookup,
+  one encapsulation, and on the receiving node one `svc_rev` lookup.
+- **MTU.** The extra hop is the ordinary overlay. A reply carries the plain
+  50-byte Geneve overhead the pod MTU already allows for. A request carries 24
+  bytes more, the option, so a full-size segment would exceed the underlay MTU
+  and be fragmented between the nodes (the outer header does not set DF).
+  `lb_reply_exit` therefore lowers the MSS in a forwarded flow's SYN-ACK by 24,
+  and TCP requests fit. A UDP datagram within 24 bytes of the pod MTU is
+  fragmented on that hop. ICMP errors addressed to a frontend are not relayed
+  to the backend in any mode, so Path MTU Discovery toward the backend does not
+  work; the pod MTU and the clamp are what keep TCP inside the path.
+- **A backend that goes away.** New connections pick from the current set. A
+  connection is pinned to its backend's address (`svc_fwd`). Once that address
+  has no home on any node, the packet that finds this out is dropped and takes
+  the pin with it, and the next one selects from the current set. This holds
+  in every mode, for a local backend too.
+- **A receiving node that changes** (the announcer fails over): the new node
+  has no pin and selects again. `lb_dsr` rewrites `lb_via` when a flow arrives
+  from a different node, so replies follow.
+- **A VM that migrates.** Its frontend names the launcher pod's fabric address,
+  which changes ([live-migration.md](live-migration.md) § LoadBalancer
+  traffic). New connections reach the target pod once the EndpointSlice names
+  it. An established connection stays pinned to the source pod's address and is
+  dropped on the source node while that pod exists; when the pod is gone the
+  pin is dropped as above and the connection selects again. It continues if
+  that selection is the same VM, which is certain only when the VM is the
+  frontend's one backend.
+- **Upgrades.** A node's agent sets the annotation `cozyplane.io/lb-forward`
+  on its Node once its datapath is loaded. kpr puts a remote backend in a
+  `Cluster` row only when both its own node and the backend's node carry it,
+  and sets `SVC_F_LB_VIA` only when its own does. Until then a node keeps the
+  rows it had before: its local backends. No existing map changes layout, so
+  established connections keep their state across the agent restart. The
+  annotation is not removed on a downgrade; remove it by hand before running
+  an older agent.
+- **IPv6.** The forwarding path handles both families, over the IPv4 underlay.
+  IPv6 frontends are not reached at all today, in any mode
+  ([#107](../../issues/107)).
+
+**DSR, the opt-in.** With `CLUSTER_DSR=true`, the reply exits the backend's
+own node: `lb_dsr` pins `lb=1`, `lb_return` answers *as the LB IP* out the
+local uplink, and the reply never returns to the receiving node. That saves
+the return hop, and needs the fleet-wide spoof permission of caveat 1 below —
+an underlay property cozyplane cannot detect, whose denial fails as a silent
+black hole. Enable it only where every node may source the LB range on the
+wire (e.g. the dev cluster's floating VLAN). (On a cluster still running
+kube-proxy, un-intercepted LB traffic simply falls through to its iptables —
+served cluster-wide, masqueraded: kube-proxy's own `Cluster` semantics.)
 
 **As built.** kpr's `pick` between the node-local and cluster-wide bucket is
-the entire control-plane delta. `encap_lb` stamps the option (class shared
+the control-plane delta. `encap_lb` stamps the option (class shared
 with the SG TLV, types discriminate); `from_overlay`'s net-0 branch pays one
 `get_tunnel_opt` per decap and tail calls `cozyplane_lb_dsr` (slot 1) on a
 match — VPC east-west never pays it. Two things found live: **(a)** spelling
@@ -180,10 +261,8 @@ underlay must grant:
    checks) can grant the announcer and deny the fleet; the failure is a
    silent black hole (DNAT and encap succeed, the fabric eats the reply).
    The dev cluster works because the floating VLAN carries the exemption on
-   every node. On a strict fabric the degradation is `etp: Local`; the
-   deliberately-unbuilt escape hatch is kube-proxy's SNAT-at-ingress, which
-   would trade the client source for fabric-independence — an opt-in knob
-   if such a provider ever matters, never a default.
+   every node. On a strict fabric, leave DSR off: the default forwarding
+   mode returns the reply through the announcer.
 2. Strictly symmetric middleboxes between client and cluster won't like the
    asymmetric return.
 3. Sharper still, and NodePort-specific: a cross-node `Cluster` NodePort
@@ -276,7 +355,8 @@ families) × `spec.ports[].nodePort`, for `type: NodePort` and `LoadBalancer`
 Services under `externalTrafficPolicy: Local` — node-local ready backends,
 client source preserved, same `lb_ingress`/`lb_return` datapath, zero new
 maps or hooks. A node without local backends has no row (`Local`'s drop
-contract). `Cluster` mode stays deferred with the LB case. The masquerade
+contract). Under `Cluster` (NodePort's default) the row carries the cluster-wide
+set, as for an LB address. The masquerade
 port range (16384–29999, #10) is disjoint from the NodePort range by
 construction, so `masq_reverse` (checked first) never shadows a NodePort row.
 `healthCheckNodePort` is not served — it is kube-proxy's healthz; providers
@@ -323,10 +403,7 @@ matching upstream:
 - the frontend port is the **service port**, not a NodePort;
 - `loadBalancerSourceRanges` does **not** apply.
 
-The backend selection is the same, and not merely for symmetry: a row carrying a
-remote backend without DSR would have that backend reply straight to the client
-with the wrong source — the same reason `externalTrafficPolicy: Cluster` is an
-opt-in for LB rows.
+The backend selection is the same as for an LB address.
 
 ### Node-owned external addresses
 
