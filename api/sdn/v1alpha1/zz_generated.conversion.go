@@ -37,6 +37,36 @@ func init() {
 // RegisterConversions adds conversion functions to the given scheme.
 // Public to allow building arbitrary schemes.
 func RegisterConversions(s *runtime.Scheme) error {
+	if err := s.AddGeneratedConversionFunc((*EndpointService)(nil), (*sdn.EndpointService)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_EndpointService_To_sdn_EndpointService(a.(*EndpointService), b.(*sdn.EndpointService), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.EndpointService)(nil), (*EndpointService)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_EndpointService_To_v1alpha1_EndpointService(a.(*sdn.EndpointService), b.(*EndpointService), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*EndpointServiceList)(nil), (*sdn.EndpointServiceList)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_EndpointServiceList_To_sdn_EndpointServiceList(a.(*EndpointServiceList), b.(*sdn.EndpointServiceList), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.EndpointServiceList)(nil), (*EndpointServiceList)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_EndpointServiceList_To_v1alpha1_EndpointServiceList(a.(*sdn.EndpointServiceList), b.(*EndpointServiceList), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*EndpointServiceSpec)(nil), (*sdn.EndpointServiceSpec)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_EndpointServiceSpec_To_sdn_EndpointServiceSpec(a.(*EndpointServiceSpec), b.(*sdn.EndpointServiceSpec), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.EndpointServiceSpec)(nil), (*EndpointServiceSpec)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_EndpointServiceSpec_To_v1alpha1_EndpointServiceSpec(a.(*sdn.EndpointServiceSpec), b.(*EndpointServiceSpec), scope)
+	}); err != nil {
+		return err
+	}
 	if err := s.AddGeneratedConversionFunc((*FloatingIP)(nil), (*sdn.FloatingIP)(nil), func(a, b interface{}, scope conversion.Scope) error {
 		return Convert_v1alpha1_FloatingIP_To_sdn_FloatingIP(a.(*FloatingIP), b.(*sdn.FloatingIP), scope)
 	}); err != nil {
@@ -637,6 +667,56 @@ func RegisterConversions(s *runtime.Scheme) error {
 	}); err != nil {
 		return err
 	}
+	if err := s.AddGeneratedConversionFunc((*VPCEndpoint)(nil), (*sdn.VPCEndpoint)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_VPCEndpoint_To_sdn_VPCEndpoint(a.(*VPCEndpoint), b.(*sdn.VPCEndpoint), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.VPCEndpoint)(nil), (*VPCEndpoint)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_VPCEndpoint_To_v1alpha1_VPCEndpoint(a.(*sdn.VPCEndpoint), b.(*VPCEndpoint), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*VPCEndpointList)(nil), (*sdn.VPCEndpointList)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_VPCEndpointList_To_sdn_VPCEndpointList(a.(*VPCEndpointList), b.(*sdn.VPCEndpointList), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.VPCEndpointList)(nil), (*VPCEndpointList)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_VPCEndpointList_To_v1alpha1_VPCEndpointList(a.(*sdn.VPCEndpointList), b.(*VPCEndpointList), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*VPCEndpointRef)(nil), (*sdn.VPCEndpointRef)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_VPCEndpointRef_To_sdn_VPCEndpointRef(a.(*VPCEndpointRef), b.(*sdn.VPCEndpointRef), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.VPCEndpointRef)(nil), (*VPCEndpointRef)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_VPCEndpointRef_To_v1alpha1_VPCEndpointRef(a.(*sdn.VPCEndpointRef), b.(*VPCEndpointRef), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*VPCEndpointSpec)(nil), (*sdn.VPCEndpointSpec)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_VPCEndpointSpec_To_sdn_VPCEndpointSpec(a.(*VPCEndpointSpec), b.(*sdn.VPCEndpointSpec), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.VPCEndpointSpec)(nil), (*VPCEndpointSpec)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_VPCEndpointSpec_To_v1alpha1_VPCEndpointSpec(a.(*sdn.VPCEndpointSpec), b.(*VPCEndpointSpec), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*VPCEndpointStatus)(nil), (*sdn.VPCEndpointStatus)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_v1alpha1_VPCEndpointStatus_To_sdn_VPCEndpointStatus(a.(*VPCEndpointStatus), b.(*sdn.VPCEndpointStatus), scope)
+	}); err != nil {
+		return err
+	}
+	if err := s.AddGeneratedConversionFunc((*sdn.VPCEndpointStatus)(nil), (*VPCEndpointStatus)(nil), func(a, b interface{}, scope conversion.Scope) error {
+		return Convert_sdn_VPCEndpointStatus_To_v1alpha1_VPCEndpointStatus(a.(*sdn.VPCEndpointStatus), b.(*VPCEndpointStatus), scope)
+	}); err != nil {
+		return err
+	}
 	if err := s.AddGeneratedConversionFunc((*VPCGateway)(nil), (*sdn.VPCGateway)(nil), func(a, b interface{}, scope conversion.Scope) error {
 		return Convert_v1alpha1_VPCGateway_To_sdn_VPCGateway(a.(*VPCGateway), b.(*sdn.VPCGateway), scope)
 	}); err != nil {
@@ -778,6 +858,78 @@ func RegisterConversions(s *runtime.Scheme) error {
 		return err
 	}
 	return nil
+}
+
+func autoConvert_v1alpha1_EndpointService_To_sdn_EndpointService(in *EndpointService, out *sdn.EndpointService, s conversion.Scope) error {
+	out.ObjectMeta = in.ObjectMeta
+	if err := Convert_v1alpha1_EndpointServiceSpec_To_sdn_EndpointServiceSpec(&in.Spec, &out.Spec, s); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Convert_v1alpha1_EndpointService_To_sdn_EndpointService is an autogenerated conversion function.
+func Convert_v1alpha1_EndpointService_To_sdn_EndpointService(in *EndpointService, out *sdn.EndpointService, s conversion.Scope) error {
+	return autoConvert_v1alpha1_EndpointService_To_sdn_EndpointService(in, out, s)
+}
+
+func autoConvert_sdn_EndpointService_To_v1alpha1_EndpointService(in *sdn.EndpointService, out *EndpointService, s conversion.Scope) error {
+	out.ObjectMeta = in.ObjectMeta
+	if err := Convert_sdn_EndpointServiceSpec_To_v1alpha1_EndpointServiceSpec(&in.Spec, &out.Spec, s); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Convert_sdn_EndpointService_To_v1alpha1_EndpointService is an autogenerated conversion function.
+func Convert_sdn_EndpointService_To_v1alpha1_EndpointService(in *sdn.EndpointService, out *EndpointService, s conversion.Scope) error {
+	return autoConvert_sdn_EndpointService_To_v1alpha1_EndpointService(in, out, s)
+}
+
+func autoConvert_v1alpha1_EndpointServiceList_To_sdn_EndpointServiceList(in *EndpointServiceList, out *sdn.EndpointServiceList, s conversion.Scope) error {
+	out.ListMeta = in.ListMeta
+	out.Items = *(*[]sdn.EndpointService)(unsafe.Pointer(&in.Items))
+	return nil
+}
+
+// Convert_v1alpha1_EndpointServiceList_To_sdn_EndpointServiceList is an autogenerated conversion function.
+func Convert_v1alpha1_EndpointServiceList_To_sdn_EndpointServiceList(in *EndpointServiceList, out *sdn.EndpointServiceList, s conversion.Scope) error {
+	return autoConvert_v1alpha1_EndpointServiceList_To_sdn_EndpointServiceList(in, out, s)
+}
+
+func autoConvert_sdn_EndpointServiceList_To_v1alpha1_EndpointServiceList(in *sdn.EndpointServiceList, out *EndpointServiceList, s conversion.Scope) error {
+	out.ListMeta = in.ListMeta
+	out.Items = *(*[]EndpointService)(unsafe.Pointer(&in.Items))
+	return nil
+}
+
+// Convert_sdn_EndpointServiceList_To_v1alpha1_EndpointServiceList is an autogenerated conversion function.
+func Convert_sdn_EndpointServiceList_To_v1alpha1_EndpointServiceList(in *sdn.EndpointServiceList, out *EndpointServiceList, s conversion.Scope) error {
+	return autoConvert_sdn_EndpointServiceList_To_v1alpha1_EndpointServiceList(in, out, s)
+}
+
+func autoConvert_v1alpha1_EndpointServiceSpec_To_sdn_EndpointServiceSpec(in *EndpointServiceSpec, out *sdn.EndpointServiceSpec, s conversion.Scope) error {
+	if err := Convert_v1alpha1_ServiceRef_To_sdn_ServiceRef(&in.ServiceRef, &out.ServiceRef, s); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Convert_v1alpha1_EndpointServiceSpec_To_sdn_EndpointServiceSpec is an autogenerated conversion function.
+func Convert_v1alpha1_EndpointServiceSpec_To_sdn_EndpointServiceSpec(in *EndpointServiceSpec, out *sdn.EndpointServiceSpec, s conversion.Scope) error {
+	return autoConvert_v1alpha1_EndpointServiceSpec_To_sdn_EndpointServiceSpec(in, out, s)
+}
+
+func autoConvert_sdn_EndpointServiceSpec_To_v1alpha1_EndpointServiceSpec(in *sdn.EndpointServiceSpec, out *EndpointServiceSpec, s conversion.Scope) error {
+	if err := Convert_sdn_ServiceRef_To_v1alpha1_ServiceRef(&in.ServiceRef, &out.ServiceRef, s); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Convert_sdn_EndpointServiceSpec_To_v1alpha1_EndpointServiceSpec is an autogenerated conversion function.
+func Convert_sdn_EndpointServiceSpec_To_v1alpha1_EndpointServiceSpec(in *sdn.EndpointServiceSpec, out *EndpointServiceSpec, s conversion.Scope) error {
+	return autoConvert_sdn_EndpointServiceSpec_To_v1alpha1_EndpointServiceSpec(in, out, s)
 }
 
 func autoConvert_v1alpha1_FloatingIP_To_sdn_FloatingIP(in *FloatingIP, out *sdn.FloatingIP, s conversion.Scope) error {
@@ -2084,6 +2236,7 @@ func autoConvert_v1alpha1_ServiceVIPSpec_To_sdn_ServiceVIPSpec(in *ServiceVIPSpe
 	}
 	out.Ports = *(*[]sdn.VIPPort)(unsafe.Pointer(&in.Ports))
 	out.SessionAffinity = in.SessionAffinity
+	out.EndpointRef = (*sdn.VPCEndpointRef)(unsafe.Pointer(in.EndpointRef))
 	return nil
 }
 
@@ -2102,6 +2255,7 @@ func autoConvert_sdn_ServiceVIPSpec_To_v1alpha1_ServiceVIPSpec(in *sdn.ServiceVI
 	}
 	out.Ports = *(*[]VIPPort)(unsafe.Pointer(&in.Ports))
 	out.SessionAffinity = in.SessionAffinity
+	out.EndpointRef = (*VPCEndpointRef)(unsafe.Pointer(in.EndpointRef))
 	return nil
 }
 
@@ -2306,6 +2460,130 @@ func autoConvert_sdn_VPCBindingSpec_To_v1alpha1_VPCBindingSpec(in *sdn.VPCBindin
 // Convert_sdn_VPCBindingSpec_To_v1alpha1_VPCBindingSpec is an autogenerated conversion function.
 func Convert_sdn_VPCBindingSpec_To_v1alpha1_VPCBindingSpec(in *sdn.VPCBindingSpec, out *VPCBindingSpec, s conversion.Scope) error {
 	return autoConvert_sdn_VPCBindingSpec_To_v1alpha1_VPCBindingSpec(in, out, s)
+}
+
+func autoConvert_v1alpha1_VPCEndpoint_To_sdn_VPCEndpoint(in *VPCEndpoint, out *sdn.VPCEndpoint, s conversion.Scope) error {
+	out.ObjectMeta = in.ObjectMeta
+	if err := Convert_v1alpha1_VPCEndpointSpec_To_sdn_VPCEndpointSpec(&in.Spec, &out.Spec, s); err != nil {
+		return err
+	}
+	if err := Convert_v1alpha1_VPCEndpointStatus_To_sdn_VPCEndpointStatus(&in.Status, &out.Status, s); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Convert_v1alpha1_VPCEndpoint_To_sdn_VPCEndpoint is an autogenerated conversion function.
+func Convert_v1alpha1_VPCEndpoint_To_sdn_VPCEndpoint(in *VPCEndpoint, out *sdn.VPCEndpoint, s conversion.Scope) error {
+	return autoConvert_v1alpha1_VPCEndpoint_To_sdn_VPCEndpoint(in, out, s)
+}
+
+func autoConvert_sdn_VPCEndpoint_To_v1alpha1_VPCEndpoint(in *sdn.VPCEndpoint, out *VPCEndpoint, s conversion.Scope) error {
+	out.ObjectMeta = in.ObjectMeta
+	if err := Convert_sdn_VPCEndpointSpec_To_v1alpha1_VPCEndpointSpec(&in.Spec, &out.Spec, s); err != nil {
+		return err
+	}
+	if err := Convert_sdn_VPCEndpointStatus_To_v1alpha1_VPCEndpointStatus(&in.Status, &out.Status, s); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Convert_sdn_VPCEndpoint_To_v1alpha1_VPCEndpoint is an autogenerated conversion function.
+func Convert_sdn_VPCEndpoint_To_v1alpha1_VPCEndpoint(in *sdn.VPCEndpoint, out *VPCEndpoint, s conversion.Scope) error {
+	return autoConvert_sdn_VPCEndpoint_To_v1alpha1_VPCEndpoint(in, out, s)
+}
+
+func autoConvert_v1alpha1_VPCEndpointList_To_sdn_VPCEndpointList(in *VPCEndpointList, out *sdn.VPCEndpointList, s conversion.Scope) error {
+	out.ListMeta = in.ListMeta
+	out.Items = *(*[]sdn.VPCEndpoint)(unsafe.Pointer(&in.Items))
+	return nil
+}
+
+// Convert_v1alpha1_VPCEndpointList_To_sdn_VPCEndpointList is an autogenerated conversion function.
+func Convert_v1alpha1_VPCEndpointList_To_sdn_VPCEndpointList(in *VPCEndpointList, out *sdn.VPCEndpointList, s conversion.Scope) error {
+	return autoConvert_v1alpha1_VPCEndpointList_To_sdn_VPCEndpointList(in, out, s)
+}
+
+func autoConvert_sdn_VPCEndpointList_To_v1alpha1_VPCEndpointList(in *sdn.VPCEndpointList, out *VPCEndpointList, s conversion.Scope) error {
+	out.ListMeta = in.ListMeta
+	out.Items = *(*[]VPCEndpoint)(unsafe.Pointer(&in.Items))
+	return nil
+}
+
+// Convert_sdn_VPCEndpointList_To_v1alpha1_VPCEndpointList is an autogenerated conversion function.
+func Convert_sdn_VPCEndpointList_To_v1alpha1_VPCEndpointList(in *sdn.VPCEndpointList, out *VPCEndpointList, s conversion.Scope) error {
+	return autoConvert_sdn_VPCEndpointList_To_v1alpha1_VPCEndpointList(in, out, s)
+}
+
+func autoConvert_v1alpha1_VPCEndpointRef_To_sdn_VPCEndpointRef(in *VPCEndpointRef, out *sdn.VPCEndpointRef, s conversion.Scope) error {
+	out.Namespace = in.Namespace
+	out.Name = in.Name
+	return nil
+}
+
+// Convert_v1alpha1_VPCEndpointRef_To_sdn_VPCEndpointRef is an autogenerated conversion function.
+func Convert_v1alpha1_VPCEndpointRef_To_sdn_VPCEndpointRef(in *VPCEndpointRef, out *sdn.VPCEndpointRef, s conversion.Scope) error {
+	return autoConvert_v1alpha1_VPCEndpointRef_To_sdn_VPCEndpointRef(in, out, s)
+}
+
+func autoConvert_sdn_VPCEndpointRef_To_v1alpha1_VPCEndpointRef(in *sdn.VPCEndpointRef, out *VPCEndpointRef, s conversion.Scope) error {
+	out.Namespace = in.Namespace
+	out.Name = in.Name
+	return nil
+}
+
+// Convert_sdn_VPCEndpointRef_To_v1alpha1_VPCEndpointRef is an autogenerated conversion function.
+func Convert_sdn_VPCEndpointRef_To_v1alpha1_VPCEndpointRef(in *sdn.VPCEndpointRef, out *VPCEndpointRef, s conversion.Scope) error {
+	return autoConvert_sdn_VPCEndpointRef_To_v1alpha1_VPCEndpointRef(in, out, s)
+}
+
+func autoConvert_v1alpha1_VPCEndpointSpec_To_sdn_VPCEndpointSpec(in *VPCEndpointSpec, out *sdn.VPCEndpointSpec, s conversion.Scope) error {
+	if err := Convert_v1alpha1_LocalVPCRef_To_sdn_LocalVPCRef(&in.VPCRef, &out.VPCRef, s); err != nil {
+		return err
+	}
+	out.EndpointServiceName = in.EndpointServiceName
+	return nil
+}
+
+// Convert_v1alpha1_VPCEndpointSpec_To_sdn_VPCEndpointSpec is an autogenerated conversion function.
+func Convert_v1alpha1_VPCEndpointSpec_To_sdn_VPCEndpointSpec(in *VPCEndpointSpec, out *sdn.VPCEndpointSpec, s conversion.Scope) error {
+	return autoConvert_v1alpha1_VPCEndpointSpec_To_sdn_VPCEndpointSpec(in, out, s)
+}
+
+func autoConvert_sdn_VPCEndpointSpec_To_v1alpha1_VPCEndpointSpec(in *sdn.VPCEndpointSpec, out *VPCEndpointSpec, s conversion.Scope) error {
+	if err := Convert_sdn_LocalVPCRef_To_v1alpha1_LocalVPCRef(&in.VPCRef, &out.VPCRef, s); err != nil {
+		return err
+	}
+	out.EndpointServiceName = in.EndpointServiceName
+	return nil
+}
+
+// Convert_sdn_VPCEndpointSpec_To_v1alpha1_VPCEndpointSpec is an autogenerated conversion function.
+func Convert_sdn_VPCEndpointSpec_To_v1alpha1_VPCEndpointSpec(in *sdn.VPCEndpointSpec, out *VPCEndpointSpec, s conversion.Scope) error {
+	return autoConvert_sdn_VPCEndpointSpec_To_v1alpha1_VPCEndpointSpec(in, out, s)
+}
+
+func autoConvert_v1alpha1_VPCEndpointStatus_To_sdn_VPCEndpointStatus(in *VPCEndpointStatus, out *sdn.VPCEndpointStatus, s conversion.Scope) error {
+	out.IP = in.IP
+	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
+	return nil
+}
+
+// Convert_v1alpha1_VPCEndpointStatus_To_sdn_VPCEndpointStatus is an autogenerated conversion function.
+func Convert_v1alpha1_VPCEndpointStatus_To_sdn_VPCEndpointStatus(in *VPCEndpointStatus, out *sdn.VPCEndpointStatus, s conversion.Scope) error {
+	return autoConvert_v1alpha1_VPCEndpointStatus_To_sdn_VPCEndpointStatus(in, out, s)
+}
+
+func autoConvert_sdn_VPCEndpointStatus_To_v1alpha1_VPCEndpointStatus(in *sdn.VPCEndpointStatus, out *VPCEndpointStatus, s conversion.Scope) error {
+	out.IP = in.IP
+	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
+	return nil
+}
+
+// Convert_sdn_VPCEndpointStatus_To_v1alpha1_VPCEndpointStatus is an autogenerated conversion function.
+func Convert_sdn_VPCEndpointStatus_To_v1alpha1_VPCEndpointStatus(in *sdn.VPCEndpointStatus, out *VPCEndpointStatus, s conversion.Scope) error {
+	return autoConvert_sdn_VPCEndpointStatus_To_v1alpha1_VPCEndpointStatus(in, out, s)
 }
 
 func autoConvert_v1alpha1_VPCGateway_To_sdn_VPCGateway(in *VPCGateway, out *sdn.VPCGateway, s conversion.Scope) error {

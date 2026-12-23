@@ -25,6 +25,7 @@ import (
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
 	"github.com/lllamnyp/cozyplane/api/sdn/install"
+	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/endpointservice"
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/floatingip"
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/hostfirewall"
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/natgateway"
@@ -36,6 +37,7 @@ import (
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/servicevip"
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpc"
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpcbinding"
+	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpcendpoint"
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpcgateway"
 	"github.com/lllamnyp/cozyplane/pkg/registry/sdn/vpcpeering"
 )
@@ -78,6 +80,7 @@ func TestGeneration(t *testing.T) {
 	v := vpc.NewStrategy(scheme)
 	gw := vpcgateway.NewStrategy(scheme)
 	peer := vpcpeering.NewStrategy(scheme, nil)
+	ep := vpcendpoint.NewStrategy(scheme, nil)
 
 	kinds := []struct {
 		name     string
@@ -87,6 +90,9 @@ func TestGeneration(t *testing.T) {
 		spec     func(runtime.Object)
 		setState func(runtime.Object)
 	}{
+		{"EndpointService", endpointservice.NewStrategy(scheme), nil, &sdn.EndpointService{},
+			func(o runtime.Object) { o.(*sdn.EndpointService).Spec.ServiceRef.Name = "kubernetes" },
+			nil},
 		{"FloatingIP", fip, floatingip.NewStatusStrategy(fip), &sdn.FloatingIP{},
 			func(o runtime.Object) { o.(*sdn.FloatingIP).Spec.Target = "10.0.0.6" },
 			func(o runtime.Object) { o.(*sdn.FloatingIP).Status.Phase = sdn.FloatingIPPhaseReady }},
@@ -122,6 +128,9 @@ func TestGeneration(t *testing.T) {
 		{"VPCBinding", vpcbinding.NewStrategy(scheme, nil), nil, &sdn.VPCBinding{},
 			func(o runtime.Object) { o.(*sdn.VPCBinding).Spec.VPCRef.Name = "vpc-b" },
 			nil},
+		{"VPCEndpoint", ep, vpcendpoint.NewStatusStrategy(ep), &sdn.VPCEndpoint{},
+			func(o runtime.Object) { o.(*sdn.VPCEndpoint).Spec.EndpointServiceName = "kube-apiserver" },
+			func(o runtime.Object) { o.(*sdn.VPCEndpoint).Status.Conditions = cond }},
 		{"VPCGateway", gw, vpcgateway.NewStatusStrategy(gw), &sdn.VPCGateway{},
 			func(o runtime.Object) { o.(*sdn.VPCGateway).Spec.LoadBalancerClass = "lb" },
 			func(o runtime.Object) { o.(*sdn.VPCGateway).Status.Conditions = cond }},

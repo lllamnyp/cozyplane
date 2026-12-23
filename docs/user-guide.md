@@ -476,6 +476,67 @@ also cover your node/management networks.
 > return path too (pod CIDRs aren't routable outside the cluster). VPC pods
 > never use it directly — their egress path is always their gateway.
 
+## Reach a platform Service from a VPC (VPC endpoints)
+
+A VPC pod cannot reach the default network. When a workload needs one platform
+Service (the Kubernetes API, for instance), the operator offers it and the
+tenant places it in a VPC ([vpc-endpoints.md](vpc-endpoints.md)).
+
+The operator offers the Service and grants it to a namespace:
+
+```yaml
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: EndpointService
+metadata: {name: kube-apiserver}
+spec:
+  serviceRef: {namespace: default, name: kubernetes}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: connect-kube-apiserver, namespace: team-a}
+rules:
+  - apiGroups: ["sdn.cozystack.io"]
+    resources: ["endpointservices"]
+    resourceNames: ["kube-apiserver"]
+    verbs: ["connect"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: connect-kube-apiserver, namespace: team-a}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: connect-kube-apiserver}
+subjects:
+  - {apiGroup: rbac.authorization.k8s.io, kind: Group, name: team-a-admins}
+```
+
+The tenant creates the endpoint in the VPC's namespace:
+
+```yaml
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: VPCEndpoint
+metadata: {name: kube-api, namespace: team-a}
+spec:
+  vpcRef: {name: vpc-a}
+  endpointServiceName: kube-apiserver
+```
+
+```sh
+kubectl -n team-a get vpcendpoint kube-api -o jsonpath='{.status.ip}'
+# 10.0.0.254
+```
+
+Pods of `vpc-a` now resolve `kubernetes.default.svc` to `10.0.0.254` and reach
+the API there. A Kubernetes client reads the API address from
+`KUBERNETES_SERVICE_HOST`, which kubelet sets to a cluster IP that does not
+exist in a VPC, so the pod spec overrides it:
+
+```yaml
+env:
+  - name: KUBERNETES_SERVICE_HOST
+    value: kubernetes.default.svc
+```
+
+A pod in a SecurityGroup also needs an egress rule `to: {cidr: 10.0.0.254/32}`.
+
 ## Expose a workload with a floating IP
 
 An egress gateway gets a VPC *out*; a **floating IP** gets one workload *in* — an

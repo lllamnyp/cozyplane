@@ -491,6 +491,11 @@ through the split-horizon resolver, and load-balanced entirely in `from_pod`
 - **Reverse:** the client's `to_pod` looks up `svc_rev` and restores
   `backend:target → vip:port`; a hit is sanctioned (the forward direction was
   admitted).
+- **VPC endpoints:** a `svc_vips` entry flagged `SVC_F_ENDPOINT` fronts a
+  default-network Service. `from_pod` tail-calls `cozyplane_endpoint`
+  (`lb_prog` slot 7), which also rewrites the source to the pod's fabric IP and
+  delivers on the default network; `to_pod` restores the reply before the
+  north-south bridge sees it ([vpc-endpoints.md](vpc-endpoints.md) §3).
 - **Hairpin:** a backend dialling its own service and selecting itself has
   its client half SNAT'd to a reserved loopback (`169.254.42.1` /
   `fe80::2a01`) so the two directions stay distinguishable inside one pod;

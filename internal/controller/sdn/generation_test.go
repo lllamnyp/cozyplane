@@ -68,6 +68,11 @@ func TestControllersRestampObservedGeneration(t *testing.T) {
 			c := egressClient(t, s, &rt)
 			return c, &RouteReconciler{Client: c}, &sdnv1alpha1.Route{}
 		}},
+		{"VPCEndpoint", "t", func(t *testing.T) (client.Client, reconcile.Reconciler, client.Object) {
+			c := endpointClient(t, readyVPC("t", "v", "10.0.0.0/24", 100), kubeAPIService(), kubeAPIOffer(),
+				vpcEndpoint("t", "egress", "v", "kube-apiserver"))
+			return c, &VPCEndpointReconciler{Client: c}, &sdnv1alpha1.VPCEndpoint{}
+		}},
 		{"PortClaim", "tenant", func(t *testing.T) (client.Client, reconcile.Reconciler, client.Object) {
 			r := newPCReconciler(t, newPortClaim("egress", "u1"), claimedPortOn("egress", "u1", "node-a", "pod-a"))
 			return r.Client, r, &sdnv1alpha1.PortClaim{}
@@ -125,6 +130,8 @@ func statusConditions(obj client.Object) []metav1.Condition {
 	case *sdnv1alpha1.Route:
 		return o.Status.Conditions
 	case *sdnv1alpha1.PortClaim:
+		return o.Status.Conditions
+	case *sdnv1alpha1.VPCEndpoint:
 		return o.Status.Conditions
 	}
 	return nil

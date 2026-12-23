@@ -32,6 +32,10 @@ import (
 func ForKind(kind schema.GroupVersionKind) interface{} {
 	switch kind {
 	// Group=sdn.cozystack.io, Version=v1alpha1
+	case v1alpha1.SchemeGroupVersion.WithKind("EndpointService"):
+		return &sdnv1alpha1.EndpointServiceApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("EndpointServiceSpec"):
+		return &sdnv1alpha1.EndpointServiceSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("FloatingIP"):
 		return &sdnv1alpha1.FloatingIPApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("FloatingIPSpec"):
@@ -128,6 +132,14 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &sdnv1alpha1.VPCBindingApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("VPCBindingSpec"):
 		return &sdnv1alpha1.VPCBindingSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("VPCEndpoint"):
+		return &sdnv1alpha1.VPCEndpointApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("VPCEndpointRef"):
+		return &sdnv1alpha1.VPCEndpointRefApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("VPCEndpointSpec"):
+		return &sdnv1alpha1.VPCEndpointSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("VPCEndpointStatus"):
+		return &sdnv1alpha1.VPCEndpointStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("VPCGateway"):
 		return &sdnv1alpha1.VPCGatewayApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("VPCGatewayIngress"):

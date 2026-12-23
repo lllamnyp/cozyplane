@@ -71,6 +71,10 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&RouteTableList{},
 		&Route{},
 		&RouteList{},
+		&EndpointService{},
+		&EndpointServiceList{},
+		&VPCEndpoint{},
+		&VPCEndpointList{},
 	)
 	metav1.AddToGroupVersion(scheme, SchemeGroupVersion)
 

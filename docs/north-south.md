@@ -259,6 +259,11 @@ Not a commitment; the order the pieces actually depend on each other.
    | gateway | `from_pod`, at the branch that hands the packet to the VPC's gateway | `from_pod`, the gateway pod handing traffic back into its own VPC |
    | eip | `floating_egress_snat` (v4+v6), after the SNAT to the tenant's address | `floating_forward` (v4+v6), after the DNAT to the pod |
    | loadbalancer | `lb_return`, a VPC backend answering as the frontend | `lb_ingress`, where the backend resolves to a VPC pod, or `lb_dsr` on the backend's node for a flow DSR'd there |
+   | endpoint | `cozyplane_endpoint`, after the NAT to the offered Service's backend | `ep_return` in `to_pod`, restoring the reply |
+
+   The `endpoint` door came later, with VPC endpoints
+   ([vpc-endpoints.md](vpc-endpoints.md)): a VPC reaching a platform Service the
+   operator offered. It crosses the VPC's boundary without leaving the cluster.
 
    **The constraint that had kept north-south unmetered:** every door's *egress*
    leaves through `from_pod`, which hosts **no BPF-to-BPF callee at all** (its frame

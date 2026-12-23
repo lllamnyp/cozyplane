@@ -991,7 +991,8 @@ struct {
                  // carries an identity the TENANT owns rather than the node's
 #define NS_LB  2 // LoadBalancer/NodePort ingress landing on a VPC backend —
                  // the door that rides the platform's stack all the way in
-#define NS_MECH_MAX 3
+#define NS_EP  3 // a VPCEndpoint: the VPC reaching an offered platform Service
+#define NS_MECH_MAX 4
 
 struct vpc_counter {
 	__u64 tx_packets;
@@ -1974,6 +1975,7 @@ struct lb_geneve_opt {
 #define SVC_F_SRC_RANGES 2
 // SVC_F_LB_VIA: a remote backend's reply returns through this node (etp: Cluster without DSR).
 #define SVC_F_LB_VIA 16
+#define SVC_F_ENDPOINT 4 // a VPCEndpoint: backends are default-network addresses
 
 struct svc_val {
 	__u32 n;
@@ -3782,6 +3784,9 @@ static __always_inline int masq_reverse6(struct __sk_buff *skb, struct pkt *p)
 // directions of the flow are guaranteed to pass.
 
 #define SVC_MISS -1
+#define SVC_ENDPOINT -2 // the VIP is a VPCEndpoint: the caller tail-calls cozyplane_endpoint
+// svc_rev_key.pad of a VPCEndpoint flow, whose client is a fabric IP.
+#define SVC_REV_ENDPOINT 1
 
 static __always_inline __u32 svc_hash(const struct pkt *p, __u16 sport, __u16 dport)
 {
@@ -3819,7 +3824,11 @@ static __always_inline int svc_forward(struct __sk_buff *skb, struct pkt *p, __u
 
 	struct svc_key sk = { .net = dstnet, .vip = p->dst, .proto = p->proto, .port = dport };
 	struct svc_val *sv = bpf_map_lookup_elem(&svc_vips, &sk);
-	if (!sv || !sv->n)
+	if (!sv)
+		return SVC_MISS;
+	if (sv->flags & SVC_F_ENDPOINT)
+		return SVC_ENDPOINT;
+	if (!sv->n)
 		return SVC_MISS;
 
 	struct addr128 backend;
@@ -3920,6 +3929,49 @@ static __always_inline int svc_return(struct __sk_buff *skb, struct pkt *p, __u3
 		nat_addr(skb, p->proto, IP_SADDR_OFF, v4_of_128(&p->src), vip4);
 		if (sport != rv->vport)
 			nat_port(skb, p->proto, L4_SPORT_OFF, sport, rv->vport);
+	}
+	return TC_ACT_OK;
+}
+
+// ep_return: the reply half of a VPCEndpoint flow, at the client's to_pod —
+// backend:tport -> fabric:cport back to vip:vport -> VPC IP. Returns SVC_MISS
+// for anything else addressed to the fabric IP.
+static __always_inline int ep_return(struct __sk_buff *skb, struct pkt *p, struct bridge_ep *be)
+{
+	if (p->proto != IPPROTO_TCP && p->proto != IPPROTO_UDP)
+		return SVC_MISS;
+	if (!p->is_v6) {
+		struct iphdr *ip;
+		if (parse_ipv4(skb, &ip) < 0 || ip->ihl != 5)
+			return SVC_MISS;
+	}
+	__u16 sport, dport;
+	if (p->is_v6 ? l4_ports6(skb, &sport, &dport) < 0
+		     : l4_ports(skb, &sport, &dport) < 0)
+		return SVC_MISS;
+
+	__u32 net = be->net;
+	struct addr128 vpc_ip = be->vpc_ip;
+	struct svc_rev_key rk = { .net = net, .proto = p->proto, .pad = SVC_REV_ENDPOINT, .cport = dport,
+				  .backend = p->src, .client = p->dst, .tport = sport };
+	struct svc_rev_val *rv = bpf_map_lookup_elem(&svc_rev, &rk);
+	if (!rv)
+		return SVC_MISS;
+	struct addr128 vip = rv->vip;
+	__u16 vport = rv->vport;
+
+	count_ns(net, skb->len, NS_EP, 1);
+	if (p->is_v6) {
+		struct addr128 osrc = p->src, odst = p->dst;
+		nat_addr6(skb, p->proto, IP6_SADDR_OFF, &osrc, &vip);
+		nat_addr6(skb, p->proto, IP6_DADDR_OFF, &odst, &vpc_ip);
+		if (sport != vport)
+			nat_port6(skb, p->proto, L4_SPORT_OFF6, sport, vport);
+	} else {
+		nat_addr(skb, p->proto, IP_SADDR_OFF, v4_of_128(&p->src), v4_of_128(&vip));
+		nat_addr(skb, p->proto, IP_DADDR_OFF, v4_of_128(&p->dst), v4_of_128(&vpc_ip));
+		if (sport != vport)
+			nat_port(skb, p->proto, L4_SPORT_OFF, sport, vport);
 	}
 	return TC_ACT_OK;
 }
@@ -4115,13 +4167,14 @@ struct {
 // else affected).
 struct {
 	__uint(type, BPF_MAP_TYPE_PROG_ARRAY);
-	__uint(max_entries, 7); // 0: lb_ingress (from_uplink), 1: lb_dsr
+	__uint(max_entries, 8); // 0: lb_ingress (from_uplink), 1: lb_dsr
 	                        // (from_overlay), 2: hf_ingress (host firewall,
 	                        // every host-stack fall-through), 3: hf_egress
 	                        // (node -> remote pod, from_pod's remotes hit),
 	                        // 4: vpc_egress (from_pod's route decision),
 	                        // 5: from_pod (vpc_egress hands a packet back),
-	                        // 6: nat_reverse (from_uplink, from_overlay)
+	                        // 6: nat_reverse (from_uplink, from_overlay),
+	                        // 7: endpoint (from_pod's VPCEndpoint hit)
 	__type(key, __u32);
 	__type(value, __u32);
 } lb_prog SEC(".maps");
@@ -5407,6 +5460,107 @@ int cozyplane_vpc_egress(struct __sk_buff *skb)
 	return TC_ACT_SHOT;
 }
 
+// cozyplane_endpoint: a VPC pod's packet to a VPCEndpoint address
+// (docs/vpc-endpoints.md), tail-called from from_pod after its anti-spoof check.
+// DNATs to a backend of the offered Service, SNATs to the pod's fabric IP and
+// delivers on the default network; ep_return restores the reply.
+SEC("tc")
+int cozyplane_endpoint(struct __sk_buff *skb)
+{
+	struct pkt p;
+	if (parse_ip(skb, &p) < 0)
+		return TC_ACT_SHOT;
+	if (p.proto != IPPROTO_TCP && p.proto != IPPROTO_UDP)
+		return TC_ACT_SHOT;
+	__u32 ifindex = skb->ifindex;
+	__u32 *sp = bpf_map_lookup_elem(&ports, &ifindex);
+	if (!sp)
+		return TC_ACT_SHOT;
+	__u32 net = PORT_NET(*sp);
+	if (!net || (*sp & PORT_F_GATEWAY))
+		return TC_ACT_SHOT;
+	if (!p.is_v6) {
+		struct iphdr *ip;
+		if (parse_ipv4(skb, &ip) < 0 || ip->ihl != 5)
+			return TC_ACT_SHOT;
+	}
+	__u16 sport, dport;
+	if (p.is_v6 ? l4_ports6(skb, &sport, &dport) < 0
+		    : l4_ports(skb, &sport, &dport) < 0)
+		return TC_ACT_SHOT;
+
+	// Only the pod's own VPC: a peer's endpoint is not reachable through a peering.
+	struct svc_key sk = { .net = net, .vip = p.dst, .proto = p.proto, .port = dport };
+	struct svc_val *sv = bpf_map_lookup_elem(&svc_vips, &sk);
+	if (!sv || !(sv->flags & SVC_F_ENDPOINT))
+		return TC_ACT_SHOT;
+
+	// The pod's default-network identity; a Port without one of this family
+	// has no endpoint access.
+	struct local_key lk = { .net = net, .ip = p.src };
+	struct addr128 *fabp = bpf_map_lookup_elem(&fabric_of, &lk);
+	if (!fabp) {
+		count_ns_denied(net, NS_EP);
+		return TC_ACT_SHOT;
+	}
+	struct addr128 fab = *fabp;
+
+	// The endpoint is a door out of the VPC: a grouped pod needs a to:{cidr}
+	// rule covering the endpoint address, like any other off-VPC egress.
+	if (!ns_egress_ok(skb, net, p.is_v6, p.proto, p.src, p.dst)) {
+		count_ns_denied(net, NS_EP);
+		return TC_ACT_SHOT;
+	}
+
+	struct addr128 backend;
+	__u16 tport;
+	struct svc_fwd_key fk = { .net = net, .proto = p.proto, .cport = sport,
+				  .client = p.src, .vip = p.dst, .vport = dport };
+	struct svc_fwd_val *pin = bpf_map_lookup_elem(&svc_fwd, &fk);
+	if (pin) {
+		backend = pin->backend;
+		tport = pin->tport;
+	} else {
+		__u32 n = sv->n;
+		if (!n) {
+			count_ns_denied(net, NS_EP);
+			return TC_ACT_SHOT;
+		}
+		if (n > SVC_MAX_BACKENDS)
+			n = SVC_MAX_BACKENDS;
+		__u16 hport = (sv->flags & SVC_F_AFFINITY) ? 0 : sport;
+		__u32 idx = (__u32)(((__u64)svc_hash(&p, hport, dport) * n) >> 32);
+		asm volatile("%0 &= %1" : "+r"(idx) : "i"(SVC_MAX_BACKENDS - 1));
+		backend = sv->be[idx].ip;
+		tport = sv->be[idx].port;
+		struct svc_fwd_val fv = { .backend = backend, .tport = tport };
+		bpf_map_update_elem(&svc_fwd, &fk, &fv, BPF_ANY);
+		struct svc_rev_key rk = { .net = net, .proto = p.proto, .pad = SVC_REV_ENDPOINT, .cport = sport,
+					  .backend = backend, .client = fab, .tport = tport };
+		struct svc_rev_val rv = { .vip = p.dst, .vport = dport };
+		bpf_map_update_elem(&svc_rev, &rk, &rv, BPF_ANY);
+	}
+
+	count_ns(net, skb->len, NS_EP, 0);
+	if (p.is_v6) {
+		struct addr128 osrc = p.src, odst = p.dst;
+		nat_addr6(skb, p.proto, IP6_SADDR_OFF, &osrc, &fab);
+		nat_addr6(skb, p.proto, IP6_DADDR_OFF, &odst, &backend);
+		if (dport != tport)
+			nat_port6(skb, p.proto, L4_DPORT_OFF6, dport, tport);
+	} else {
+		nat_addr(skb, p.proto, IP_SADDR_OFF, v4_of_128(&p.src), v4_of_128(&fab));
+		nat_addr(skb, p.proto, IP_DADDR_OFF, v4_of_128(&p.dst), v4_of_128(&backend));
+		if (dport != tport)
+			nat_port(skb, p.proto, L4_DPORT_OFF, dport, tport);
+	}
+
+	int r = deliver_net0(skb, backend);
+	if (r == TC_ACT_OK && HF_ARMED())
+		bpf_tail_call(skb, &lb_prog, 2);
+	return r;
+}
+
 SEC("tc")
 int cozyplane_from_pod(struct __sk_buff *skb)
 {
@@ -5698,8 +5852,11 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 	// never DNAT (is_gw); skipped at the uplink-egress attachment (ifindex ==
 	// uplink) — host ClusterIP is socket-LB'd, and the outgoing Geneve/egress
 	// path should not pay a per-packet lookup.
-	if (!is_gw && ifindex != cfg(CFG_UPLINK_IFINDEX))
-		svc_forward(skb, &p, srcnet, dstnet);
+	if (!is_gw && ifindex != cfg(CFG_UPLINK_IFINDEX) &&
+	    svc_forward(skb, &p, srcnet, dstnet) == SVC_ENDPOINT) {
+		bpf_tail_call(skb, &lb_prog, 7);
+		return TC_ACT_SHOT; // slot unpopulated: an endpoint is never delivered un-NATed
+	}
 
 	// Same-node destination: redirect through the pod's veth egress (-> to_pod)
 	// — VPC nets only. Default-network (net 0) traffic is delivered by the
@@ -5810,8 +5967,15 @@ int cozyplane_to_pod(struct __sk_buff *skb)
 		// isolation check (this IS the sanctioned north-south path). Fabric IPs
 		// are unique, so the lookup is unambiguous under overlapping VPC CIDRs.
 		struct bridge_ep *be = bridge_of(p.dst);
-		if (be)
+		if (be) {
+			// A VPCEndpoint reply is addressed to the fabric IP too.
+			int er = ep_return(skb, &p, be);
+			if (er != SVC_MISS)
+				return er;
+			if (parse_ipv4(skb, &ip) < 0)
+				return TC_ACT_OK;
 			return bridge_forward(skb, ip, be->net, be->vpc_ip);
+		}
 
 		// A floating IP: DNAT public->VPC, preserving the external client's
 		// source. Also sanctioned north-south (no isolation check follows).
@@ -5838,8 +6002,12 @@ int cozyplane_to_pod(struct __sk_buff *skb)
 		if (fe6)
 			return floating_forward6(skb, &p, fe6->net, fe6->vpc_ip);
 		struct bridge_ep *be = bridge_of(p.dst);
-		if (be)
+		if (be) {
+			int er = ep_return(skb, &p, be);
+			if (er != SVC_MISS)
+				return er;
 			return bridge_forward6(skb, &p, be->net, be->vpc_ip);
+		}
 	}
 
 	// v6 link-local / multicast reaching the pod (an NA from its on-link gateway,

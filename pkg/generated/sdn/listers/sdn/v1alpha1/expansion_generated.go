@@ -18,6 +18,10 @@ limitations under the License.
 
 package v1alpha1
 
+// EndpointServiceListerExpansion allows custom methods to be added to
+// EndpointServiceLister.
+type EndpointServiceListerExpansion interface{}
+
 // FloatingIPListerExpansion allows custom methods to be added to
 // FloatingIPLister.
 type FloatingIPListerExpansion interface{}
@@ -93,6 +97,14 @@ type VPCBindingListerExpansion interface{}
 // VPCBindingNamespaceListerExpansion allows custom methods to be added to
 // VPCBindingNamespaceLister.
 type VPCBindingNamespaceListerExpansion interface{}
+
+// VPCEndpointListerExpansion allows custom methods to be added to
+// VPCEndpointLister.
+type VPCEndpointListerExpansion interface{}
+
+// VPCEndpointNamespaceListerExpansion allows custom methods to be added to
+// VPCEndpointNamespaceLister.
+type VPCEndpointNamespaceListerExpansion interface{}
 
 // VPCGatewayListerExpansion allows custom methods to be added to
 // VPCGatewayLister.

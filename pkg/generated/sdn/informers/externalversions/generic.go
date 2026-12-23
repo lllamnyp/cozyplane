@@ -53,6 +53,8 @@ func (f *genericInformer) Lister() cache.GenericLister {
 func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource) (GenericInformer, error) {
 	switch resource {
 	// Group=sdn.cozystack.io, Version=v1alpha1
+	case v1alpha1.SchemeGroupVersion.WithResource("endpointservices"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Sdn().V1alpha1().EndpointServices().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("floatingips"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Sdn().V1alpha1().FloatingIPs().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("hostfirewalls"):
@@ -75,6 +77,8 @@ func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Sdn().V1alpha1().VPCs().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("vpcbindings"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Sdn().V1alpha1().VPCBindings().Informer()}, nil
+	case v1alpha1.SchemeGroupVersion.WithResource("vpcendpoints"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Sdn().V1alpha1().VPCEndpoints().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("vpcgateways"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Sdn().V1alpha1().VPCGateways().Informer()}, nil
 	case v1alpha1.SchemeGroupVersion.WithResource("vpcpeerings"):

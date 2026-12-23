@@ -294,13 +294,23 @@ type informerState struct {
 // ServiceVIPFor returns the VIP materialized for the service in the given
 // VPC, nil while none exists (the controller may still be allocating).
 func (s *informerState) ServiceVIPFor(ns, name string, vpc sdnv1alpha1.VPCRef) net.IP {
+	return s.vipFor(ns, name, vpc, false)
+}
+
+// EndpointVIPFor returns the address of the VPC's VPCEndpoint to the service,
+// or nil.
+func (s *informerState) EndpointVIPFor(ns, name string, vpc sdnv1alpha1.VPCRef) net.IP {
+	return s.vipFor(ns, name, vpc, true)
+}
+
+func (s *informerState) vipFor(ns, name string, vpc sdnv1alpha1.VPCRef, endpoint bool) net.IP {
 	objs, err := s.svips.ByIndex(svcIndex, ns+"/"+name)
 	if err != nil {
 		return nil
 	}
 	for _, obj := range objs {
 		sv, ok := obj.(*sdnv1alpha1.ServiceVIP)
-		if !ok || sv.Spec.VPCRef != vpc {
+		if !ok || sv.Spec.VPCRef != vpc || (sv.Spec.EndpointRef != nil) != endpoint {
 			continue
 		}
 		return net.ParseIP(sv.Spec.IP)

@@ -53,6 +53,11 @@ const (
 	LabelServiceNamespace = "sdn.cozystack.io/service-namespace"
 	LabelServiceName      = "sdn.cozystack.io/service-name"
 
+	// LabelEndpointNamespace is the namespace of the VPCEndpoint a ServiceVIP belongs to; written by the controller.
+	LabelEndpointNamespace = "sdn.cozystack.io/endpoint-namespace"
+	// LabelEndpointName is the name of the VPCEndpoint a ServiceVIP belongs to; written by the controller.
+	LabelEndpointName = "sdn.cozystack.io/endpoint-name"
+
 	// LabelPodNamespace is the attached pod's namespace (the consumer side).
 	LabelPodNamespace = "sdn.cozystack.io/pod-namespace"
 	// LabelPodName is the attached pod's name.

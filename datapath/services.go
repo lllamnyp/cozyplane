@@ -40,6 +40,9 @@ type SvcBackend struct {
 // svcFAffinity mirrors SVC_F_AFFINITY in bpf/overlay.c (ClientIP affinity).
 const svcFAffinity = 1
 
+// svcFEndpoint mirrors SVC_F_ENDPOINT in bpf/overlay.c.
+const svcFEndpoint = 4
+
 // SvcEntry is one datapath service entry: a (net, vip, proto, port) key and
 // its backends.
 type SvcEntry struct {
@@ -49,6 +52,7 @@ type SvcEntry struct {
 	Port     uint16
 	Backends []SvcBackend
 	Affinity bool // ClientIP session affinity
+	Endpoint bool // a VPCEndpoint: backends are default-network addresses
 }
 
 // SyncServiceVIPs makes the svc_vips map exactly `entries` (full-state diff,
@@ -79,7 +83,10 @@ func (m *Manager) SyncServiceVIPs(entries []SvcEntry) error {
 		}
 		val.N = uint32(n)
 		if e.Affinity {
-			val.Flags = svcFAffinity
+			val.Flags |= svcFAffinity
+		}
+		if e.Endpoint {
+			val.Flags |= svcFEndpoint
 		}
 		want[key] = val
 	}
