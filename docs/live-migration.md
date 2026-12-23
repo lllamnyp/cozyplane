@@ -154,6 +154,23 @@ local-state rebuild (an agent restart mid-migration) re-programs a staged
 target's locals from the alias for the remainder of that window — documented in
 `internals.md`.
 
+**LoadBalancer traffic (as built).** The source-forward window covers east-west
+traffic only. A LoadBalancer or NodePort frontend reaches a VM through its
+launcher pod's fabric address, taken from an EndpointSlice, and that address
+changes with the pod. Between cutover and the EndpointSlice update the frontend
+still names the source pod:
+
+- packets that reach the source node are dropped there
+  ([lb-ingress.md](lb-ingress.md)); a TCP client retransmits;
+- once the EndpointSlice names the target pod and the frontend address is
+  attracted to the target node, that node delivers. A connection opened before
+  the migration continues if the target node picks the same VM for it, which is
+  certain only when the VM is that node's one backend for the frontend: the
+  flow pin stayed on the source node, the destination rewrite is the same, and
+  the client's address is preserved.
+
+How long the window lasts is up to the EndpointSlice writer and the attractor.
+
 ## Lifecycle / GC
 
 The Port lives exactly as long as its PortClaim; the claim's lifetime belongs to

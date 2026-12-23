@@ -4204,6 +4204,11 @@ int cozyplane_lb_ingress(struct __sk_buff *skb)
 	int remote = 0;
 	if (be) {
 		s->dst = be->vpc_ip;
+		// The bridge entry outlives the local one when a VM has migrated away
+		// and the row still names its source pod: nothing here can take it.
+		l = local_of(be->net, be->vpc_ip);
+		if (!l)
+			return TC_ACT_SHOT;
 		// Tenet 7: ingress into a VPC is something the VPC's own boundary admits.
 		// No gateway with ingress.loadBalancer, no door — whoever created the
 		// Service (docs/north-south.md).
@@ -4218,7 +4223,6 @@ int cozyplane_lb_ingress(struct __sk_buff *skb)
 		// The LoadBalancer door, inbound, counted on the backend's node: here
 		// for a local backend, in lb_dsr for one DSR'd onward.
 		count_ns(be->net, skb->len, NS_LB, 1);
-		l = local_of(be->net, be->vpc_ip);
 	} else {
 		s->dst = s->backend;
 		l = local_of(0, s->backend);
@@ -4285,7 +4289,7 @@ int cozyplane_lb_ingress(struct __sk_buff *skb)
 			nat_port(skb, p.proto, L4_DPORT_OFF, dport, tport);
 	}
 	if (be)
-		return l ? deliver_local(skb, l) : TC_ACT_OK;
+		return deliver_local(skb, l);
 	return l ? deliver_resolved(skb, l, &s->dst) : deliver_net0(skb, s->dst);
 
 miss:
@@ -4505,6 +4509,10 @@ int cozyplane_lb_dsr(struct __sk_buff *skb)
 	struct endpoint *l;
 	if (be) {
 		s->dst = be->vpc_ip;
+		// As in lb_ingress: a VM that migrated away is not delivered to.
+		l = local_of(be->net, be->vpc_ip);
+		if (!l)
+			return TC_ACT_SHOT;
 		// The VPC's boundary, as in lb_ingress: the ingress node cannot tell a
 		// remote backend is a VPC pod, so the check for a DSR'd flow is here.
 		if (!bpf_map_lookup_elem(&vpc_ingress, &be->net)) {
@@ -4516,7 +4524,6 @@ int cozyplane_lb_dsr(struct __sk_buff *skb)
 			return TC_ACT_SHOT;
 		}
 		count_ns(be->net, skb->len, NS_LB, 1);
-		l = local_of(be->net, be->vpc_ip);
 	} else {
 		s->dst = p.dst;
 		l = local_of(0, p.dst);
@@ -4551,7 +4558,7 @@ int cozyplane_lb_dsr(struct __sk_buff *skb)
 		} else {
 			nat_addr(skb, p.proto, IP_DADDR_OFF, v4_of_128(&p.dst), v4_of_128(&s->dst));
 		}
-		return l ? deliver_local(skb, l) : TC_ACT_OK;
+		return deliver_local(skb, l);
 	}
 	return l ? deliver_resolved(skb, l, &s->dst) : TC_ACT_OK;
 }

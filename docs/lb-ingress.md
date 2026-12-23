@@ -108,6 +108,14 @@ Each node's kpr derives its rows from objects as written:
   applies the same two gates and counts the crossing. While agents are being
   upgraded, a backend node that still runs a version without the check in
   `lb_dsr` admits DSR'd traffic regardless of the switch.
+  **A VPC backend that has left the node is dropped.** After a live migration's
+  cutover the row can still name the source pod until whoever writes the
+  EndpointSlice catches up; the source node then has the pod's `bridges` entry
+  but no `locals` entry. `lb_ingress` and `lb_dsr` drop such a packet, before
+  any rewrite or flow state. They do not forward it to the target: the reply
+  would have to leave the target node as the frontend, which needs the state
+  DSR pins there and the underlay permission DSR needs
+  ([live-migration.md](live-migration.md) § LoadBalancer traffic).
 - **v6**: same composition; both families in scope (increment 2).
 
 ### `externalTrafficPolicy: Cluster` — DSR, still source-preserving
