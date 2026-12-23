@@ -102,6 +102,20 @@ Each node's kpr derives its rows from objects as written:
   `ns_denied[loadbalancer]`. Naming a VPC pod as a Service backend is no longer
   enough to reach it: the tenant must have opened its own door
   ([north-south.md](north-south.md) tenet 7).
+  **Both gates run on the node the pod is on.** `bridges` is node-local, so the
+  node that received the packet cannot tell that a remote backend is a VPC pod:
+  under `etp: Cluster` DSR it forwards, and `lb_dsr` on the backend's node
+  applies the same two gates and counts the crossing. While agents are being
+  upgraded, a backend node that still runs a version without the check in
+  `lb_dsr` admits DSR'd traffic regardless of the switch.
+  **A VPC backend that has left the node is dropped.** After a live migration's
+  cutover the row can still name the source pod until whoever writes the
+  EndpointSlice catches up; the source node then has the pod's `bridges` entry
+  but no `locals` entry. `lb_ingress` and `lb_dsr` drop such a packet, before
+  any rewrite or flow state. They do not forward it to the target: the reply
+  would have to leave the target node as the frontend, which needs the state
+  DSR pins there and the underlay permission DSR needs
+  ([live-migration.md](live-migration.md) § LoadBalancer traffic).
 - **v6**: same composition; both families in scope (increment 2).
 
 ### `externalTrafficPolicy: Cluster` — DSR, still source-preserving
@@ -125,8 +139,9 @@ preservation even in `Cluster` mode:
   `{lbIP, port}`, the identity the reply must assume.
 - **`from_overlay`** (net-0 branch), on seeing the LB option, tail calls
   `cozyplane_lb_dsr` (`lb_prog` slot 1): resolve the inner destination — a
-  `bridges` hit is a VPC-pod backend (SG-gated here, where the pod is local;
-  DNAT fabric → VPC IP) — pin `svc_rev` with the option's identity (`lb=1`,
+  `bridges` hit is a VPC-pod backend (the VPC's `vpc_ingress` switch and its
+  SecurityGroups are checked here, where the pod is local, and the crossing is
+  counted here; DNAT fabric → VPC IP) — pin `svc_rev` with the option's identity (`lb=1`,
   lookup-first so steady-state packets don't rewrite the LRU), and deliver
   locally.
 - **The reply exits the backend's own node**: `lb_return` finds the pin and
