@@ -1595,7 +1595,7 @@ func watchSecurityGroups(ctx context.Context, factory sdninformers.SharedInforme
 		// Per-VPC name -> id, for resolving from.group references (same VPC).
 		nameID := map[vpcKey]map[string]int32{}
 		for _, sg := range allSGs {
-			if sg.Status.ID == 0 {
+			if !sgCompilable(sg) {
 				continue
 			}
 			k := vpcKey{sg.Namespace, sg.Spec.VPCRef.Name}
@@ -1611,7 +1611,7 @@ func watchSecurityGroups(ctx context.Context, factory sdninformers.SharedInforme
 		var egressCidrRules []datapath.SGEgressCidr
 		nets := map[uint32]bool{}
 		for _, sg := range allSGs {
-			if sg.Status.ID == 0 {
+			if !sgCompilable(sg) {
 				continue
 			}
 			vpc, err := vpcs.Lister().VPCs(sg.Namespace).Get(sg.Spec.VPCRef.Name)
@@ -1626,6 +1626,9 @@ func watchSecurityGroups(ctx context.Context, factory sdninformers.SharedInforme
 				srcNet := net_ // same-VPC by default
 				switch {
 				case ing.From.Group != "":
+					if !validGroupPeerReference(ing.From) {
+						continue
+					}
 					// A peer-VPC ref resolves the group's id in the peer VPC's id
 					// space, keyed by the peer's VNI so it can't collide with a
 					// same-VPC id.
@@ -1677,7 +1680,7 @@ func watchSecurityGroups(ctx context.Context, factory sdninformers.SharedInforme
 					egressCidrRules = append(egressCidrRules, compileEgressCidrPorts(net_, ipnet, 1<<uint(sg.Status.ID), eg.Ports)...)
 					continue
 				}
-				if eg.To.Group == "" {
+				if !validGroupPeerReference(eg.To) {
 					continue
 				}
 				dstKey := k
@@ -1777,6 +1780,9 @@ func compileRulePorts(net_, srcNet uint32, group uint16, allowed uint64, ports [
 		return out
 	}
 	for _, pp := range ports {
+		if pp.Port < 0 || pp.Port > 65535 {
+			continue // 65536 would narrow to 0, the any-port rule
+		}
 		var proto uint8
 		switch pp.Protocol {
 		case "TCP":
@@ -1802,6 +1808,9 @@ func compileEgressPorts(srcNet, dstNet uint32, group uint16, allowedDst uint64, 
 		return out
 	}
 	for _, pp := range ports {
+		if pp.Port < 0 || pp.Port > 65535 {
+			continue
+		}
 		var proto uint8
 		switch pp.Protocol {
 		case "TCP":
@@ -1828,6 +1837,9 @@ func compileEgressCidrPorts(srcNet uint32, cidr *net.IPNet, allowedSrc uint64, p
 		return out
 	}
 	for _, pp := range ports {
+		if pp.Port < 0 || pp.Port > 65535 {
+			continue
+		}
 		var proto uint8
 		switch pp.Protocol {
 		case "TCP":
@@ -1860,6 +1872,9 @@ func compileCidrPorts(net_ uint32, cidr *net.IPNet, allowedGroups uint64, ports 
 		return out
 	}
 	for _, pp := range ports {
+		if pp.Port < 0 || pp.Port > 65535 {
+			continue
+		}
 		var proto uint8
 		switch pp.Protocol {
 		case "TCP":

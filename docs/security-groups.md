@@ -12,6 +12,28 @@ FQDN and specific-CIDR sources, the Geneve identity TLV) is v2 — the v1 shape 
 chosen so those are additive, never a reshape. What is not built yet is called
 out inline. **Label-follows membership is built** (see "Membership").
 
+## Admission
+
+The apiserver rejects a SecurityGroup whose:
+
+- `vpcRef.name`, a rule's `group` or a peer `vpc.name` is not a DNS subdomain
+  name (at most 253 bytes), or whose peer `vpc.namespace` is not a DNS label
+  (at most 63 bytes);
+- `podSelector` is not a valid label selector;
+- rule port is outside 0..65535 (0 means any port) or uses a protocol other
+  than TCP and UDP. The agent narrows a port to 16 bits, so 65536 would
+  otherwise become 0 and admit every port;
+- `cidr` does not parse, or is longer than 64 bytes.
+
+Lengths are checked before a value is parsed, and an oversized value is
+reported without being echoed.
+
+An object stored before these checks may hold a name they reject. An update
+that leaves its spec alone (a label, a finalizer) is still accepted, so it can
+be cleaned up; changing the spec requires valid names. For such an object the
+controller clears the id and leaves the group `Pending`, and the agent compiles
+none of its rules and skips rule ports outside the range.
+
 ## What §7 commits us to
 
 - A **security identity** per port, derived from workload metadata, **scoped to
