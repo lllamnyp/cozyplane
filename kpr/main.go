@@ -165,7 +165,7 @@ func main() {
 	// DSR caveats). Ungated, Cluster rows degrade to node-local backends.
 	clusterDSR, _ := strconv.ParseBool(os.Getenv("CLUSTER_DSR"))
 	if !clusterDSR {
-		logger.Info("CLUSTER_DSR off: externalTrafficPolicy Cluster degrades to node-local delivery")
+		logger.Info("CLUSTER_DSR off: externalTrafficPolicy Cluster replies return through the receiving node")
 	}
 	// The net-0 reconciler honours the SAME service-proxy-name as Cilium's LB
 	// reflector — read the shared --k8s-service-proxy-name flag (registered by

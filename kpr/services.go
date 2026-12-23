@@ -64,6 +64,12 @@ const svcMaxBackends = 16
 const svcFAffinity uint32 = 1
 const svcFSrcRanges uint32 = 2
 
+// svcFLBVia mirrors SVC_F_LB_VIA: a remote backend answers through this node.
+const svcFLBVia uint32 = 16
+
+// lbForwardAnnotation is set by the agent on its node once its datapath forwards externalTrafficPolicy: Cluster traffic.
+const lbForwardAnnotation = "cozyplane.io/lb-forward"
+
 // lbSrcKey replicates bpf/overlay.c's lb_src LPM key: loadBalancerSourceRanges
 // admission, the frontend fully specified ahead of the client prefix.
 // Prefixlen = 128 (LB IP) + client prefix bits; v4 addresses are the NAT64
@@ -135,8 +141,10 @@ type vipReconciler struct {
 	// (etp: Local as a per-node filter). Empty disables LB rows.
 	nodeName string
 	// clusterDSR opts in to serving etp: Cluster cluster-wide via DSR
-	// (docs/lb-ingress.md). Off, Cluster rows degrade to node-local backends.
+	// (docs/lb-ingress.md). Off, a remote backend answers through this node.
 	clusterDSR bool
+	// nodeLister answers which nodes' datapaths forward etp: Cluster traffic.
+	nodeLister corelisters.NodeLister
 
 	// serviceProxyName is the service.kubernetes.io/service-proxy-name value this
 	// kpr answers to. Empty (the default) = manage only Services WITHOUT the label,
@@ -277,11 +285,13 @@ func runServiceVIPs(ctx context.Context, pinDir, nodeName string, clusterDSR boo
 	factory := informers.NewSharedInformerFactory(clientset, 0)
 	svcInformer := factory.Core().V1().Services()
 	epsInformer := factory.Discovery().V1().EndpointSlices()
+	nodeInformer := factory.Core().V1().Nodes()
 
 	r := &vipReconciler{
-		vips:      vips,
-		svcLister: svcInformer.Lister(),
-		epsLister: epsInformer.Lister(),
+		vips:       vips,
+		svcLister:  svcInformer.Lister(),
+		epsLister:  epsInformer.Lister(),
+		nodeLister: nodeInformer.Lister(),
 		queue: workqueue.NewTypedRateLimitingQueue(
 			workqueue.DefaultTypedControllerRateLimiter[string]()),
 		logger:           logger,
@@ -305,8 +315,14 @@ func runServiceVIPs(ctx context.Context, pinDir, nodeName string, clusterDSR boo
 		DeleteFunc: r.enqueueSliceOwner,
 	})
 
+	_, _ = nodeInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { r.enqueueOnForwardChange(nil, obj) },
+		UpdateFunc: r.enqueueOnForwardChange,
+		DeleteFunc: func(obj any) { r.enqueueOnForwardChange(obj, nil) },
+	})
+
 	factory.Start(ctx.Done())
-	if !cache.WaitForCacheSync(ctx.Done(), svcInformer.Informer().HasSynced, epsInformer.Informer().HasSynced) {
+	if !cache.WaitForCacheSync(ctx.Done(), svcInformer.Informer().HasSynced, epsInformer.Informer().HasSynced, nodeInformer.Informer().HasSynced) {
 		return fmt.Errorf("informer cache failed to sync")
 	}
 
@@ -484,8 +500,35 @@ func (r *vipReconciler) computeService(svc *corev1.Service) (map[svcKey]svcVal, 
 	if err != nil {
 		return nil, nil, err
 	}
-	rows, srcs := computeRows(svc, slices, r.nodeName, r.nodeAddrs, r.clusterDSR)
+	rows, srcs := computeRows(svc, slices, r.nodeName, r.nodeAddrs, r.clusterDSR, r.forwards)
 	return rows, srcs, nil
+}
+
+// forwards reports whether a node's datapath forwards etp: Cluster traffic.
+func (r *vipReconciler) forwards(node string) bool {
+	n, err := r.nodeLister.Get(node)
+	return err == nil && n.Annotations[lbForwardAnnotation] != ""
+}
+
+// enqueueOnForwardChange re-reconciles every Service when a node starts or stops forwarding.
+func (r *vipReconciler) enqueueOnForwardChange(oldObj, newObj any) {
+	has := func(obj any) bool {
+		if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+			obj = t.Obj
+		}
+		n, ok := obj.(*corev1.Node)
+		return ok && n.Annotations[lbForwardAnnotation] != ""
+	}
+	if has(oldObj) == has(newObj) {
+		return
+	}
+	svcs, err := r.svcLister.List(labels.Everything())
+	if err != nil {
+		return
+	}
+	for _, svc := range svcs {
+		r.enqueueService(svc)
+	}
 }
 
 type bucketKey struct {
@@ -503,9 +546,13 @@ type bucketKey struct {
 // Single pass over the EndpointSlices: ready endpoints are bucketed by
 // {address family, port name}, cluster-wide and node-local in parallel, then
 // each (servicePort × address) picks its bucket — no per-port re-walk.
-func computeRows(svc *corev1.Service, slices []*discoveryv1.EndpointSlice, nodeName string, nodeAddrs []net.IP, clusterDSR bool) (map[svcKey]svcVal, map[lbSrcKey]uint8) {
+func computeRows(svc *corev1.Service, slices []*discoveryv1.EndpointSlice, nodeName string, nodeAddrs []net.IP, clusterDSR bool, forwards func(node string) bool) (map[svcKey]svcVal, map[lbSrcKey]uint8) {
 	buckets := map[bucketKey][]svcBackend{}
 	local := map[bucketKey][]svcBackend{}
+	// via: the endpoints a Cluster frontend reaches without DSR, which are the
+	// local ones plus those on nodes that send the reply back through this one.
+	via := map[bucketKey][]svcBackend{}
+	viaOK := nodeName != "" && forwards != nil && forwards(nodeName)
 	add := func(m map[bucketKey][]svcBackend, bk bucketKey, be svcBackend) {
 		if len(m[bk]) < svcMaxBackends {
 			m[bk] = append(m[bk], be)
@@ -536,6 +583,7 @@ func computeRows(svc *corev1.Service, slices []*discoveryv1.EndpointSlice, nodeN
 					continue
 				}
 				isLocal := nodeName != "" && e.NodeName != nil && *e.NodeName == nodeName
+				isVia := isLocal || (viaOK && e.NodeName != nil && forwards(*e.NodeName))
 				for _, addrStr := range e.Addresses {
 					ip := net.ParseIP(addrStr)
 					if ip == nil {
@@ -548,6 +596,9 @@ func computeRows(svc *corev1.Service, slices []*discoveryv1.EndpointSlice, nodeN
 					add(buckets, bk, svcBackend{IP: a, Port: tport})
 					if isLocal {
 						add(local, bk, svcBackend{IP: a, Port: tport})
+					}
+					if isVia {
+						add(via, bk, svcBackend{IP: a, Port: tport})
 					}
 				}
 			}
@@ -600,19 +651,24 @@ func computeRows(svc *corev1.Service, slices []*discoveryv1.EndpointSlice, nodeN
 	// means the LB terminates and proxies — no interception. Whoever wrote the
 	// status (a CCM, MetalLB, a human) is the provider; cozyplane only reads.
 	desiredSrc := map[lbSrcKey]uint8{}
-	// etp picks the backend set: Local rows carry this node's ready backends
-	// only; Cluster rows carry the cluster-wide set (remote backends ride
-	// DSR — docs/lb-ingress.md). That is the entire difference between the
-	// modes here. Cluster's cluster-wide set is strictly opt-in (clusterDSR):
-	// DSR needs every node permitted to source the LB IPs on the wire, and a
-	// denying underlay black-holes silently — ungated, Cluster degrades to
-	// node-local delivery (Local semantics under Cluster's API contract).
+	// etp picks the backend set (docs/lb-ingress.md): Local rows carry this
+	// node's ready backends only. Cluster rows carry the cluster-wide set: with
+	// clusterDSR every ready backend, its reply leaving its own node; without,
+	// every ready backend whose node answers through this one (viaFlag).
 	etpLocal := svc.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyLocal
+	var viaFlag uint32
+	if !etpLocal && !clusterDSR && viaOK {
+		viaFlag = svcFLBVia
+	}
 	pick := func(bk bucketKey) []svcBackend {
-		if etpLocal || !clusterDSR {
+		switch {
+		case etpLocal:
 			return local[bk]
+		case clusterDSR:
+			return buckets[bk]
+		default:
+			return via[bk]
 		}
-		return buckets[bk]
 	}
 	if svc.Spec.Type == corev1.ServiceTypeLoadBalancer {
 		// loadBalancerSourceRanges: parsed once; applied to every VIP-mode
@@ -666,7 +722,7 @@ func computeRows(svc *corev1.Service, slices []*discoveryv1.EndpointSlice, nodeN
 					continue // Local: no local ready backend -> no row (the contract); Cluster: no backends at all
 				}
 				v := mkVal(be)
-				v.Flags |= flags
+				v.Flags |= flags | viaFlag
 				desired[svcKey{Net: 0, Vip: lb128, Proto: proto, Port: htons(uint16(sp.Port))}] = v
 				wrote = true
 			}
@@ -689,10 +745,7 @@ func computeRows(svc *corev1.Service, slices []*discoveryv1.EndpointSlice, nodeN
 	// ClusterIP Service), the frontend port is the service port rather than a
 	// NodePort, and loadBalancerSourceRanges does not apply.
 	//
-	// The backend selection is the same pick(), and that is not merely for
-	// consistency: rows carrying a remote backend without DSR would have it
-	// reply straight to the client with the wrong source, which is exactly why
-	// Cluster is opt-in for LB rows.
+	// The backend selection is the same pick() as for the LB-ingress rows.
 	for _, extStr := range svc.Spec.ExternalIPs {
 		extIP := net.ParseIP(extStr)
 		if extIP == nil {
@@ -711,7 +764,9 @@ func computeRows(svc *corev1.Service, slices []*discoveryv1.EndpointSlice, nodeN
 			if len(be) == 0 {
 				continue // Local: no local ready backend -> no row (the contract)
 			}
-			desired[svcKey{Net: 0, Vip: ext128, Proto: proto, Port: htons(uint16(sp.Port))}] = mkVal(be)
+			v := mkVal(be)
+			v.Flags |= viaFlag
+			desired[svcKey{Net: 0, Vip: ext128, Proto: proto, Port: htons(uint16(sp.Port))}] = v
 		}
 	}
 
@@ -737,7 +792,9 @@ func computeRows(svc *corev1.Service, slices []*discoveryv1.EndpointSlice, nodeN
 				if len(be) == 0 {
 					continue
 				}
-				desired[svcKey{Net: 0, Vip: na128, Proto: proto, Port: htons(uint16(sp.NodePort))}] = mkVal(be)
+				v := mkVal(be)
+				v.Flags |= viaFlag
+				desired[svcKey{Net: 0, Vip: na128, Proto: proto, Port: htons(uint16(sp.NodePort))}] = v
 			}
 		}
 	}

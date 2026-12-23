@@ -60,8 +60,8 @@ spec:
             # externalTrafficPolicy: Cluster via DSR is strictly opt-in: it
             # needs EVERY node permitted to source the LB IPs on the wire,
             # which cozyplane cannot verify and whose denial black-holes
-            # silently (docs/lb-ingress.md, DSR caveats). Off, Cluster rows
-            # degrade to node-local backends (Local delivery semantics).
+            # silently (docs/lb-ingress.md, DSR caveats). Off, a remote
+            # backend's reply returns through the node that took the request.
             - {name: CLUSTER_DSR, value: "false"}
           securityContext:
             privileged: true

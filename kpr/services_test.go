@@ -47,7 +47,7 @@ func TestComputeServiceSkipsDelegated(t *testing.T) {
 		corev1.LoadBalancerIngress{IP: "203.0.113.9"})
 	svc.Labels = map[string]string{serviceProxyNameLabel: "cozy-proxy"}
 	// A default-proxy kpr (empty name) must produce nothing for it.
-	if rows, _ := computeRows(svc, slice("node-a", ""), "node-a", nil, false); len(rows) == 0 {
+	if rows, _ := computeRows(svc, slice("node-a", ""), "node-a", nil, false, nil); len(rows) == 0 {
 		t.Fatal("test setup: an unfiltered delegated LB Service should still produce rows")
 	}
 	r := &vipReconciler{serviceProxyName: ""}
@@ -104,7 +104,7 @@ func TestLBRows(t *testing.T) {
 	slices := slice("node-a", "node-b")
 
 	// node-a: one local backend -> one LB row with only 10.244.0.10.
-	rows, _ := computeRows(svc, slices, "node-a", nil, false)
+	rows, _ := computeRows(svc, slices, "node-a", nil, false, nil)
 	lbKey := keyFor(lbIP, 80)
 	v, ok := rows[lbKey]
 	if !ok {
@@ -124,7 +124,7 @@ func TestLBRows(t *testing.T) {
 	}
 
 	// A node with no local backend gets no LB row (Local's contract).
-	rows, _ = computeRows(svc, slices, "node-c", nil, false)
+	rows, _ = computeRows(svc, slices, "node-c", nil, false, nil)
 	if _, ok := rows[lbKey]; ok {
 		t.Fatal("node-c has an LB row despite no local backend")
 	}
@@ -133,18 +133,18 @@ func TestLBRows(t *testing.T) {
 	// (remote ones DSR).
 	cluster := lbSvc(corev1.ServiceExternalTrafficPolicyCluster,
 		corev1.LoadBalancerIngress{IP: lbIP})
-	rows, _ = computeRows(cluster, slices, "node-a", nil, true)
+	rows, _ = computeRows(cluster, slices, "node-a", nil, true, nil)
 	if v, ok := rows[lbKey]; !ok || v.N != 2 {
 		t.Fatalf("etp Cluster LB row = %+v ok=%v, want the cluster-wide 2 backends", rows[lbKey], ok)
 	}
 
-	// Without the opt-in, Cluster degrades to node-local delivery: the local
-	// backend on node-a, no row at all on backend-less node-c.
-	rows, _ = computeRows(cluster, slices, "node-a", nil, false)
+	// Without DSR and with no node forwarding yet: the local backend on
+	// node-a, no row at all on backend-less node-c.
+	rows, _ = computeRows(cluster, slices, "node-a", nil, false, nil)
 	if v, ok := rows[lbKey]; !ok || v.N != 1 || v.Be[0].IP != want {
 		t.Fatalf("gated-off Cluster LB row = %+v ok=%v, want the 1 local backend", rows[lbKey], ok)
 	}
-	rows, _ = computeRows(cluster, slices, "node-c", nil, false)
+	rows, _ = computeRows(cluster, slices, "node-c", nil, false, nil)
 	if _, ok := rows[lbKey]; ok {
 		t.Fatal("gated-off Cluster produced an LB row on a backend-less node")
 	}
@@ -152,13 +152,13 @@ func TestLBRows(t *testing.T) {
 	// ipMode: Proxy means the LB proxies — no interception.
 	proxy := corev1.LoadBalancerIPModeProxy
 	rows, _ = computeRows(lbSvc(corev1.ServiceExternalTrafficPolicyLocal,
-		corev1.LoadBalancerIngress{IP: lbIP, IPMode: &proxy}), slices, "node-a", nil, false)
+		corev1.LoadBalancerIngress{IP: lbIP, IPMode: &proxy}), slices, "node-a", nil, false, nil)
 	if _, ok := rows[lbKey]; ok {
 		t.Fatal("ipMode Proxy produced an LB row")
 	}
 
 	// Empty nodeName (env unset) disables LB rows but keeps ClusterIP rows.
-	rows, _ = computeRows(svc, slices, "", nil, false)
+	rows, _ = computeRows(svc, slices, "", nil, false, nil)
 	if _, ok := rows[lbKey]; ok {
 		t.Fatal("empty nodeName produced an LB row")
 	}
@@ -175,7 +175,7 @@ func TestNodePortAndSourceRangeRows(t *testing.T) {
 	slices := slice("node-a", "node-b")
 	nodeAddrs := []net.IP{net.ParseIP("10.0.0.5"), net.ParseIP("fd00::5")}
 
-	rows, srcs := computeRows(svc, slices, "node-a", nodeAddrs, false)
+	rows, srcs := computeRows(svc, slices, "node-a", nodeAddrs, false, nil)
 
 	// NodePort row keyed by the node's v4 address x nodePort, local backends.
 	npKey := keyFor("10.0.0.5", 30080)
@@ -211,7 +211,7 @@ func TestNodePortAndSourceRangeRows(t *testing.T) {
 	cl := lbSvc(corev1.ServiceExternalTrafficPolicyCluster, corev1.LoadBalancerIngress{IP: lbIP})
 	cl.Spec.Ports[0].NodePort = 30080
 	cl.Spec.LoadBalancerSourceRanges = []string{"192.0.2.0/24"}
-	rows, srcs = computeRows(cl, slices, "node-a", nodeAddrs, true)
+	rows, srcs = computeRows(cl, slices, "node-a", nodeAddrs, true, nil)
 	if v, ok := rows[keyFor(lbIP, 80)]; !ok || v.N != 2 || v.Flags&svcFSrcRanges == 0 {
 		t.Fatalf("etp Cluster LB row = %+v ok=%v, want 2 backends + range flag", v, ok)
 	}
@@ -223,7 +223,7 @@ func TestNodePortAndSourceRangeRows(t *testing.T) {
 	}
 
 	// Gated off, the same service's rows degrade to the node-local backend.
-	rows, _ = computeRows(cl, slices, "node-a", nodeAddrs, false)
+	rows, _ = computeRows(cl, slices, "node-a", nodeAddrs, false, nil)
 	if v, ok := rows[keyFor(lbIP, 80)]; !ok || v.N != 1 {
 		t.Fatalf("gated-off Cluster LB row = %+v ok=%v, want 1 local backend", v, ok)
 	}
@@ -261,7 +261,7 @@ func TestExternalIPRows(t *testing.T) {
 	// The frontend is (externalIP, service port) — not a NodePort — and it is
 	// written even though the Service is a plain ClusterIP.
 	svc := extIPSvc(corev1.ServiceExternalTrafficPolicyLocal, extIP)
-	rows, srcs := computeRows(svc, slices, "node-a", nil, false)
+	rows, srcs := computeRows(svc, slices, "node-a", nil, false, nil)
 	extKey := keyFor(extIP, 80)
 	v, ok := rows[extKey]
 	if !ok {
@@ -286,7 +286,7 @@ func TestExternalIPRows(t *testing.T) {
 
 	// Every externalIP the Service lists gets its own row.
 	multi := extIPSvc(corev1.ServiceExternalTrafficPolicyLocal, extIP, "10.20.0.17")
-	rows, _ = computeRows(multi, slices, "node-a", nil, false)
+	rows, _ = computeRows(multi, slices, "node-a", nil, false, nil)
 	for _, ip := range []string{extIP, "10.20.0.17"} {
 		if _, ok := rows[keyFor(ip, 80)]; !ok {
 			t.Errorf("no row for externalIP %s", ip)
@@ -295,13 +295,13 @@ func TestExternalIPRows(t *testing.T) {
 
 	// Backend selection matches the LB path: Local yields no row on a node with
 	// no local backend...
-	rows, _ = computeRows(svc, slices, "node-c", nil, false)
+	rows, _ = computeRows(svc, slices, "node-c", nil, false, nil)
 	if _, ok := rows[extKey]; ok {
 		t.Error("node-c has an externalIP row despite no local backend")
 	}
 	// ...and Cluster with the DSR opt-in carries the cluster-wide set.
 	cluster := extIPSvc(corev1.ServiceExternalTrafficPolicyCluster, extIP)
-	rows, _ = computeRows(cluster, slices, "node-a", nil, true)
+	rows, _ = computeRows(cluster, slices, "node-a", nil, true, nil)
 	if v, ok := rows[extKey]; !ok || v.N != 2 {
 		t.Fatalf("etp Cluster externalIP row = %+v ok=%v, want the cluster-wide 2 backends", rows[extKey], ok)
 	}
@@ -310,7 +310,7 @@ func TestExternalIPRows(t *testing.T) {
 	// endpoint, so every externalIP row disappears while the ClusterIP row
 	// survives. That asymmetry shipped to a cluster once: the chart omitted
 	// NODE_NAME, kpr looked healthy, and no external address was ever served.
-	rows, _ = computeRows(svc, slices, "", nil, false)
+	rows, _ = computeRows(svc, slices, "", nil, false, nil)
 	if _, ok := rows[extKey]; ok {
 		t.Error("empty nodeName produced an externalIP row")
 	}
@@ -320,7 +320,7 @@ func TestExternalIPRows(t *testing.T) {
 
 	// A garbage entry is skipped without taking the good ones with it.
 	bad := extIPSvc(corev1.ServiceExternalTrafficPolicyLocal, "not-an-ip", extIP)
-	rows, _ = computeRows(bad, slices, "node-a", nil, false)
+	rows, _ = computeRows(bad, slices, "node-a", nil, false, nil)
 	if _, ok := rows[extKey]; !ok {
 		t.Error("an unparseable externalIP dropped the valid one")
 	}
@@ -350,5 +350,65 @@ func TestResolveNodeName(t *testing.T) {
 	}
 	if n, _ := resolveNodeName(env(nil), host("node2", errors.New("boom"))); n != "" {
 		t.Errorf("hostname error = %q; want \"\"", n)
+	}
+}
+
+// Without DSR, a Cluster frontend carries the local backends plus those on nodes that forward.
+func TestComputeRowsClusterForwarding(t *testing.T) {
+	const lbIP = "198.51.100.7"
+	lbKey := keyFor(lbIP, 80)
+	onA, _ := addr128(net.ParseIP("10.244.0.10"))
+	onB, _ := addr128(net.ParseIP("10.244.1.10"))
+	cluster := lbSvc(corev1.ServiceExternalTrafficPolicyCluster, corev1.LoadBalancerIngress{IP: lbIP})
+	slices := slice("node-a", "node-b")
+	only := func(names ...string) func(string) bool {
+		return func(n string) bool {
+			for _, x := range names {
+				if x == n {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	all := only("node-a", "node-b", "node-c")
+
+	// A node with no local backend serves the whole set.
+	rows, _ := computeRows(cluster, slices, "node-c", nil, false, all)
+	if v, ok := rows[lbKey]; !ok || v.N != 2 || v.Flags&svcFLBVia == 0 {
+		t.Fatalf("backend-less node: row = %+v ok=%v, want 2 backends and the via flag", v, ok)
+	}
+	// A node with a local backend still picks from all of them.
+	rows, _ = computeRows(cluster, slices, "node-a", nil, false, all)
+	if v := rows[lbKey]; v.N != 2 || v.Flags&svcFLBVia == 0 {
+		t.Fatalf("node with a backend: row = %+v, want 2 backends and the via flag", v)
+	}
+	// A backend on a node that does not forward yet is left out.
+	rows, _ = computeRows(cluster, slices, "node-a", nil, false, only("node-a"))
+	if v := rows[lbKey]; v.N != 1 || v.Be[0].IP != onA {
+		t.Fatalf("peer not forwarding: row = %+v, want the local backend only", v)
+	}
+	rows, _ = computeRows(cluster, slices, "node-c", nil, false, only("node-c", "node-b"))
+	if v := rows[lbKey]; v.N != 1 || v.Be[0].IP != onB {
+		t.Fatalf("one peer forwarding: row = %+v, want node-b's backend only", v)
+	}
+	// This node's own datapath does not forward: local backends, no flag.
+	rows, _ = computeRows(cluster, slices, "node-a", nil, false, only("node-b"))
+	if v := rows[lbKey]; v.N != 1 || v.Be[0].IP != onA || v.Flags&svcFLBVia != 0 {
+		t.Fatalf("own node not forwarding: row = %+v, want the local backend and no flag", v)
+	}
+	// DSR and Local do not use the forwarding set.
+	rows, _ = computeRows(cluster, slices, "node-c", nil, true, all)
+	if v := rows[lbKey]; v.N != 2 || v.Flags&svcFLBVia != 0 {
+		t.Fatalf("DSR: row = %+v, want 2 backends and no via flag", v)
+	}
+	local := lbSvc(corev1.ServiceExternalTrafficPolicyLocal, corev1.LoadBalancerIngress{IP: lbIP})
+	rows, _ = computeRows(local, slices, "node-a", nil, false, all)
+	if v := rows[lbKey]; v.N != 1 || v.Flags&svcFLBVia != 0 {
+		t.Fatalf("Local: row = %+v, want 1 local backend and no via flag", v)
+	}
+	rows, _ = computeRows(local, slices, "node-c", nil, false, all)
+	if _, ok := rows[lbKey]; ok {
+		t.Fatal("Local produced a row on a backend-less node")
 	}
 }
