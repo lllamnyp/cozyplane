@@ -493,10 +493,9 @@ const (
 
 // SecurityGroupSpec declares an intra-VPC policy group.
 type SecurityGroupSpec struct {
-	VPCRef      LocalVPCRef
-	PodSelector metav1.LabelSelector
-	Ingress     []SecurityGroupRule
-	Egress      []SecurityGroupEgressRule
+	VPCRef  LocalVPCRef
+	Ingress []SecurityGroupRule
+	Egress  []SecurityGroupEgressRule
 }
 
 // SecurityGroupRule admits traffic from one source, optionally port-narrowed.
@@ -798,6 +797,9 @@ type PortClaimSpec struct {
 
 	// ParentRef makes the claim a secondary address of the interface that the named PortClaim, in the same VPC, pins.
 	ParentRef *LocalPortClaimRef
+
+	// SecurityGroups names the SecurityGroups of the VPC the claim's Port is attached to.
+	SecurityGroups []string
 }
 
 // PortClaimStatus is the identity pinned to the claim.

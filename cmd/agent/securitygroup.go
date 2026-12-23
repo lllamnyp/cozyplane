@@ -182,11 +182,11 @@ func compileSecurityGroups(sgs []*sdnv1alpha1.SecurityGroup, vni func(ns, name s
 	return out
 }
 
-// sgMemberGroups is the datapath form of a Port's status.groups: valid ids, ascending, at most SGMaxPerPort.
+// sgMemberGroups is the datapath form of a Port's status.groups: group ids and the unresolved marker, ascending, at most SGMaxPerPort.
 func sgMemberGroups(ids []int32) []uint16 {
 	var out []uint16
 	for _, id := range ids {
-		if sgValidID(id) {
+		if sgValidID(id) || id == sdnv1alpha1.SecurityGroupIDUnresolved {
 			out = append(out, uint16(id))
 		}
 	}

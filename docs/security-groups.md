@@ -10,7 +10,7 @@ cluster. This is the first increment of `design.md` §7 ("Network identity &
 security groups"). The remaining §7 surface (egress, peered-group references,
 FQDN and specific-CIDR sources, the Geneve identity TLV) is v2 — the v1 shape is
 chosen so those are additive, never a reshape. What is not built yet is called
-out inline. **Label-follows membership is built** (see "Membership").
+out inline.
 
 ## Admission
 
@@ -19,7 +19,6 @@ The apiserver rejects a SecurityGroup whose:
 - `vpcRef.name`, a rule's `group` or a peer `vpc.name` is not a DNS subdomain
   name (at most 253 bytes), or whose peer `vpc.namespace` is not a DNS label
   (at most 63 bytes);
-- `podSelector` is not a valid label selector;
 - rule port is outside 0..65535 (0 means any port) or uses a protocol other
   than TCP and UDP. The agent narrows a port to 16 bits, so 65536 would
   otherwise become 0 and admit every port;
@@ -38,7 +37,7 @@ none of its rules and skips rule ports outside the range.
 
 - A **security identity** per port, derived from workload metadata, **scoped to
   its VPC** — identities never collide or leak across tenants.
-- **`SecurityGroup`** selects ports by metadata; rules reference *other
+- A port is attached to **`SecurityGroup`s** by name; rules reference *other
   groups* or CIDRs.
 - Enforcement in eBPF at both universal hooks; placement-independent.
 - Cilium compatibility is a non-goal; k8s `NetworkPolicy` stays honored on the
@@ -57,8 +56,6 @@ kind: SecurityGroup
 metadata: {name: web, namespace: team-a}
 spec:
   vpcRef: {name: vpc-a}            # local VPC, like VPCPeering
-  podSelector:                      # who is IN the group (see "membership")
-    matchLabels: {role: web}
   ingress:
     - from: {group: lb}             # another group in the same VPC
       ports: [{protocol: TCP, port: 8080}]
@@ -68,9 +65,9 @@ spec:
 
 Semantics, deliberately AWS-shaped:
 
-- **No groups touch a pod ⇒ today's behavior** (allow-all intra-VPC,
+- **A pod attached to no group ⇒ today's behavior** (allow-all intra-VPC,
   default-deny at the VPC boundary). Nothing changes for existing users.
-- **Any group selects a pod ⇒ that pod's ingress becomes default-deny**, opened
+- **A pod attached to any group ⇒ that pod's ingress becomes default-deny**, opened
   only by matching ingress rules of the groups it belongs to. Membership in
   multiple groups unions their rules.
 - Rules are **ingress-only in v1**. §7 wants egress too; ingress is where the
@@ -96,44 +93,89 @@ Semantics, deliberately AWS-shaped:
 
 ## Membership: how a pod lands in a group
 
-The CNI stamps every VPC pod's identity onto its `Port` (pod
-namespace/name/UID labels) and snapshots the pod's labels into an annotation
-(`sdn.cozystack.io/pod-labels`). The **controller** evaluates every
-`SecurityGroup.podSelector` against them, writing the resolved membership into
-`Port.status.groups` (small integers, allocated per VPC — the wire identity).
+A Port is **attached** to groups by name. A group does not select its members.
 
-**Membership follows live labels (v2, built).** The controller resolves a
-Port's pod (from the identity labels the CNI stamped) and evaluates selectors
-against the pod's **current** labels, re-running on every pod update — the same
-contract NetworkPolicy has had from day one, and the asymmetry between the two
-layers is now gone. A `kubectl label` moves a running pod between groups within
-a reconcile; no pod restart.
+- **A Port bound to a PortClaim** takes the claim's `spec.securityGroups`. It is
+  the one part of a claim's spec that can change, so a running VM is moved
+  between groups by editing its claim.
+- **A Port without a claim** takes its pod's
+  `sdn.cozystack.io/security-groups` annotation, a comma-separated list. The
+  annotation speaks for the pod's primary interface only, and is ignored when
+  that interface is bound to a claim.
+- **A secondary address** (a claim with `parentRef`) takes its parent's groups.
 
-- The **annotation snapshot is the fallback**, not the source of truth: it is
-  used only when the Port's pod is not (yet, or no longer) present. That keeps
-  a persistent VM Port's membership stable across the window where the Port
-  outlives its launcher pod (live migration) instead of flapping to "no groups"
-  — and it keeps the CRD-mode install working when the controller cannot see
-  pods.
-- The CNI **refreshes both the identity labels and the snapshot when it
-  re-binds a claimed Port** to a new pod, so a migrated VM's
-  membership follows its *current* pod rather than the first one that ever
-  claimed the Port.
-- Enforcement is still destination-side and placement-independent; only the
-  *input* to membership changed. A pod losing its group loses admission on its
-  next new flow (established TCP is not torn down — the SYN-gate has no
-  conntrack to revoke; the same is true of NetworkPolicy).
+```yaml
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: vm-1, namespace: team-a}
+spec:
+  vpcRef: {name: vpc-a}
+  securityGroups: [web, monitored]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: worker
+  namespace: team-a
+  annotations:
+    sdn.cozystack.io/vpc: vpc-a
+    sdn.cozystack.io/security-groups: web,monitored
+```
+
+The names are SecurityGroups of the Port's VPC, in the VPC's namespace. The
+controller resolves them to ids in `Port.status.groups` and re-resolves when
+the claim, the pod's annotation or a group of the VPC changes; a change takes
+effect on the next new flow.
+
+**A Port is attached to at most 16 groups** (`MaxSecurityGroupsPerPort`), and
+the limit is refused where the list is written:
+
+- the apiserver rejects a PortClaim that names more than 16 groups, a name
+  twice, or a name that cannot be a SecurityGroup's;
+- the CNI refuses to attach a pod whose annotation does, so the pod does not
+  start unfiltered.
+
+**A name that resolves to nothing closes the Port.** A Port attached to no group
+is not filtered, so a misspelt name must not leave the Port with no groups. For
+each name with no SecurityGroup in the VPC, or one that has no id yet, the
+Port's `status.groups` carries the id 65535, which no group can hold and no rule
+admits: the Port is default-deny, and stays reachable only through the groups
+that did resolve. The Port's `GroupsResolved` condition is `False`
+(`GroupNotFound`) and names the missing groups. The same holds for a pod whose
+annotation is edited into an invalid list while it runs (`InvalidAnnotation`):
+the Port is closed until the annotation is valid again.
+
+**Who may attach.** Whoever writes the claim or the pod chooses its groups, as
+they choose its VPC. A namespace admitted to a VPC by a `VPCBinding` can
+therefore put its Ports into any group of that VPC. This is no wider than
+before: with selectors the same namespace chose its pods' labels.
+
+### Why not a selector
+
+Until 2026-12 a group selected its members with a `podSelector`. Two things
+made that unworkable:
+
+- **The limit is the Port's, and nobody wrote to the Port.** Each group was
+  valid on its own; the seventeenth match on a Port came from an unrelated
+  object or a relabelled pod. No write could be refused, so the overflow could
+  only be a condition on an object the user had not touched.
+- **One pod, several interfaces.** A pod's labels selected every interface it
+  had in a group's VPC, so two interfaces of one VM in one VPC's groups could
+  not be told apart, and an interface in a newly attached VPC was unfiltered
+  until some group there happened to select the pod.
+
+RouteTables made the same choice for the same reason
+([vpc-egress.md](vpc-egress.md) §2.4).
+
+## Group ids
+
 - The **numeric group id** is allocated by the controller per VPC, from 1 to
-  65535, in `SecurityGroup.status.id`, assigned like VNIs (live-read allocator
+  65534, in `SecurityGroup.status.id`, assigned like VNIs (live-read allocator
   with deterministic duplicate repair). ids are per-VPC, since the datapath
   keys them by net, so distinct VPCs reuse the low ids freely.
-- **A Port is in at most 16 groups** (`MaxSecurityGroupsPerPort`). The limit is
-  per Port, not per VPC: the datapath holds a Port's membership as a list of
-  group ids, and a verdict walks the destination's list against the source's.
-  When more groups select a Port, the controller enforces the 16 with the
-  lowest ids and sets the Port's `GroupsEnforced` condition to `False`
-  (`TooManyGroups`). Rules only admit, so the groups left out close the Port
-  further, never open it.
+- The limit of 16 groups is per Port, not per VPC: the datapath holds a Port's
+  membership as a list of group ids, and a verdict walks the destination's list
+  against the source's.
 
 ## Datapath (as built)
 
@@ -248,16 +290,13 @@ shadow, because the group is in the key. That retires the compiler-side union
   storage + CRD (both modes). Port gains a `/status` subresource for
   `status.groups`.
 - **`SecurityGroupReconciler`**: per-VPC id allocation (live-read, ids
-  1..65535, deterministic duplicate repair) → `status.id`/`phase`.
-- **`PortMembershipReconciler`**: evaluates every SecurityGroup's `podSelector`
-  in the Port's VPC against the Port's pod's **live labels** (falling back to
-  the `sdn.cozystack.io/pod-labels` snapshot when the pod is absent) →
-  `Port.status.groups`, capped at 16 with the `GroupsEnforced` condition.
-  Re-runs when a Port is created, when any SecurityGroup
-  in its VPC changes, and **when the pod's labels change** (a Pod watch mapped
-  to Ports through the stamped `pod-namespace`/`pod-name` labels). The agent
-  needs no change: any `status.groups` edit is a Port update, which its existing
-  resync already folds into `sg_members`.
+  1..65534, deterministic duplicate repair) → `status.id`/`phase`.
+- **`PortMembershipReconciler`**: resolves the names a Port is attached to (its
+  PortClaim's `spec.securityGroups`, else its pod's annotation, else the copy
+  of that annotation the CNI left on the Port) → `Port.status.groups` and the
+  `GroupsResolved` condition. Re-runs when the Port, a SecurityGroup of its VPC,
+  its pod or a PortClaim of its namespace changes. The agent folds any
+  `status.groups` edit into `sg_members` on its next resync.
 - The **agent** compiles SecurityGroups directly into `sg_rules` (it does not
   read a controller-compiled form).
 - **AuthZ**: the VPC owner manages groups — the object is namespaced in the VPC
@@ -267,8 +306,9 @@ shadow, because the group is in the key. That retires the compiler-side union
 ## Validated on the dev cluster (2026-07-06)
 
 Two groups in `vpc-a` (`client`, `web`; `web` admits `client` on TCP 80). With
-labeled pods `sgcli` (role=client), `sgweb` (role=web), `sgnone` (unlabeled):
-ids allocated 1/2, membership resolved from the stamped labels, and enforcement
+pods `sgcli` (in `client`), `sgweb` (in `web`) and `sgnone` (in neither),
+membership then being by label:
+ids allocated 1/2, membership resolved, and enforcement
 matched intent on all four cases — `sgcli→sgweb:80` open, `sgcli→sgweb:81`
 dropped, `sgnone→sgweb:80` dropped (ungrouped source, default-deny),
 `sgweb→sgcli:*` dropped (`client` has no ingress). Baseline (no groups) was
@@ -279,7 +319,8 @@ allow-all. `cozyplane_sg_drops_total` incremented per drop.
 1. **Ingress-only v1** — accepted; `egress` is additive.
 2. **Peered-VPC** — v1 **drops** peered traffic once the destination is grouped
    (AWS-shaped default-deny). Peer-group *rules* are v2 (need the identity TLV).
-3. **Claim-time membership** — accepted; label-change-follows is v2.
+3. **Membership** — by `podSelector` at first; by attachment since 2026-12
+   (see "Why not a selector").
 4. **AuthZ** — owner-namespace-implies-policy-authority; no `policy` verb.
 5. **Naming** — `SecurityGroup` (AWS familiarity).
 
@@ -403,7 +444,7 @@ working alongside.
 pod can be exposed to (or restricted from) external / cluster-external clients.
 
 **Semantics (decided 2026-07-06): AWS-strict default-deny.** Grouping closes a
-pod's north-south ingress just as it closes east-west — once *any* group selects
+pod's north-south ingress just as it closes east-west — once it is attached to *any* group
 it, north-south is default-deny, opened only by matching `from: {cidr}` rules.
 So a grouped pod that should stay world-reachable adds `from: {cidr: 0.0.0.0/0}`.
 Ungrouped pods are unaffected (today's open behavior).
@@ -624,19 +665,6 @@ Scope and exemptions:
   the hook's other `local_of`/`sg_members` keys already use), and the drop is
   counted inline against `sg_drops[srcnet]` — the existing per-VPC counter,
   since a spoof is a security-group drop. A dedicated metric can split later.
-
-## Secondary interfaces: selection by pod labels no longer fits
-
-Selecting a group's members by pod labels assumed one interface per pod. A pod
-with [secondary interfaces](secondary-interfaces.md) has one Port per VPC, each
-evaluated by the groups of its own VPC against the same pod labels, so two
-interfaces of one VM cannot be told apart by anything but their VPC, and a VPC
-a VM is newly attached to admits everything to it until a group there selects
-the VM.
-
-**SecurityGroups will have to change**: groups attached to Ports (and
-PortClaims) instead of selected by labels, in `v1alpha2` of the affected kinds.
-Not started.
 
 ## v2 backlog (remaining)
 

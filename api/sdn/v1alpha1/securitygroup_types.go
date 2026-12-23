@@ -21,10 +21,13 @@ import (
 )
 
 // MaxSecurityGroupsPerVPC is the highest SecurityGroup id in a VPC; ids run from 1.
-const MaxSecurityGroupsPerVPC = 65535
+const MaxSecurityGroupsPerVPC = 65534
 
-// MaxSecurityGroupsPerPort is how many SecurityGroups the datapath enforces on one Port.
+// MaxSecurityGroupsPerPort is how many SecurityGroups a Port can be attached to.
 const MaxSecurityGroupsPerPort = 16
+
+// SecurityGroupIDUnresolved stands in Port.status.groups for a group the Port names that has no id; no rule admits it.
+const SecurityGroupIDUnresolved = 65535
 
 // SecurityGroupPhase is the lifecycle phase of a SecurityGroup.
 // +kubebuilder:validation:Enum=Pending;Ready
@@ -47,27 +50,18 @@ const (
 	SecurityGroupConditionIDAllocated = "IDAllocated"
 )
 
-// SecurityGroupSpec declares a group: which pods are members, which sources may reach them and where they may send.
+// SecurityGroupSpec declares which sources may reach the Ports attached to the group and where they may send.
 type SecurityGroupSpec struct {
 	// VPCRef is the local VPC — it lives in the same namespace as this object,
 	// like VPCPeering. A group belongs to exactly one VPC.
 	VPCRef LocalVPCRef `json:"vpcRef"`
 
-	// PodSelector selects the member pods by their labels. An empty selector
-	// selects every pod in the VPC.
-	PodSelector metav1.LabelSelector `json:"podSelector"`
-
-	// Ingress is the list of allowed inbound sources. When *any* group selects a
-	// pod, that pod's ingress becomes default-deny and is opened only by the
-	// union of the ingress rules of the groups it belongs to.
+	// Ingress admits inbound traffic; a Port attached to any group receives only what its groups' ingress rules admit.
 	// +optional
 	// +listType=atomic
 	Ingress []SecurityGroupRule `json:"ingress,omitempty"`
 
-	// Egress is the list of allowed destinations. When any group selects a pod,
-	// its egress is default-deny, opened only by the union of the egress rules
-	// of the groups it belongs to. A flow between two pods is delivered only
-	// when both the destination's ingress and the source's egress admit it.
+	// Egress admits outbound traffic; a Port attached to any group sends only what its groups' egress rules admit.
 	// +optional
 	// +listType=atomic
 	Egress []SecurityGroupEgressRule `json:"egress,omitempty"`
@@ -156,7 +150,7 @@ type SecurityGroupStatus struct {
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
-// SecurityGroup is a VPC's network policy: it selects member pods by label and admits traffic by group or by CIDR.
+// SecurityGroup is a set of rules that admit traffic by group or by CIDR; a Port is attached to it by its PortClaim or its pod's annotation.
 type SecurityGroup struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

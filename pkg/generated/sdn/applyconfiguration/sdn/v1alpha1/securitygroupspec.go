@@ -18,29 +18,17 @@ limitations under the License.
 
 package v1alpha1
 
-import (
-	v1 "k8s.io/client-go/applyconfigurations/meta/v1"
-)
-
 // SecurityGroupSpecApplyConfiguration represents a declarative configuration of the SecurityGroupSpec type for use
 // with apply.
 //
-// SecurityGroupSpec declares a group: which pods are members, which sources may reach them and where they may send.
+// SecurityGroupSpec declares which sources may reach the Ports attached to the group and where they may send.
 type SecurityGroupSpecApplyConfiguration struct {
 	// VPCRef is the local VPC — it lives in the same namespace as this object,
 	// like VPCPeering. A group belongs to exactly one VPC.
 	VPCRef *LocalVPCRefApplyConfiguration `json:"vpcRef,omitempty"`
-	// PodSelector selects the member pods by their labels. An empty selector
-	// selects every pod in the VPC.
-	PodSelector *v1.LabelSelectorApplyConfiguration `json:"podSelector,omitempty"`
-	// Ingress is the list of allowed inbound sources. When *any* group selects a
-	// pod, that pod's ingress becomes default-deny and is opened only by the
-	// union of the ingress rules of the groups it belongs to.
+	// Ingress admits inbound traffic; a Port attached to any group receives only what its groups' ingress rules admit.
 	Ingress []SecurityGroupRuleApplyConfiguration `json:"ingress,omitempty"`
-	// Egress is the list of allowed destinations. When any group selects a pod,
-	// its egress is default-deny, opened only by the union of the egress rules
-	// of the groups it belongs to. A flow between two pods is delivered only
-	// when both the destination's ingress and the source's egress admit it.
+	// Egress admits outbound traffic; a Port attached to any group sends only what its groups' egress rules admit.
 	Egress []SecurityGroupEgressRuleApplyConfiguration `json:"egress,omitempty"`
 }
 
@@ -55,14 +43,6 @@ func SecurityGroupSpec() *SecurityGroupSpecApplyConfiguration {
 // If called multiple times, the VPCRef field is set to the value of the last call.
 func (b *SecurityGroupSpecApplyConfiguration) WithVPCRef(value *LocalVPCRefApplyConfiguration) *SecurityGroupSpecApplyConfiguration {
 	b.VPCRef = value
-	return b
-}
-
-// WithPodSelector sets the PodSelector field in the declarative configuration to the given value
-// and returns the receiver, so that objects can be built by chaining "With" function invocations.
-// If called multiple times, the PodSelector field is set to the value of the last call.
-func (b *SecurityGroupSpecApplyConfiguration) WithPodSelector(value *v1.LabelSelectorApplyConfiguration) *SecurityGroupSpecApplyConfiguration {
-	b.PodSelector = value
 	return b
 }
 

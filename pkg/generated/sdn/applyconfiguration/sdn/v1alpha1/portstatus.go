@@ -27,8 +27,7 @@ import (
 //
 // PortStatus is the controller-observed state of a Port.
 type PortStatusApplyConfiguration struct {
-	// Groups is the ids of the SecurityGroups enforced on this Port, at most
-	// MaxSecurityGroupsPerPort. Empty means the Port is not filtered.
+	// Groups is the ids of the SecurityGroups the Port is attached to; empty means the Port is not filtered.
 	Groups []int32 `json:"groups,omitempty"`
 	// Conditions represent the latest available observations.
 	Conditions []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`

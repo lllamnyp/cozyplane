@@ -57,6 +57,7 @@ import (
 	"github.com/lllamnyp/cozyplane/api/sdn"
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 	"github.com/lllamnyp/cozyplane/datapath"
+	"github.com/lllamnyp/cozyplane/internal/sdnref"
 	localclientset "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/clientset/versioned"
 	sdnclientset "github.com/lllamnyp/cozyplane/pkg/generated/sdn/clientset/versioned"
 )
@@ -217,7 +218,7 @@ func cmdAdd(args *skel.CmdArgs) error {
 	}
 
 	// The pod's annotations choose its networks; an unreadable pod fails ADD rather than landing on the default network.
-	vpcAnno, gwAnno, claimName, podLabels, routeTable := "", "", "", "", ""
+	vpcAnno, gwAnno, claimName, podGroups, routeTable := "", "", "", "", ""
 	var selections []networkSelection
 	secondaryClaims := ""
 	if podNS != "" && podName != "" {
@@ -238,12 +239,10 @@ func cmdAdd(args *skel.CmdArgs) error {
 		if selections, err = parseNetworkSelections(pod.Annotations[networksAnnotation], podNS); err != nil {
 			return fmt.Errorf("pod %s/%s: %s: %w", podNS, podName, networksAnnotation, err)
 		}
-		// Snapshot the pod's labels for SecurityGroup membership: the
-		// controller resolves Port.status.groups from this claim-time copy.
-		if len(pod.Labels) > 0 {
-			if b, e := json.Marshal(pod.Labels); e == nil {
-				podLabels = string(b)
-			}
+		// A pod whose SecurityGroups cannot be read is refused, not attached unfiltered.
+		podGroups = pod.Annotations[sdnv1alpha1.AnnotationSecurityGroups]
+		if _, err := sdnref.ParseSecurityGroups(podGroups); err != nil {
+			return fmt.Errorf("pod %s/%s: %s: %w", podNS, podName, sdnv1alpha1.AnnotationSecurityGroups, err)
 		}
 	}
 
@@ -289,7 +288,7 @@ func cmdAdd(args *skel.CmdArgs) error {
 
 	var result *current.Result
 	if vpcName != "" {
-		result, err = addVPC(ctx, args, conf, vpcNS, vpcName, podNS, podName, podUID, claim, podLabels, routeTable)
+		result, err = addVPC(ctx, args, conf, vpcNS, vpcName, podNS, podName, podUID, claim, podGroups, routeTable)
 	} else {
 		result, err = addDefault(ctx, args, conf, claim)
 		if err == nil && gwAnno != "" {
@@ -302,12 +301,12 @@ func cmdAdd(args *skel.CmdArgs) error {
 		return err
 	}
 	if len(secondaries) > 0 {
-		if err := addSecondaries(ctx, args, conf, secondaries, podNS, podName, podUID, podLabels, result); err != nil {
+		if err := addSecondaries(ctx, args, conf, secondaries, podNS, podName, podUID, podGroups, result); err != nil {
 			return err
 		}
 	}
 	if len(secondaryAddrs) > 0 {
-		if err := addSecondaryAddrs(ctx, args, secondaryAddrs, podNS, podName, podUID, podLabels); err != nil {
+		if err := addSecondaryAddrs(ctx, args, secondaryAddrs, podNS, podName, podUID, podGroups); err != nil {
 			return err
 		}
 	}
@@ -468,7 +467,7 @@ func hostIPNet(ip net.IP) *net.IPNet {
 // addVPC attaches the pod to a VPC using the dual-address bridge: the pod's
 // interface gets the VPC (tenant) IP, while status.podIP is a unique fabric IP
 // from the node pod CIDR that the bridge DNATs to the VPC IP.
-func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcName, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim, podLabels, routeTable string) (_ *current.Result, err error) {
+func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcName, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim, podGroups, routeTable string) (_ *current.Result, err error) {
 	client, err := sdnClient()
 	if err != nil {
 		return nil, fmt.Errorf("sdn client: %w", err)
@@ -540,7 +539,7 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 	fabricIP := fabricIPs[0]
 
 	// bound: the Port pre-existed, so never delete it on our error.
-	vpcIP, pinnedMAC, port, bound, err := attachPort(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, claim, podLabels, routeTable)
+	vpcIP, pinnedMAC, port, bound, err := attachPort(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, claim, podGroups, routeTable)
 	if err != nil {
 		return nil, err
 	}
@@ -774,14 +773,14 @@ func requireVPCBinding(ctx context.Context, client sdnclientset.Interface, podNS
 }
 
 // rebindPodIdentity points a claimed Port at the pod binding it now, and at node/nodeIP when set.
-func rebindPodIdentity(ctx context.Context, client sdnclientset.Interface, p *sdnv1alpha1.Port, podNS, podName, podUID, iface, podLabels, routeTable, node, nodeIP string) error {
+func rebindPodIdentity(ctx context.Context, client sdnclientset.Interface, p *sdnv1alpha1.Port, podNS, podName, podUID, iface, podGroups, routeTable, node, nodeIP string) error {
 	if p.Labels[sdnv1alpha1.LabelPodNamespace] == podNS &&
 		p.Labels[sdnv1alpha1.LabelPodName] == podName &&
 		p.Labels[sdnv1alpha1.LabelPodUID] == podUID &&
 		p.Labels[sdnv1alpha1.LabelPodInterface] == iface &&
 		p.Spec.RouteTable == routeTable &&
 		(node == "" || (p.Spec.Node == node && p.Spec.NodeIP == nodeIP)) &&
-		(podLabels == "" || p.Annotations[sdnv1alpha1.AnnotationPodLabels] == podLabels) {
+		(podGroups == "" || p.Annotations[sdnv1alpha1.AnnotationSecurityGroups] == podGroups) {
 		return nil
 	}
 	spec := map[string]any{
@@ -806,9 +805,9 @@ func rebindPodIdentity(ctx context.Context, client sdnclientset.Interface, p *sd
 		"metadata": map[string]any{"labels": labels},
 		"spec":     spec,
 	}
-	if podLabels != "" {
+	if podGroups != "" {
 		patch["metadata"].(map[string]any)["annotations"] = map[string]string{
-			sdnv1alpha1.AnnotationPodLabels: podLabels,
+			sdnv1alpha1.AnnotationSecurityGroups: podGroups,
 		}
 	}
 	raw, err := json.Marshal(patch)
@@ -825,12 +824,12 @@ func rebindPodIdentity(ctx context.Context, client sdnclientset.Interface, p *sd
 }
 
 // attachPort returns a pod's VPC IP, pinned MAC (nil without a PortClaim), Port, and whether the Port pre-existed.
-func attachPort(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim, podLabels, routeTable string) (net.IP, net.HardwareAddr, *sdnv1alpha1.Port, bool, error) {
-	return attachPortOn(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, "", claim, podLabels, routeTable)
+func attachPort(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim, podGroups, routeTable string) (net.IP, net.HardwareAddr, *sdnv1alpha1.Port, bool, error) {
+	return attachPortOn(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, "", claim, podGroups, routeTable)
 }
 
 // attachPortOn is attachPort for the pod interface iface; empty means the primary interface.
-func attachPortOn(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID, iface string, claim *sdnv1alpha1.PortClaim, podLabels, routeTable string) (net.IP, net.HardwareAddr, *sdnv1alpha1.Port, bool, error) {
+func attachPortOn(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID, iface string, claim *sdnv1alpha1.PortClaim, podGroups, routeTable string) (net.IP, net.HardwareAddr, *sdnv1alpha1.Port, bool, error) {
 	_, ipnet, err := net.ParseCIDR(vpc.Spec.CIDRs[0])
 	if err != nil {
 		return nil, nil, nil, false, fmt.Errorf("parse vpc CIDR: %w", err)
@@ -842,7 +841,7 @@ func attachPortOn(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1
 			return nil, nil, nil, false, err
 		}
 		if p != nil {
-			ip, mac, err := bindClaimedPort(ctx, client, p, vpc, vpcNS, state, podNS, podName, podUID, iface, podLabels, routeTable)
+			ip, mac, err := bindClaimedPort(ctx, client, p, vpc, vpcNS, state, podNS, podName, podUID, iface, podGroups, routeTable)
 			return ip, mac, p, err == nil, err
 		}
 	}
@@ -928,8 +927,8 @@ func attachPortOn(ctx context.Context, client sdnclientset.Interface, vpc *sdnv1
 			spec.MAC = mac.String()
 		}
 		var annotations map[string]string
-		if podLabels != "" {
-			annotations = map[string]string{sdnv1alpha1.AnnotationPodLabels: podLabels}
+		if podGroups != "" {
+			annotations = map[string]string{sdnv1alpha1.AnnotationSecurityGroups: podGroups}
 		}
 		port := &sdnv1alpha1.Port{
 			ObjectMeta: metav1.ObjectMeta{
@@ -989,7 +988,7 @@ func claimedPort(ctx context.Context, client sdnclientset.Interface, claim *sdnv
 }
 
 // bindClaimedPort binds the pod to its claim's Port, taking it over when no other live pod holds it.
-func bindClaimedPort(ctx context.Context, client sdnclientset.Interface, p *sdnv1alpha1.Port, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID, iface, podLabels, routeTable string) (net.IP, net.HardwareAddr, error) {
+func bindClaimedPort(ctx context.Context, client sdnclientset.Interface, p *sdnv1alpha1.Port, vpc *sdnv1alpha1.VPC, vpcNS string, state *datapath.AgentState, podNS, podName, podUID, iface, podGroups, routeTable string) (net.IP, net.HardwareAddr, error) {
 	if p.Spec.VPCRef.Namespace != vpcNS || p.Spec.VPCRef.Name != vpc.Name {
 		return nil, nil, fmt.Errorf("Port %s of the pod's PortClaim is in VPC %s/%s, not %s/%s",
 			p.Name, p.Spec.VPCRef.Namespace, p.Spec.VPCRef.Name, vpcNS, vpc.Name)
@@ -1007,7 +1006,7 @@ func bindClaimedPort(ctx context.Context, client sdnclientset.Interface, p *sdnv
 	if p.Spec.Node == "" || !holderLive(ctx, p, podUID) {
 		node, nodeIP = state.NodeName, state.NodeIP
 	}
-	if err := rebindPodIdentity(ctx, client, p, podNS, podName, podUID, iface, podLabels, routeTable, node, nodeIP); err != nil {
+	if err := rebindPodIdentity(ctx, client, p, podNS, podName, podUID, iface, podGroups, routeTable, node, nodeIP); err != nil {
 		if node != "" {
 			return nil, nil, fmt.Errorf("take over claimed port %s: %w", p.Name, err)
 		}

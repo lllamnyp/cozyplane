@@ -24,7 +24,6 @@ import (
 	"github.com/lllamnyp/cozyplane/api/sdn"
 	"github.com/lllamnyp/cozyplane/internal/sdnref"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -106,9 +105,6 @@ func validateSecurityGroup(sg *sdn.SecurityGroup, unchanged bool) field.ErrorLis
 		errs = append(errs, field.Required(specPath.Child("vpcRef", "name"), "the local VPC name is required"))
 	} else if !unchanged {
 		errs = append(errs, sdnref.ValidateObjectName(sg.Spec.VPCRef.Name, specPath.Child("vpcRef", "name"))...)
-	}
-	if _, err := metav1.LabelSelectorAsSelector(&sg.Spec.PodSelector); err != nil {
-		errs = append(errs, field.Invalid(specPath.Child("podSelector"), sg.Spec.PodSelector, "not a valid label selector"))
 	}
 	for i, r := range sg.Spec.Ingress {
 		p := specPath.Child("ingress").Index(i)

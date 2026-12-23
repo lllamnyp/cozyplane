@@ -81,10 +81,8 @@ type PortSpec struct {
 
 // PortStatus is the controller-observed state of a Port.
 type PortStatus struct {
-	// Groups is the ids of the SecurityGroups enforced on this Port, at most
-	// MaxSecurityGroupsPerPort. Empty means the Port is not filtered.
+	// Groups is the ids of the SecurityGroups the Port is attached to; empty means the Port is not filtered.
 	// +optional
-	// +listType=atomic
 	Groups []int32 `json:"groups,omitempty"`
 
 	// Conditions represent the latest available observations.
@@ -94,8 +92,8 @@ type PortStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// PortConditionGroupsEnforced is False when more SecurityGroups select the Port than MaxSecurityGroupsPerPort.
-const PortConditionGroupsEnforced = "GroupsEnforced"
+// PortConditionGroupsResolved is False while a SecurityGroup the Port names has no id, or its pod's annotation is invalid.
+const PortConditionGroupsResolved = "GroupsResolved"
 
 // +genclient
 // +genclient:nonNamespaced

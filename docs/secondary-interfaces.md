@@ -192,20 +192,19 @@ only. The pod's other interfaces, and its fabric IP, keep working.
 
 ## SecurityGroups
 
-A SecurityGroup selects pods by label, per VPC. That model assumed one
-interface per pod. With secondary interfaces a pod's labels select **every**
-interface it has in a group's VPC, and there is no way to put two interfaces of
-one VM into different groups by anything but their VPC.
+A Port is attached to SecurityGroups by name
+([security-groups.md](security-groups.md) § "Membership"). A secondary
+interface is always pinned by a PortClaim, so its groups are that claim's
+`spec.securityGroups`: two interfaces of one VM are in different groups by
+naming different groups on their claims. The pod's
+`sdn.cozystack.io/security-groups` annotation speaks for the primary interface
+only.
 
-**SecurityGroups will have to change.** The direction is groups attached to
-Ports (and PortClaims), not selected by pod labels, with `v1alpha2` of the
-affected kinds. This change does not start that work. What it does:
+A secondary address (a claim with `parentRef`) takes the groups of its
+interface's claim and cannot name its own.
 
-- Each secondary Port carries the pod's label snapshot, so the groups of its VPC
-  evaluate it as they evaluate a primary Port.
-- A VPC a VM is newly attached to has no group selecting the VM until one is
-  written there. Until then the interface is **allow-all within that VPC**, as
-  any ungrouped Port is.
+An interface whose claim names no groups is **allow-all within that VPC**, as
+any ungrouped Port is.
 
 ## Limits
 

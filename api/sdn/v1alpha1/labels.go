@@ -60,12 +60,8 @@ const (
 	// LabelPodUID is the attached pod's UID (stable across name reuse).
 	LabelPodUID = "sdn.cozystack.io/pod-uid"
 
-	// AnnotationPodLabels carries a copy of the attached pod's labels, stamped
-	// by the CNI plugin at ADD time. The controller evaluates every
-	// SecurityGroup.podSelector against it to resolve the Port's group
-	// membership (Port.status.groups) — membership is claim-time, so the copy
-	// need not track later pod-label edits in v1. JSON-encoded map[string]string.
-	AnnotationPodLabels = "sdn.cozystack.io/pod-labels"
+	// AnnotationSecurityGroups on a pod lists, comma-separated, the SecurityGroups its Port is attached to; a Port bound to a PortClaim takes the claim's instead. The CNI plugin copies it to the Port.
+	AnnotationSecurityGroups = "sdn.cozystack.io/security-groups"
 
 	// AnnotationPortClaim on a pod names the PortClaim, in the pod's namespace, whose Port the pod binds; set by the pod's author.
 	AnnotationPortClaim = "sdn.cozystack.io/port-claim"

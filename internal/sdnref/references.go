@@ -18,8 +18,13 @@ limitations under the License.
 package sdnref
 
 import (
+	"fmt"
+	"strings"
+
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+
+	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 )
 
 // ObjectName reports whether name can name an object.
@@ -55,4 +60,43 @@ func validateName(name string, path *field.Path, maxLen int, check func(string) 
 		errs = append(errs, field.Invalid(path, name, msg))
 	}
 	return errs
+}
+
+// MaxSecurityGroupsPerPort is how many SecurityGroups a Port can be attached to.
+const MaxSecurityGroupsPerPort = sdnv1alpha1.MaxSecurityGroupsPerPort
+
+// ValidateSecurityGroups returns what keeps names at path from being a Port's SecurityGroups.
+func ValidateSecurityGroups(names []string, path *field.Path) field.ErrorList {
+	var errs field.ErrorList
+	if len(names) > MaxSecurityGroupsPerPort {
+		errs = append(errs, field.TooMany(path, len(names), MaxSecurityGroupsPerPort))
+	}
+	seen := map[string]bool{}
+	for i, name := range names {
+		errs = append(errs, ValidateObjectName(name, path.Index(i))...)
+		if seen[name] {
+			errs = append(errs, field.Duplicate(path.Index(i), name))
+		}
+		seen[name] = true
+	}
+	return errs
+}
+
+// ParseSecurityGroups reads the comma-separated SecurityGroup names of a pod's annotation.
+func ParseSecurityGroups(value string) ([]string, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(value, ",")
+	if len(parts) > MaxSecurityGroupsPerPort {
+		return nil, fmt.Errorf("names %d SecurityGroups, at most %d", len(parts), MaxSecurityGroupsPerPort)
+	}
+	names := make([]string, 0, len(parts))
+	for _, part := range parts {
+		names = append(names, strings.TrimSpace(part))
+	}
+	if errs := ValidateSecurityGroups(names, nil); len(errs) != 0 {
+		return nil, fmt.Errorf("%s", errs[0].ErrorBody())
+	}
+	return names, nil
 }

@@ -35,6 +35,7 @@ import (
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
+	"github.com/lllamnyp/cozyplane/internal/sdnref"
 )
 
 // GetAttrs returns labels.Set, fields.Set, and error in case the given runtime.Object is not a PortClaim.
@@ -129,7 +130,14 @@ func validateSpec(spec *sdn.PortClaimSpec) field.ErrorList {
 		if spec.MAC != "" {
 			errs = append(errs, field.Forbidden(p.Child("mac"), "a secondary address uses its interface's MAC"))
 		}
+		if len(spec.SecurityGroups) != 0 {
+			errs = append(errs, field.Forbidden(p.Child("securityGroups"), "a secondary address takes its parent's SecurityGroups"))
+		}
 	}
+	if spec.VPCRef == nil && len(spec.SecurityGroups) != 0 {
+		errs = append(errs, field.Forbidden(p.Child("securityGroups"), "SecurityGroups belong to a VPC"))
+	}
+	errs = append(errs, sdnref.ValidateSecurityGroups(spec.SecurityGroups, p.Child("securityGroups"))...)
 	if spec.MAC != "" {
 		if msg := ValidateMAC(spec.MAC); msg != "" {
 			errs = append(errs, field.Invalid(p.Child("mac"), spec.MAC, msg))
@@ -177,14 +185,16 @@ func (portClaimStrategy) AllowUnconditionalUpdate() bool {
 func (portClaimStrategy) Canonicalize(obj runtime.Object) {
 }
 
-// ValidateUpdate keeps the spec immutable.
+// ValidateUpdate keeps the spec immutable but for its SecurityGroups.
 func (portClaimStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
 	newPC := obj.(*sdn.PortClaim)
 	oldPC := old.(*sdn.PortClaim)
-	if !apiequality.Semantic.DeepEqual(newPC.Spec, oldPC.Spec) {
-		return field.ErrorList{field.Forbidden(field.NewPath("spec"), "immutable")}
+	pinned := newPC.Spec
+	pinned.SecurityGroups = oldPC.Spec.SecurityGroups
+	if !apiequality.Semantic.DeepEqual(pinned, oldPC.Spec) {
+		return field.ErrorList{field.Forbidden(field.NewPath("spec"), "immutable but for securityGroups")}
 	}
-	return nil
+	return validateSpec(&newPC.Spec)
 }
 
 // WarningsOnUpdate returns warnings for the given update.

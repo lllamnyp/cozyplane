@@ -126,7 +126,7 @@ func TestSGPortsOutOfRange(t *testing.T) {
 }
 
 func TestSGMemberGroups(t *testing.T) {
-	if got := sgMemberGroups([]int32{300, 0, 5, 70000, 5, -1}); !slices.Equal(got, []uint16{5, 300}) {
+	if got := sgMemberGroups([]int32{300, 0, 5, 70000, 5, -1, 65535}); !slices.Equal(got, []uint16{5, 300, 65535}) {
 		t.Errorf("got %v", got)
 	}
 	var many []int32

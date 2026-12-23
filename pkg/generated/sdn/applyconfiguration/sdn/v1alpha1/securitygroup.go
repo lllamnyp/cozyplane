@@ -27,7 +27,7 @@ import (
 // SecurityGroupApplyConfiguration represents a declarative configuration of the SecurityGroup type for use
 // with apply.
 //
-// SecurityGroup is a VPC's network policy: it selects member pods by label and admits traffic by group or by CIDR.
+// SecurityGroup is a set of rules that admit traffic by group or by CIDR; a Port is attached to it by its PortClaim or its pod's annotation.
 type SecurityGroupApplyConfiguration struct {
 	v1.TypeMetaApplyConfiguration    `json:",inline"`
 	*v1.ObjectMetaApplyConfiguration `json:"metadata,omitempty"`

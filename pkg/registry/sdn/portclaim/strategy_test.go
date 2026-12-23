@@ -18,11 +18,13 @@ package portclaim
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
 	"github.com/lllamnyp/cozyplane/api/sdn/install"
@@ -198,5 +200,57 @@ func TestValidateSecondaryAddress(t *testing.T) {
 		if errs := newStrategyForTest(t).Validate(t.Context(), c.pc); (len(errs) == 0) != c.ok {
 			t.Errorf("%s: errors %v, want valid=%v", name, errs, c.ok)
 		}
+	}
+}
+
+func TestSecurityGroupsOnAClaim(t *testing.T) {
+	vpc := &sdn.VPCRef{Namespace: "team-a", Name: "vpc-a"}
+	var many []string
+	for i := range 17 {
+		many = append(many, fmt.Sprintf("g%d", i))
+	}
+	for _, test := range []struct {
+		name  string
+		spec  sdn.PortClaimSpec
+		field string
+	}{
+		{"a list", sdn.PortClaimSpec{VPCRef: vpc, SecurityGroups: []string{"web", "db"}}, ""},
+		{"sixteen", sdn.PortClaimSpec{VPCRef: vpc, SecurityGroups: many[:16]}, ""},
+		{"seventeen", sdn.PortClaimSpec{VPCRef: vpc, SecurityGroups: many}, "spec.securityGroups"},
+		{"a duplicate", sdn.PortClaimSpec{VPCRef: vpc, SecurityGroups: []string{"web", "web"}}, "spec.securityGroups[1]"},
+		{"a bad name", sdn.PortClaimSpec{VPCRef: vpc, SecurityGroups: []string{"web", "Bad/Name"}}, "spec.securityGroups[1]"},
+		{"the default network", sdn.PortClaimSpec{SecurityGroups: []string{"web"}}, "spec.securityGroups"},
+		{"a secondary address", sdn.PortClaimSpec{VPCRef: vpc, ParentRef: &sdn.LocalPortClaimRef{Name: "vm"}, SecurityGroups: []string{"web"}}, "spec.securityGroups"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			errs := NewStrategy(nil).Validate(context.Background(), &sdn.PortClaim{Spec: test.spec})
+			if test.field == "" && len(errs) != 0 {
+				t.Fatalf("rejected: %v", errs)
+			}
+			if test.field != "" && (len(errs) != 1 || errs[0].Field != test.field) {
+				t.Fatalf("errors %v, want one on %s", errs, test.field)
+			}
+		})
+	}
+}
+
+// A claim's SecurityGroups are the one part of its spec that can change.
+func TestSecurityGroupsAreMutable(t *testing.T) {
+	old := &sdn.PortClaim{Spec: sdn.PortClaimSpec{VPCRef: &sdn.VPCRef{Namespace: "team-a", Name: "vpc-a"}, SecurityGroups: []string{"web"}}}
+	strategy := NewStrategy(nil)
+
+	next := old.DeepCopy()
+	next.Spec.SecurityGroups = []string{"db", "web"}
+	if errs := strategy.ValidateUpdate(context.Background(), next, old); len(errs) != 0 {
+		t.Fatalf("changing the groups rejected: %v", errs)
+	}
+	next.Spec.SecurityGroups = []string{"web", "web"}
+	if errs := strategy.ValidateUpdate(context.Background(), next, old); len(errs) != 1 {
+		t.Fatalf("an invalid list admitted on update: %v", errs)
+	}
+	next = old.DeepCopy()
+	next.Spec.IP = "10.0.0.9"
+	if errs := strategy.ValidateUpdate(context.Background(), next, old); len(errs) != 1 || errs[0].Type != field.ErrorTypeForbidden {
+		t.Fatalf("changing the address admitted: %v", errs)
 	}
 }
