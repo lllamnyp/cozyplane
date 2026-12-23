@@ -36,6 +36,7 @@ const (
 	lbVPCActRedirect = 7
 
 	lbVPCNet     = 7
+	lbVPCFlagVia = 16 // SVC_F_LB_VIA
 	lbVPCPort    = 80
 	lbVPCTarget  = 8080
 	lbVPCCliPort = 40000
@@ -234,5 +235,93 @@ func TestLBIngressDropsForVPCBackendThatLeftTheNode(t *testing.T) {
 	}
 	if lbVPCPinned(t, coll) {
 		t.Error("reply state pinned for a flow that was not delivered")
+	}
+}
+
+// lbVPCFwdKey is the flow pin's key for the SYN of lbVPCSyn.
+func lbVPCFwdKey() overlaySvcFwdKey {
+	client, _ := addr128(lbVPCClient)
+	frontend, _ := addr128(lbVPCFrontend)
+	return overlaySvcFwdKey{
+		Proto:  unix.IPPROTO_TCP,
+		Cport:  htons(lbVPCCliPort),
+		Client: client,
+		Vip:    frontend,
+		Vport:  htons(lbVPCPort),
+	}
+}
+
+func TestLBIngressSelectsAgainWhenThePinnedBackendIsGone(t *testing.T) {
+	coll := lbVPCLoad(t)
+	lbVPCAdmit(t, coll)
+	lbVPCHost(t, coll)
+
+	gone, _ := addr128(net.ParseIP("10.244.9.9"))
+	key := lbVPCFwdKey()
+	if err := coll.Maps["svc_fwd"].Put(&key, &overlaySvcFwdVal{Backend: gone, Tport: htons(lbVPCTarget)}); err != nil {
+		t.Fatalf("svc_fwd: %v", err)
+	}
+
+	if ret, _ := lbVPCRun(t, coll); ret != lbVPCActShot {
+		t.Errorf("first packet: verdict %d, want drop (%d)", ret, lbVPCActShot)
+	}
+	var pin overlaySvcFwdVal
+	if err := coll.Maps["svc_fwd"].Lookup(&key, &pin); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Fatalf("the pin to the vanished backend is still there (err %v)", err)
+	}
+	if ret, _ := lbVPCRun(t, coll); ret != lbVPCActRedirect {
+		t.Errorf("second packet: verdict %d, want delivery (%d)", ret, lbVPCActRedirect)
+	}
+	fabric, _ := addr128(lbVPCFabric)
+	if err := coll.Maps["svc_fwd"].Lookup(&key, &pin); err != nil || pin.Backend != fabric {
+		t.Errorf("pin after selecting again = %+v (err %v), want the row's backend", pin, err)
+	}
+}
+
+// A remote backend under SVC_F_LB_VIA is forwarded, and the receiving node keeps the arrival link for the reply.
+func TestLBIngressForwardsToRemoteBackend(t *testing.T) {
+	coll := lbVPCLoad(t)
+
+	frontend, _ := addr128(lbVPCFrontend)
+	client, _ := addr128(lbVPCClient)
+	remote, _ := addr128(net.ParseIP("10.244.2.9"))
+	row := overlaySvcVal{N: 1, Flags: lbVPCFlagVia}
+	row.Be[0].Ip = remote
+	row.Be[0].Port = htons(lbVPCTarget)
+	svc := overlaySvcKey{Vip: frontend, Proto: unix.IPPROTO_TCP, Port: htons(lbVPCPort)}
+	if err := coll.Maps["svc_vips"].Put(&svc, &row); err != nil {
+		t.Fatalf("svc_vips: %v", err)
+	}
+	node := overlayLpmKey{Prefixlen: 32 + 128, Addr: remote}
+	if err := coll.Maps["remotes"].Put(&node, uint32(0xac120003)); err != nil {
+		t.Fatalf("remotes: %v", err)
+	}
+	if err := coll.Maps["params"].Put(cfgGeneveIfindex, uint32(1)); err != nil {
+		t.Fatalf("params: %v", err)
+	}
+
+	ret, out := lbVPCRun(t, coll)
+	if ret != lbVPCActRedirect {
+		t.Fatalf("verdict %d, want a redirect to the overlay (%d)", ret, lbVPCActRedirect)
+	}
+	if got := net.IP(out[26:30]); !got.Equal(lbVPCClient) {
+		t.Errorf("source rewritten to %s, want the client's address kept", got)
+	}
+	if got := net.IP(out[30:34]); !got.Equal(net.ParseIP("10.244.2.9")) {
+		t.Errorf("destination %s, want the backend", got)
+	}
+	key := overlaySvcRevKey{
+		Proto:   unix.IPPROTO_TCP,
+		Cport:   htons(lbVPCCliPort),
+		Backend: frontend,
+		Client:  client,
+		Tport:   htons(lbVPCPort),
+	}
+	var val overlaySvcRevVal
+	if err := coll.Maps["svc_rev"].Lookup(&key, &val); err != nil {
+		t.Fatalf("no arrival-link state for the reply: %v", err)
+	}
+	if val.Lb != 3 || val.Ifindex != 1 {
+		t.Errorf("arrival-link state = %+v, want lb 3 on link 1", val)
 	}
 }

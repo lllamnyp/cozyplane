@@ -1981,14 +1981,19 @@ struct lb_geneve_opt {
 	__u8 length; // 4-byte units of opt_data: 20 bytes -> 5
 	struct addr128 vip;
 	__be16 vport;
-	__u16 pad;
+	__u16 flags; // LB_OPT_F_*
 } __attribute__((packed));
+
+// LB_OPT_F_VIA: the reply returns through the sending node, not by this node's uplink.
+#define LB_OPT_F_VIA 1
 
 #define SVC_F_AFFINITY 1
 // SVC_F_SRC_RANGES: the Service declares loadBalancerSourceRanges — admit the
 // client only on an lb_src LPM hit (checked at the DNAT point in lb_ingress,
 // before any flow state exists). LB rows only.
 #define SVC_F_SRC_RANGES 2
+// SVC_F_LB_VIA: a remote backend's reply returns through this node (etp: Cluster without DSR).
+#define SVC_F_LB_VIA 16
 
 struct svc_val {
 	__u32 n;
@@ -2069,6 +2074,9 @@ struct svc_rev_val {
 	__u16 vport;
 	__u16 lb; // 1: DNAT'd at from_uplink (LB ingress) — the client is external
 	          // and the reply exits by the uplink at the backend's from_pod
+	          // 2: as 1, but the reply returns through the node in lb_via
+	          // 3: on the receiving node, keyed by the frontend as `backend`:
+	          //    the arrival link of a flow forwarded to another node
 	// The link the request arrived on, so the reply leaves by the same one.
 	// CFG_FLOAT_IFINDEX cannot answer this: it holds ONE link for the node, and
 	// a node can carry external addresses on two (an L2 VLAN with a MetalLB
@@ -2085,6 +2093,15 @@ struct {
 	__uint(max_entries, 262144);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } svc_rev SEC(".maps");
+
+// lb_via: for a svc_rev entry with lb == 2, the node the request came through.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__type(key, struct svc_rev_key);
+	__type(value, struct addr128);
+	__uint(max_entries, 65536);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} lb_via SEC(".maps");
 
 // HF_ARMED: the host firewall is live in either direction. The tail calls at
 // every host-stack fall-through cost one params lookup when it is not.
@@ -3345,7 +3362,7 @@ static __always_inline int floating_egress_snat(struct __sk_buff *skb, struct ip
 // net 0, stamping the DSR option (the frontend identity the reply assumes).
 // Mirrors encap/encap_sg; vip/vport point into the caller's scratch.
 static __always_inline int encap_lb(struct __sk_buff *skb, __u32 node_ip,
-				    const struct addr128 *vip, __u16 vport)
+				    const struct addr128 *vip, __u16 vport, __u16 flags)
 {
 	__u32 geneve = cfg(CFG_GENEVE_IFINDEX);
 	if (!geneve)
@@ -3364,6 +3381,7 @@ static __always_inline int encap_lb(struct __sk_buff *skb, __u32 node_ip,
 		.length = 5,
 		.vip = *vip,
 		.vport = vport,
+		.flags = flags,
 	};
 	if (bpf_skb_set_tunnel_opt(skb, (void *)&opt, sizeof(opt)) < 0)
 		return TC_ACT_SHOT;
@@ -3985,6 +4003,41 @@ static __always_inline int svc_hairpin_reverse(struct __sk_buff *skb, struct pkt
 // path.
 #define LB_MISS -1
 
+struct lb_exit {
+	__u32 uplink;
+	__be32 nh, base, mask;
+};
+
+// lb_exit_of: the link a reply as `vip` leaves by, and that link's router.
+static __always_inline void lb_exit_of(const struct addr128 *vip, __u32 arrival, struct lb_exit *x)
+{
+	// The flow's own arrival link is the most exact answer: it is right even for
+	// an address no link's subnet covers. A flow that arrived over the overlay
+	// has none, and falls back to the frontend address's own link.
+	x->uplink = arrival;
+	x->nh = 0;
+	x->base = 0;
+	x->mask = 0;
+	struct ext_egress *xl = ext_link_of(vip);
+	if (xl) {
+		if (!x->uplink)
+			x->uplink = xl->ifindex;
+		// The router belongs to that link; name it only if we leave by it.
+		if (x->uplink == xl->ifindex) {
+			x->nh = xl->nh;
+			x->base = xl->base;
+			x->mask = xl->mask;
+		}
+	}
+	// The node-wide cell before the default uplink: ext_links has no v6
+	// entries, and a v6 reply with no arrival link would otherwise move off a
+	// secondary link that carries it.
+	if (!x->uplink)
+		x->uplink = cfg(CFG_FLOAT_IFINDEX);
+	if (!x->uplink)
+		x->uplink = cfg(CFG_UPLINK_IFINDEX);
+}
+
 static __always_inline int lb_return(struct __sk_buff *skb, struct pkt *p, __u32 srcnet)
 {
 	if (p->proto != IPPROTO_TCP && p->proto != IPPROTO_UDP)
@@ -4002,55 +4055,54 @@ static __always_inline int lb_return(struct __sk_buff *skb, struct pkt *p, __u32
 	struct svc_rev_key rk = { .net = 0, .proto = p->proto, .cport = dport,
 				  .backend = p->src, .client = p->dst, .tport = sport };
 	struct svc_rev_val *rv = bpf_map_lookup_elem(&svc_rev, &rk);
-	if (!rv || !rv->lb)
+	if (!rv || (rv->lb != 1 && rv->lb != 2))
 		return LB_MISS;
+	// A forwarded flow answers through the node that received the request: the
+	// frontend identity restored here, the uplink exit taken there.
+	if (rv->lb == 2) {
+		struct addr128 *vp = bpf_map_lookup_elem(&lb_via, &rk);
+		if (!vp)
+			return TC_ACT_SHOT;
+		__u32 via = bpf_ntohl(v4_of_128(vp));
+		struct addr128 vvip = rv->vip;
+		__u16 vvport = rv->vport;
+		count_ns(srcnet, skb->len, NS_LB, 0);
+		if (p->is_v6) {
+			nat_addr6(skb, p->proto, IP6_SADDR_OFF, &p->src, &vvip);
+			if (sport != vvport)
+				nat_port6(skb, p->proto, L4_SPORT_OFF6, sport, vvport);
+		} else {
+			nat_addr(skb, p->proto, IP_SADDR_OFF, v4_of_128(&p->src), v4_of_128(&vvip));
+			if (sport != vvport)
+				nat_port(skb, p->proto, L4_SPORT_OFF, sport, vvport);
+		}
+		return encap(skb, 0, via, 1);
+	}
 	// The LoadBalancer door, outbound: a VPC backend answering an external
 	// client as the LB frontend. srcnet is 0 for a default-network backend, and
 	// count_ns ignores net 0 — that traffic is the platform's, not a tenant's
 	// (docs/north-south.md).
 	count_ns(srcnet, skb->len, NS_LB, 0);
 
-	// The flow's own arrival link is the most exact answer: it is right even for
-	// an address no link's subnet covers. A DSR flow arrived over the overlay
-	// and has none, so it falls back to the frontend address's own link — which
-	// is the first correct answer those flows have had.
-	__u32 uplink = rv->ifindex;
-	__be32 xnh = 0, xbase = 0, xmask = 0;
-	struct ext_egress *xl = ext_link_of(&rv->vip);
-	if (xl) {
-		if (!uplink)
-			uplink = xl->ifindex;
-		// The router belongs to that link; name it only if we leave by it.
-		if (uplink == xl->ifindex) {
-			xnh = xl->nh;
-			xbase = xl->base;
-			xmask = xl->mask; // copied: a packet store invalidates the value
-		}
-	}
-	// The node-wide cell before the default uplink, matching the v6 egress
-	// sites: lb_return serves both families, ext_links has no v6 entries, and a
-	// v6 DSR reply has no arrival link either — dropping straight to the default
-	// uplink would move it off a secondary link that currently carries it.
-	if (!uplink)
-		uplink = cfg(CFG_FLOAT_IFINDEX);
-	if (!uplink)
-		uplink = cfg(CFG_UPLINK_IFINDEX);
-	if (!uplink)
+	struct addr128 vip = rv->vip;
+	__u16 vport = rv->vport;
+	struct lb_exit x;
+	lb_exit_of(&vip, rv->ifindex, &x);
+	if (!x.uplink)
 		return TC_ACT_OK;
 
 	if (p->is_v6) {
-		struct addr128 vip = rv->vip;
 		nat_addr6(skb, p->proto, IP6_SADDR_OFF, &p->src, &vip);
-		if (sport != rv->vport)
-			nat_port6(skb, p->proto, L4_SPORT_OFF6, sport, rv->vport);
-		return bpf_redirect_neigh(uplink, NULL, 0, 0);
+		if (sport != vport)
+			nat_port6(skb, p->proto, L4_SPORT_OFF6, sport, vport);
+		return bpf_redirect_neigh(x.uplink, NULL, 0, 0);
 	}
 
-	nat_addr(skb, p->proto, IP_SADDR_OFF, v4_of_128(&p->src), v4_of_128(&rv->vip));
-	if (sport != rv->vport)
-		nat_port(skb, p->proto, L4_SPORT_OFF, sport, rv->vport);
+	nat_addr(skb, p->proto, IP_SADDR_OFF, v4_of_128(&p->src), v4_of_128(&vip));
+	if (sport != vport)
+		nat_port(skb, p->proto, L4_SPORT_OFF, sport, vport);
 
-	return ext_redirect(skb, uplink, xnh, xbase, xmask);
+	return ext_redirect(skb, x.uplink, x.nh, x.base, x.mask);
 }
 
 // Per-CPU scratch for lb_ingress: the svc/ct keys and values are ~200 bytes
@@ -4161,6 +4213,7 @@ int cozyplane_lb_ingress(struct __sk_buff *skb)
 	struct svc_val *sv = bpf_map_lookup_elem(&svc_vips, &s->sk);
 	if (!sv || !sv->n)
 		goto miss;
+	__u16 via = (sv->flags & SVC_F_LB_VIA) ? LB_OPT_F_VIA : 0;
 
 	if (sv->flags & SVC_F_SRC_RANGES) {
 		s->lk.prefixlen = 256; // full vip + full client: longest possible match
@@ -4240,14 +4293,35 @@ int cozyplane_lb_ingress(struct __sk_buff *skb)
 	}
 
 	// Remote backend (etp: Cluster rows carry the cluster-wide set): DNAT to
-	// the backend, keep the client source, and DSR-encapsulate to its node —
+	// the backend, keep the client source, and encapsulate to its node —
 	// remotes at net 0 maps pod addresses to nodes. The reply identity is
-	// pinned THERE (lb_dsr, from the Geneve option), because the reply exits
-	// that node's uplink. No svc_rev pin here: the reply never passes us.
+	// pinned THERE (lb_dsr, from the Geneve option). Under DSR the reply exits
+	// that node's uplink; under SVC_F_LB_VIA it comes back here already
+	// answering as the frontend, and the pin below keeps its arrival link.
 	if (remote) {
 		__u32 *node_ip = remote_of(0, s->backend);
-		if (!node_ip)
+		if (!node_ip) {
+			// A pinned backend whose address is gone: the next packet selects again.
+			if (pin)
+				bpf_map_delete_elem(&svc_fwd, &s->fk);
 			return TC_ACT_SHOT; // a row backend with no home is misprogrammed
+		}
+		if (via && !pin) {
+			s->rk.net = 0;
+			s->rk.proto = p.proto;
+			s->rk.pad = 0;
+			s->rk.cport = sport;
+			s->rk.backend = p.dst;
+			s->rk.client = p.src;
+			s->rk.tport = dport;
+			s->rk.pad2 = 0;
+			s->rv.vip = p.dst;
+			s->rv.vport = dport;
+			s->rv.lb = 3;
+			s->rv.ifindex = skb->ingress_ifindex;
+			asm volatile("" ::: "memory");
+			bpf_map_update_elem(&svc_rev, &s->rk, &s->rv, BPF_ANY);
+		}
 		s->rv.vip = p.dst; // scratch: carries {vip, vport} into encap_lb
 		s->rv.vport = dport;
 		if (p.is_v6) {
@@ -4259,7 +4333,7 @@ int cozyplane_lb_ingress(struct __sk_buff *skb)
 			if (dport != tport)
 				nat_port(skb, p.proto, L4_DPORT_OFF, dport, tport);
 		}
-		return encap_lb(skb, *node_ip, &s->rv.vip, s->rv.vport);
+		return encap_lb(skb, *node_ip, &s->rv.vip, s->rv.vport, via);
 	}
 
 	if (!pin) {
@@ -4475,8 +4549,58 @@ int cozyplane_hf_egress(struct __sk_buff *skb)
 	return encap(skb, 0, *node_ip, 0);
 }
 
+// lb_clamp_mss: lower a SYN's leading MSS option by the LB option's size, so
+// the peer's segments still fit the underlay once forwarded with it.
+static __always_inline void lb_clamp_mss(struct __sk_buff *skb, __u32 l4off)
+{
+	__u8 hdr[2]; // data offset, flags
+	if (bpf_skb_load_bytes(skb, l4off + 12, hdr, sizeof(hdr)) < 0)
+		return;
+	if (!(hdr[1] & 0x02) || (hdr[0] >> 4) < 6)
+		return;
+	__u8 opt[4];
+	if (bpf_skb_load_bytes(skb, l4off + 20, opt, sizeof(opt)) < 0)
+		return;
+	if (opt[0] != 2 || opt[1] != 4)
+		return;
+	__u16 mss = ((__u16)opt[2] << 8) | opt[3];
+	if (mss <= 536 + sizeof(struct lb_geneve_opt))
+		return;
+	__be16 old = bpf_htons(mss), new = bpf_htons(mss - sizeof(struct lb_geneve_opt));
+	bpf_l4_csum_replace(skb, l4off + 16, old, new, sizeof(new));
+	bpf_skb_store_bytes(skb, l4off + 22, &new, sizeof(new), 0);
+}
+
+// lb_reply_exit: on the node that received a forwarded flow, send its reply,
+// already answering as the frontend, out by the link the request arrived on.
+static __always_inline int lb_reply_exit(struct __sk_buff *skb)
+{
+	struct pkt p;
+	if (parse_ip(skb, &p) < 0)
+		return TC_ACT_SHOT;
+	if (p.proto != IPPROTO_TCP && p.proto != IPPROTO_UDP)
+		return TC_ACT_SHOT;
+	__u16 sport, dport;
+	if (p.is_v6 ? l4_ports6(skb, &sport, &dport) < 0
+		    : l4_ports(skb, &sport, &dport) < 0)
+		return TC_ACT_SHOT;
+	struct svc_rev_key rk = { .net = 0, .proto = p.proto, .cport = dport,
+				  .backend = p.src, .client = p.dst, .tport = sport };
+	struct svc_rev_val *rv = bpf_map_lookup_elem(&svc_rev, &rk);
+	struct lb_exit x;
+	lb_exit_of(&p.src, (rv && rv->lb == 3) ? rv->ifindex : 0, &x);
+	if (!x.uplink)
+		return TC_ACT_SHOT;
+	if (p.proto == IPPROTO_TCP)
+		lb_clamp_mss(skb, p.is_v6 ? ETH_HLEN + 40 : ETH_HLEN + 20);
+	if (p.is_v6)
+		return bpf_redirect_neigh(x.uplink, NULL, 0, 0);
+	return ext_redirect(skb, x.uplink, x.nh, x.base, x.mask);
+}
+
 // cozyplane_lb_dsr: the receiving half of etp: Cluster (docs/lb-ingress.md),
-// tail-called from from_overlay when a net-0 decap carries the LB option.
+// tail-called from from_overlay when a net-0 decap carries the LB option, or
+// the gateway bit that marks a forwarded flow's reply (lb_reply_exit).
 // The ingress node already DNAT'd to the backend and preserved the client;
 // this node — where the backend lives and where the reply will exit — pins
 // the frontend identity from the option (svc_rev, lb=1, lookup-first so
@@ -4486,6 +4610,11 @@ int cozyplane_hf_egress(struct __sk_buff *skb)
 SEC("tc")
 int cozyplane_lb_dsr(struct __sk_buff *skb)
 {
+	struct bpf_tunnel_key tk;
+	if (bpf_skb_get_tunnel_key(skb, &tk, sizeof(tk), 0) < 0)
+		return TC_ACT_SHOT;
+	if (tk.tunnel_id & TUN_F_GATEWAY)
+		return lb_reply_exit(skb);
 	struct lb_geneve_opt lopt;
 	if (bpf_skb_get_tunnel_opt(skb, (void *)&lopt, sizeof(lopt)) < (int)sizeof(lopt) ||
 	    lopt.opt_class != bpf_htons(SG_OPT_CLASS) || lopt.type != LB_OPT_TYPE)
@@ -4539,11 +4668,22 @@ int cozyplane_lb_dsr(struct __sk_buff *skb)
 	s->rk.client = p.src;
 	s->rk.tport = dport;
 	s->rk.pad2 = 0;
+	__u16 lb = (lopt.flags & LB_OPT_F_VIA) ? 2 : 1;
+	if (lb == 2) {
+		// The node to answer through: the one this packet came from.
+		struct addr128 from;
+		v4_to_128(&from, bpf_htonl(tk.remote_ipv4));
+		asm volatile("" ::: "memory");
+		struct addr128 *vp = bpf_map_lookup_elem(&lb_via, &s->rk);
+		if (!vp || !addr128_eq(vp, &from))
+			bpf_map_update_elem(&lb_via, &s->rk, &from, BPF_ANY);
+	}
 	asm volatile("" ::: "memory");
-	if (!bpf_map_lookup_elem(&svc_rev, &s->rk)) {
+	struct svc_rev_val *cur = bpf_map_lookup_elem(&svc_rev, &s->rk);
+	if (!cur || cur->lb != lb) {
 		s->rv.vip = lopt.vip;
 		s->rv.vport = lopt.vport;
-		s->rv.lb = 1;
+		s->rv.lb = lb;
 		// Arrived encapsulated: ingress_ifindex is the geneve device, not an
 		// uplink, so leave it unset and fall back to the node-wide slot.
 		s->rv.ifindex = 0;
@@ -5912,9 +6052,11 @@ int cozyplane_from_overlay(struct __sk_buff *skb)
 		// with the option must take the DSR pin, not the masquerading bridge.
 		// One get_tunnel_opt on net-0 decaps only; east-west VPC traffic
 		// never pays it.
+		// The gateway bit means nothing else on this net: it marks the reply
+		// of a flow this node forwarded to a backend's node.
 		struct lb_geneve_opt lopt;
-		if (bpf_skb_get_tunnel_opt(skb, (void *)&lopt, sizeof(lopt)) >= (int)sizeof(lopt) &&
-		    lopt.opt_class == bpf_htons(SG_OPT_CLASS) && lopt.type == LB_OPT_TYPE) {
+		if (gw || (bpf_skb_get_tunnel_opt(skb, (void *)&lopt, sizeof(lopt)) >= (int)sizeof(lopt) &&
+		    lopt.opt_class == bpf_htons(SG_OPT_CLASS) && lopt.type == LB_OPT_TYPE)) {
 			bpf_tail_call(skb, &lb_prog, 1);
 			return TC_ACT_SHOT; // slot unpopulated: no correct delivery exists
 		}
