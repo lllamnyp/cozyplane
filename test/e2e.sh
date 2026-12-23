@@ -1440,6 +1440,34 @@ NP3=$($K -n default get svc lbclu -o jsonpath='{.spec.ports[0].nodePort}')
 got=$(docker exec lbcli curl -s -m3 "http://$W2IP:$NP3/" 2>/dev/null | tr -d '\r')
 [ "$got" = "saw $LBCLIP" ] && pass "default-policy NodePort $W2IP:$NP3 (Cluster) served from the backend-less node" \
   || fail "default-policy NodePort via backend-less node (got '$got', client $LBCLIP)"
+# A VPC-pod backend behind DSR: the client enters via $W2, the pod is on $W.
+# The VPC's gateway decides on the node the pod is on, as it does without DSR.
+LBIP4="198.51.100.10"
+$K apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: lbvpcclu, namespace: team-a}
+spec:
+  type: LoadBalancer
+  selector: {app: lbvpc}
+  ports: [{port: 80, targetPort: 8080}]
+EOF
+$K -n team-a patch svc lbvpcclu --subresource=status --type=merge \
+  -p "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"$LBIP4\"}]}}}" >/dev/null
+docker exec lbcli ip route add "$LBIP4/32" via "$W2IP" >/dev/null 2>&1
+got=""
+for _ in $(seq 1 10); do
+  got=$(docker exec lbcli curl -s -m3 "http://$LBIP4/" 2>/dev/null | tr -d '\r')
+  [ "$got" = "saw $LBCLIP" ] && break
+  sleep 2
+done
+[ "$got" = "saw $LBCLIP" ] && pass "VPC-pod backend via the backend-less node: DSR into the VPC, source preserved" \
+  || fail "VPC-pod backend DSR delivery (got '$got', client $LBCLIP)"
+$K -n team-a patch vpcgateway vpc-a --type=merge -p '{"spec":{"ingress":{"loadBalancer":false}}}' >/dev/null
+sleep 5
+check_fail "VPC whose gateway admits no LoadBalancer ingress refuses it via the backend-less node (DSR)" \
+  docker exec lbcli curl -s -m3 "http://$LBIP4/"
+$K -n team-a patch vpcgateway vpc-a --type=merge -p '{"spec":{"ingress":{"loadBalancer":true}}}' >/dev/null
 docker rm -f lbcli >/dev/null 2>&1
 
 # --- Default-net NetworkPolicy (docs/network-policy.md, increment 1) ---

@@ -4215,13 +4215,8 @@ int cozyplane_lb_ingress(struct __sk_buff *skb)
 			count_sg_drop(be->net);
 			return TC_ACT_SHOT;
 		}
-		// The LoadBalancer door, inbound: a Service frontend the PLATFORM
-		// attracted, delivered by the platform's uplink hook, landing on a
-		// TENANT's pod — the crossing that today rides the platform's stack all
-		// the way in without the VPC being involved (docs/north-south.md §1).
-		// Counted here and only here: this node attracted the packet, and every
-		// LB packet for a VPC backend passes this program exactly once, whether
-		// the backend turns out to be local or is DSR'd onward.
+		// The LoadBalancer door, inbound, counted on the backend's node: here
+		// for a local backend, in lb_dsr for one DSR'd onward.
 		count_ns(be->net, skb->len, NS_LB, 1);
 		l = local_of(be->net, be->vpc_ip);
 	} else {
@@ -4482,7 +4477,8 @@ int cozyplane_hf_egress(struct __sk_buff *skb)
 // this node — where the backend lives and where the reply will exit — pins
 // the frontend identity from the option (svc_rev, lb=1, lookup-first so
 // steady-state packets don't rewrite the LRU), takes the bridges hop for a
-// VPC-pod backend (SG-gated here, where the pod is local), and delivers.
+// VPC-pod backend (its VPC's ingress switch and SecurityGroups checked here,
+// where the pod is local), and delivers.
 SEC("tc")
 int cozyplane_lb_dsr(struct __sk_buff *skb)
 {
@@ -4509,10 +4505,17 @@ int cozyplane_lb_dsr(struct __sk_buff *skb)
 	struct endpoint *l;
 	if (be) {
 		s->dst = be->vpc_ip;
+		// The VPC's boundary, as in lb_ingress: the ingress node cannot tell a
+		// remote backend is a VPC pod, so the check for a DSR'd flow is here.
+		if (!bpf_map_lookup_elem(&vpc_ingress, &be->net)) {
+			count_ns_denied(be->net, NS_LB);
+			return TC_ACT_SHOT;
+		}
 		if (!ns_sg_admit(be->net, be->vpc_ip, p.src, p.proto, dport)) {
 			count_sg_drop(be->net);
 			return TC_ACT_SHOT;
 		}
+		count_ns(be->net, skb->len, NS_LB, 1);
 		l = local_of(be->net, be->vpc_ip);
 	} else {
 		s->dst = p.dst;
