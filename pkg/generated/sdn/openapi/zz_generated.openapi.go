@@ -1223,6 +1223,26 @@ func schema_cozyplane_api_sdn_v1alpha1_PortClaimSpec(ref common.ReferenceCallbac
 							Ref:         ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalPortClaimRef"),
 						},
 					},
+					"securityGroups": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "set",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "SecurityGroups names the SecurityGroups of the VPC the claim's Port is attached to, at most 16. A secondary address takes its parent's.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: "",
+										Type:    []string{"string"},
+										Format:  "",
+									},
+								},
+							},
+						},
+					},
 				},
 			},
 		},
@@ -1440,13 +1460,8 @@ func schema_cozyplane_api_sdn_v1alpha1_PortStatus(ref common.ReferenceCallback) 
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"groups": {
-						VendorExtensible: spec.VendorExtensible{
-							Extensions: spec.Extensions{
-								"x-kubernetes-list-type": "atomic",
-							},
-						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Groups is the set of SecurityGroup numeric ids (1..63, within the Port's VPC) this Port is a member of, resolved by the controller from the pod's labels. The agent folds it into the datapath membership bitmap. Empty means \"no groups\" — legacy allow-all intra-VPC ingress.",
+							Description: "Groups is the ids of the SecurityGroups the Port is attached to; empty means the Port is not filtered.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -1459,9 +1474,33 @@ func schema_cozyplane_api_sdn_v1alpha1_PortStatus(ref common.ReferenceCallback) 
 							},
 						},
 					},
+					"conditions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"type",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Conditions represent the latest available observations.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: map[string]interface{}{},
+										Ref:     ref(v1.Condition{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
 				},
 			},
 		},
+		Dependencies: []string{
+			v1.Condition{}.OpenAPIModelName()},
 	}
 }
 
@@ -1872,7 +1911,7 @@ func schema_cozyplane_api_sdn_v1alpha1_SecurityGroup(ref common.ReferenceCallbac
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "SecurityGroup is intra-VPC network policy, AWS-security-group-shaped: it selects member pods by label and admits inbound traffic from other groups (in the same VPC) or from north-south CIDRs. While no group selects a pod its intra-VPC ingress is unrestricted (today's behavior); once any group selects it, its ingress is default-deny, opened only by the union of its groups' rules. Enforcement is destination-side in the eBPF datapath, so it is placement-independent.",
+				Description: "SecurityGroup is a set of rules that admit traffic by group or by CIDR; a Port is attached to it by its PortClaim or its pod's annotation.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"kind": {
@@ -1924,7 +1963,7 @@ func schema_cozyplane_api_sdn_v1alpha1_SecurityGroupEgressRule(ref common.Refere
 				Properties: map[string]spec.Schema{
 					"to": {
 						SchemaProps: spec.SchemaProps{
-							Description: "To is the admitted destination (a group, optionally in a peered VPC).",
+							Description: "To is the admitted destination.",
 							Default:     map[string]interface{}{},
 							Ref:         ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.SecurityGroupPeer"),
 						},
@@ -2010,7 +2049,7 @@ func schema_cozyplane_api_sdn_v1alpha1_SecurityGroupPeer(ref common.ReferenceCal
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "SecurityGroupPeer identifies an admitted source. Exactly one of Group or CIDR is set. Group names another SecurityGroup — in the same VPC by default, or in a peered VPC when VPC is set (the source identity crosses the trust boundary authoritatively via the Geneve TLV; see docs/security-groups.md).",
+				Description: "SecurityGroupPeer identifies a rule's peer. Exactly one of Group or CIDR is set.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"group": {
@@ -2028,7 +2067,7 @@ func schema_cozyplane_api_sdn_v1alpha1_SecurityGroupPeer(ref common.ReferenceCal
 					},
 					"cidr": {
 						SchemaProps: spec.SchemaProps{
-							Description: "CIDR admits north-south (bridge/floating) callers by their pre-masquerade client address. It does not match intra-VPC sources — those are identified by group. FQDN sources are a later increment.",
+							Description: "CIDR admits peers by address: pods of the VPC and its peers by their VPC address, callers from outside by their pre-masquerade client address.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -2116,7 +2155,7 @@ func schema_cozyplane_api_sdn_v1alpha1_SecurityGroupSpec(ref common.ReferenceCal
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "SecurityGroupSpec declares an intra-VPC policy group: which ports are members and, for a member, which sources may reach it.",
+				Description: "SecurityGroupSpec declares which sources may reach the Ports attached to the group and where they may send.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"vpcRef": {
@@ -2126,13 +2165,6 @@ func schema_cozyplane_api_sdn_v1alpha1_SecurityGroupSpec(ref common.ReferenceCal
 							Ref:         ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalVPCRef"),
 						},
 					},
-					"podSelector": {
-						SchemaProps: spec.SchemaProps{
-							Description: "PodSelector selects the member pods by their labels (evaluated at Port claim time — see the controller). An empty selector selects every pod in the VPC.",
-							Default:     map[string]interface{}{},
-							Ref:         ref(v1.LabelSelector{}.OpenAPIModelName()),
-						},
-					},
 					"ingress": {
 						VendorExtensible: spec.VendorExtensible{
 							Extensions: spec.Extensions{
@@ -2140,7 +2172,7 @@ func schema_cozyplane_api_sdn_v1alpha1_SecurityGroupSpec(ref common.ReferenceCal
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Ingress is the list of allowed inbound sources. When *any* group selects a pod, that pod's ingress becomes default-deny and is opened only by the union of the ingress rules of the groups it belongs to.",
+							Description: "Ingress admits inbound traffic; a Port attached to any group receives only what its groups' ingress rules admit.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -2159,7 +2191,7 @@ func schema_cozyplane_api_sdn_v1alpha1_SecurityGroupSpec(ref common.ReferenceCal
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Egress is the list of allowed east-west destinations (the mirror of Ingress). When any group selects a pod, its east-west egress is also default-deny: it may reach another VPC pod only if a group it belongs to admits that pod's group here. A flow is delivered only when both the destination's ingress and the source's egress admit it. `to.cidr` (north-south/external egress) is a later increment.",
+							Description: "Egress admits outbound traffic; a Port attached to any group sends only what its groups' egress rules admit.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -2172,11 +2204,11 @@ func schema_cozyplane_api_sdn_v1alpha1_SecurityGroupSpec(ref common.ReferenceCal
 						},
 					},
 				},
-				Required: []string{"vpcRef", "podSelector"},
+				Required: []string{"vpcRef"},
 			},
 		},
 		Dependencies: []string{
-			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalVPCRef", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.SecurityGroupEgressRule", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.SecurityGroupRule", v1.LabelSelector{}.OpenAPIModelName()},
+			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalVPCRef", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.SecurityGroupEgressRule", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.SecurityGroupRule"},
 	}
 }
 
@@ -2189,7 +2221,7 @@ func schema_cozyplane_api_sdn_v1alpha1_SecurityGroupStatus(ref common.ReferenceC
 				Properties: map[string]spec.Schema{
 					"id": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ID is the per-VPC numeric identity (1..63), allocated by the controller — the wire identity the datapath keys on. Zero means unallocated.",
+							Description: "ID is the per-VPC numeric identity the datapath keys on, allocated by the controller. Zero means unallocated.",
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},

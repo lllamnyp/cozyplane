@@ -1569,18 +1569,11 @@ func internalIPv6(node *corev1.Node) string {
 // watchServiceVIPs projects every ServiceVIP into the svc_vips datapath map
 // (docs/services-in-vpc.md increment 2). Full-state resync on any ServiceVIP
 // or VPC change — the objects are few and the map diff is cheap.
-// watchSecurityGroups projects intra-VPC policy into the datapath
-// (docs/security-groups.md): SecurityGroups' ingress rules become sg_rules
-// (resolving from.group names to per-VPC ids and cidr 0.0.0.0/0 to the reserved
-// world pseudo-group), and Ports' resolved membership (status.groups) becomes
-// sg_members. Both are full-state resyncs, keyed on SecurityGroup, Port, and
-// VPC (for the VNI) changes — the same shape as watchServiceVIPs.
+// watchSecurityGroups syncs SecurityGroups' rules and Ports' status.groups into the datapath, in full on any change.
 func watchSecurityGroups(ctx context.Context, factory sdninformers.SharedInformerFactory, mgr *datapath.Manager, log *slog.Logger) {
 	sgs := factory.Sdn().V1alpha1().SecurityGroups()
 	ports := factory.Sdn().V1alpha1().Ports()
 	vpcs := factory.Sdn().V1alpha1().VPCs()
-
-	type vpcKey struct{ ns, name string }
 
 	var mu sync.Mutex
 	resync := func() {
@@ -1592,130 +1585,26 @@ func watchSecurityGroups(ctx context.Context, factory sdninformers.SharedInforme
 			log.Error("list securitygroups", "err", err)
 			return
 		}
-		// Per-VPC name -> id, for resolving from.group references (same VPC).
-		nameID := map[vpcKey]map[string]int32{}
-		for _, sg := range allSGs {
-			if !sgCompilable(sg) {
-				continue
-			}
-			k := vpcKey{sg.Namespace, sg.Spec.VPCRef.Name}
-			if nameID[k] == nil {
-				nameID[k] = map[string]int32{}
-			}
-			nameID[k][sg.Name] = sg.Status.ID
-		}
-
-		var rules []datapath.SGRule
-		var cidrRules []datapath.SGCidr
-		var egressRules []datapath.SGEgress
-		var egressCidrRules []datapath.SGEgressCidr
-		nets := map[uint32]bool{}
-		for _, sg := range allSGs {
-			if !sgCompilable(sg) {
-				continue
-			}
-			vpc, err := vpcs.Lister().VPCs(sg.Namespace).Get(sg.Spec.VPCRef.Name)
+		c := compileSecurityGroups(allSGs, func(ns, name string) (uint32, bool) {
+			vpc, err := vpcs.Lister().VPCs(ns).Get(name)
 			if err != nil || vpc.Status.VNI == 0 {
-				continue
+				return 0, false
 			}
-			net_ := uint32(vpc.Status.VNI)
-			nets[net_] = true
-			k := vpcKey{sg.Namespace, sg.Spec.VPCRef.Name}
-			for _, ing := range sg.Spec.Ingress {
-				var allowed uint64
-				srcNet := net_ // same-VPC by default
-				switch {
-				case ing.From.Group != "":
-					if !validGroupPeerReference(ing.From) {
-						continue
-					}
-					// A peer-VPC ref resolves the group's id in the peer VPC's id
-					// space, keyed by the peer's VNI so it can't collide with a
-					// same-VPC id.
-					srcKey := k
-					if v := ing.From.VPC; v != nil {
-						srcKey = vpcKey{v.Namespace, v.Name}
-						pvpc, err := vpcs.Lister().VPCs(v.Namespace).Get(v.Name)
-						if err != nil || pvpc.Status.VNI == 0 {
-							continue // peer VPC unknown/not ready yet
-						}
-						srcNet = uint32(pvpc.Status.VNI)
-					}
-					id, ok := nameID[srcKey][ing.From.Group]
-					if !ok {
-						continue // unknown/unallocated source group admits nothing yet
-					}
-					allowed = 1 << uint(id)
-				case isAnyCIDR(ing.From.CIDR):
-					allowed = 1 << uint(datapath.SGWorldGroup)
-				case ing.From.CIDR != "":
-					// A specific north-south range compiles into the sg_cidr LPM
-					// map (v2 stage 2), not the group-bitmap sg_rules.
-					_, ipnet, err := net.ParseCIDR(ing.From.CIDR)
-					if err != nil {
-						log.Warn("security group: bad cidr; rule ignored", "group", sg.Name, "cidr", ing.From.CIDR, "err", err)
-						continue
-					}
-					cidrRules = append(cidrRules, compileCidrPorts(net_, ipnet, 1<<uint(sg.Status.ID), ing.Ports)...)
-					continue
-				default:
-					continue
-				}
-				for _, r := range compileRulePorts(net_, srcNet, uint16(sg.Status.ID), allowed, ing.Ports) {
-					rules = append(rules, r)
-				}
-			}
-			// Egress rules (v2): resolve the destination group's id + VNI (same
-			// VPC by default, or a peered VPC) and key the entry from the source
-			// side. cidr egress destinations are not supported yet.
-			for _, eg := range sg.Spec.Egress {
-				// A cidr destination (north-south egress) compiles into the
-				// sg_egress_cidr LPM, keyed from the source side.
-				if eg.To.CIDR != "" {
-					_, ipnet, err := net.ParseCIDR(eg.To.CIDR)
-					if err != nil {
-						log.Warn("security group: bad egress cidr; rule ignored", "group", sg.Name, "cidr", eg.To.CIDR, "err", err)
-						continue
-					}
-					egressCidrRules = append(egressCidrRules, compileEgressCidrPorts(net_, ipnet, 1<<uint(sg.Status.ID), eg.Ports)...)
-					continue
-				}
-				if !validGroupPeerReference(eg.To) {
-					continue
-				}
-				dstKey := k
-				dstNet := net_
-				if v := eg.To.VPC; v != nil {
-					dstKey = vpcKey{v.Namespace, v.Name}
-					dvpc, err := vpcs.Lister().VPCs(v.Namespace).Get(v.Name)
-					if err != nil || dvpc.Status.VNI == 0 {
-						continue
-					}
-					dstNet = uint32(dvpc.Status.VNI)
-				}
-				dstID, ok := nameID[dstKey][eg.To.Group]
-				if !ok {
-					continue
-				}
-				allowedDst := uint64(1) << uint(dstID)
-				for _, e := range compileEgressPorts(net_, dstNet, uint16(sg.Status.ID), allowedDst, eg.Ports) {
-					egressRules = append(egressRules, e)
-				}
-			}
-		}
-		if err := mgr.SyncSGRules(rules); err != nil {
+			return uint32(vpc.Status.VNI), true
+		}, log)
+		if err := mgr.SyncSGRules(c.rules); err != nil {
 			log.Error("sync sg_rules", "err", err)
 		}
-		if err := mgr.SyncSGCidr(cidrRules); err != nil {
+		if err := mgr.SyncSGCidr(c.cidrs); err != nil {
 			log.Error("sync sg_cidr", "err", err)
 		}
-		if err := mgr.SyncSGEgress(egressRules); err != nil {
+		if err := mgr.SyncSGEgress(c.egress); err != nil {
 			log.Error("sync sg_egress", "err", err)
 		}
-		if err := mgr.SyncSGEgressCidr(egressCidrRules); err != nil {
+		if err := mgr.SyncSGEgressCidr(c.egressCidrs); err != nil {
 			log.Error("sync sg_egress_cidr", "err", err)
 		}
-		for n := range nets {
+		for n := range c.nets {
 			if err := mgr.EnsureSGDrop(n); err != nil {
 				log.Error("seed sg_drops", "net", n, "err", err)
 			}
@@ -1735,16 +1624,11 @@ func watchSecurityGroups(ctx context.Context, factory sdninformers.SharedInforme
 			if !ok {
 				continue
 			}
-			var bitmap uint64
-			for _, id := range p.Status.Groups {
-				if id > 0 && id < datapath.SGWorldGroup {
-					bitmap |= 1 << uint(id)
-				}
-			}
-			if bitmap == 0 {
+			groups := sgMemberGroups(p.Status.Groups)
+			if len(groups) == 0 {
 				continue
 			}
-			members = append(members, datapath.SGMember{Net: net_, IP: net.ParseIP(p.Spec.IP), Groups: bitmap})
+			members = append(members, datapath.SGMember{Net: net_, IP: net.ParseIP(p.Spec.IP), Groups: groups})
 		}
 		if err := mgr.SyncSGMembers(members); err != nil {
 			log.Error("sync sg_members", "err", err)
@@ -1765,128 +1649,6 @@ func watchSecurityGroups(ctx context.Context, factory sdninformers.SharedInforme
 		AddFunc:    func(any) { resync() },
 		UpdateFunc: func(_, _ any) { resync() },
 	})
-}
-
-// compileRulePorts expands an ingress rule's port list into datapath rules for
-// (net, dst group, allowed sources). No ports means every protocol and port
-// (an any-port rule per protocol); a listed port with no protocol match is
-// skipped.
-func compileRulePorts(net_, srcNet uint32, group uint16, allowed uint64, ports []sdnv1alpha1.SecurityGroupPort) []datapath.SGRule {
-	var out []datapath.SGRule
-	if len(ports) == 0 {
-		for _, proto := range []uint8{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {
-			out = append(out, datapath.SGRule{Net: net_, SrcNet: srcNet, Group: group, Proto: proto, Port: 0, Allowed: allowed})
-		}
-		return out
-	}
-	for _, pp := range ports {
-		if pp.Port < 0 || pp.Port > 65535 {
-			continue // 65536 would narrow to 0, the any-port rule
-		}
-		var proto uint8
-		switch pp.Protocol {
-		case "TCP":
-			proto = unix.IPPROTO_TCP
-		case "UDP":
-			proto = unix.IPPROTO_UDP
-		default:
-			continue
-		}
-		out = append(out, datapath.SGRule{Net: net_, SrcNet: srcNet, Group: group, Proto: proto, Port: uint16(pp.Port), Allowed: allowed})
-	}
-	return out
-}
-
-// compileEgressPorts expands an egress rule's port list into sg_egress entries
-// for (src net, dst net, source group) admitting the destination group bitmap.
-func compileEgressPorts(srcNet, dstNet uint32, group uint16, allowedDst uint64, ports []sdnv1alpha1.SecurityGroupPort) []datapath.SGEgress {
-	var out []datapath.SGEgress
-	if len(ports) == 0 {
-		for _, proto := range []uint8{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {
-			out = append(out, datapath.SGEgress{SrcNet: srcNet, DstNet: dstNet, Group: group, Proto: proto, Port: 0, Allowed: allowedDst})
-		}
-		return out
-	}
-	for _, pp := range ports {
-		if pp.Port < 0 || pp.Port > 65535 {
-			continue
-		}
-		var proto uint8
-		switch pp.Protocol {
-		case "TCP":
-			proto = unix.IPPROTO_TCP
-		case "UDP":
-			proto = unix.IPPROTO_UDP
-		default:
-			continue
-		}
-		out = append(out, datapath.SGEgress{SrcNet: srcNet, DstNet: dstNet, Group: group, Proto: proto, Port: uint16(pp.Port), Allowed: allowedDst})
-	}
-	return out
-}
-
-// compileEgressCidrPorts expands a north-south egress rule into sg_egress_cidr
-// entries: (src net, proto, dst port, destination CIDR) admitting the source
-// group bitmap.
-func compileEgressCidrPorts(srcNet uint32, cidr *net.IPNet, allowedSrc uint64, ports []sdnv1alpha1.SecurityGroupPort) []datapath.SGEgressCidr {
-	var out []datapath.SGEgressCidr
-	if len(ports) == 0 {
-		for _, proto := range []uint8{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {
-			out = append(out, datapath.SGEgressCidr{SrcNet: srcNet, Proto: proto, Port: 0, CIDR: cidr, AllowedGroups: allowedSrc})
-		}
-		return out
-	}
-	for _, pp := range ports {
-		if pp.Port < 0 || pp.Port > 65535 {
-			continue
-		}
-		var proto uint8
-		switch pp.Protocol {
-		case "TCP":
-			proto = unix.IPPROTO_TCP
-		case "UDP":
-			proto = unix.IPPROTO_UDP
-		default:
-			continue
-		}
-		out = append(out, datapath.SGEgressCidr{SrcNet: srcNet, Proto: proto, Port: uint16(pp.Port), CIDR: cidr, AllowedGroups: allowedSrc})
-	}
-	return out
-}
-
-// isAnyCIDR reports whether c is the all-addresses CIDR of either family, which
-// takes the SG_WORLD pseudo-group path rather than the sg_cidr LPM.
-func isAnyCIDR(c string) bool {
-	return c == "0.0.0.0/0" || c == "::/0"
-}
-
-// compileCidrPorts expands a specific-CIDR ingress rule into sg_cidr entries for
-// (net, proto, port) admitting the given destination group. No ports means
-// every protocol and port (an any-port entry per protocol).
-func compileCidrPorts(net_ uint32, cidr *net.IPNet, allowedGroups uint64, ports []sdnv1alpha1.SecurityGroupPort) []datapath.SGCidr {
-	var out []datapath.SGCidr
-	if len(ports) == 0 {
-		for _, proto := range []uint8{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {
-			out = append(out, datapath.SGCidr{Net: net_, Proto: proto, Port: 0, CIDR: cidr, AllowedGroups: allowedGroups})
-		}
-		return out
-	}
-	for _, pp := range ports {
-		if pp.Port < 0 || pp.Port > 65535 {
-			continue
-		}
-		var proto uint8
-		switch pp.Protocol {
-		case "TCP":
-			proto = unix.IPPROTO_TCP
-		case "UDP":
-			proto = unix.IPPROTO_UDP
-		default:
-			continue
-		}
-		out = append(out, datapath.SGCidr{Net: net_, Proto: proto, Port: uint16(pp.Port), CIDR: cidr, AllowedGroups: allowedGroups})
-	}
-	return out
 }
 
 func watchServiceVIPs(ctx context.Context, factory sdninformers.SharedInformerFactory, mgr *datapath.Manager, log *slog.Logger) {

@@ -293,15 +293,15 @@ func TestSecondaryPortCarriesItsInterface(t *testing.T) {
 	vpc := newVPC("team-a", "storage", 101, "10.20.0.0/24")
 	state := &datapath.AgentState{NodeName: "node1", NodeIP: "192.0.2.1"}
 
-	_, _, port, _, err := attachPortOn(t.Context(), client, vpc, "team-a", state, "team-a", "pod-a", "uid-a", "net1", nil, `{"app":"db"}`, "")
+	_, _, port, _, err := attachPortOn(t.Context(), client, vpc, "team-a", state, "team-a", "pod-a", "uid-a", "net1", nil, "web,db", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := port.Labels[sdnv1alpha1.LabelPodInterface]; got != "net1" {
 		t.Errorf("%s = %q, want net1", sdnv1alpha1.LabelPodInterface, got)
 	}
-	if got := port.Annotations[sdnv1alpha1.AnnotationPodLabels]; got != `{"app":"db"}` {
-		t.Errorf("pod-labels snapshot = %q", got)
+	if got := port.Annotations[sdnv1alpha1.AnnotationSecurityGroups]; got != "web,db" {
+		t.Errorf("%s = %q", sdnv1alpha1.AnnotationSecurityGroups, got)
 	}
 
 	_, _, primary, _, err := attachPort(t.Context(), client, newVPC("team-a", "tenant-a", 100, "10.10.0.0/24"), "team-a", state, "team-a", "pod-a", "uid-a", nil, "", "")

@@ -1391,6 +1391,7 @@ func autoConvert_v1alpha1_PortClaimSpec_To_sdn_PortClaimSpec(in *PortClaimSpec, 
 	out.MAC = in.MAC
 	out.IP = in.IP
 	out.ParentRef = (*sdn.LocalPortClaimRef)(unsafe.Pointer(in.ParentRef))
+	out.SecurityGroups = *(*[]string)(unsafe.Pointer(&in.SecurityGroups))
 	return nil
 }
 
@@ -1404,6 +1405,7 @@ func autoConvert_sdn_PortClaimSpec_To_v1alpha1_PortClaimSpec(in *sdn.PortClaimSp
 	out.MAC = in.MAC
 	out.IP = in.IP
 	out.ParentRef = (*LocalPortClaimRef)(unsafe.Pointer(in.ParentRef))
+	out.SecurityGroups = *(*[]string)(unsafe.Pointer(&in.SecurityGroups))
 	return nil
 }
 
@@ -1502,6 +1504,7 @@ func Convert_sdn_PortSpec_To_v1alpha1_PortSpec(in *sdn.PortSpec, out *PortSpec, 
 
 func autoConvert_v1alpha1_PortStatus_To_sdn_PortStatus(in *PortStatus, out *sdn.PortStatus, s conversion.Scope) error {
 	out.Groups = *(*[]int32)(unsafe.Pointer(&in.Groups))
+	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
 	return nil
 }
 
@@ -1512,6 +1515,7 @@ func Convert_v1alpha1_PortStatus_To_sdn_PortStatus(in *PortStatus, out *sdn.Port
 
 func autoConvert_sdn_PortStatus_To_v1alpha1_PortStatus(in *sdn.PortStatus, out *PortStatus, s conversion.Scope) error {
 	out.Groups = *(*[]int32)(unsafe.Pointer(&in.Groups))
+	out.Conditions = *(*[]v1.Condition)(unsafe.Pointer(&in.Conditions))
 	return nil
 }
 
@@ -1946,7 +1950,6 @@ func autoConvert_v1alpha1_SecurityGroupSpec_To_sdn_SecurityGroupSpec(in *Securit
 	if err := Convert_v1alpha1_LocalVPCRef_To_sdn_LocalVPCRef(&in.VPCRef, &out.VPCRef, s); err != nil {
 		return err
 	}
-	out.PodSelector = in.PodSelector
 	out.Ingress = *(*[]sdn.SecurityGroupRule)(unsafe.Pointer(&in.Ingress))
 	out.Egress = *(*[]sdn.SecurityGroupEgressRule)(unsafe.Pointer(&in.Egress))
 	return nil
@@ -1961,7 +1964,6 @@ func autoConvert_sdn_SecurityGroupSpec_To_v1alpha1_SecurityGroupSpec(in *sdn.Sec
 	if err := Convert_sdn_LocalVPCRef_To_v1alpha1_LocalVPCRef(&in.VPCRef, &out.VPCRef, s); err != nil {
 		return err
 	}
-	out.PodSelector = in.PodSelector
 	out.Ingress = *(*[]SecurityGroupRule)(unsafe.Pointer(&in.Ingress))
 	out.Egress = *(*[]SecurityGroupEgressRule)(unsafe.Pointer(&in.Egress))
 	return nil

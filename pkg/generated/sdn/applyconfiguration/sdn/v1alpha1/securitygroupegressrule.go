@@ -24,7 +24,7 @@ package v1alpha1
 // SecurityGroupEgressRule admits traffic from the group's members to a
 // destination, optionally narrowed to specific ports.
 type SecurityGroupEgressRuleApplyConfiguration struct {
-	// To is the admitted destination (a group, optionally in a peered VPC).
+	// To is the admitted destination.
 	To *SecurityGroupPeerApplyConfiguration `json:"to,omitempty"`
 	// Ports narrows the rule to specific destination ports. Empty means every
 	// port and protocol.

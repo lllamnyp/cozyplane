@@ -283,10 +283,11 @@ type PortSpec struct {
 
 // PortStatus is the controller-observed state of a Port.
 type PortStatus struct {
-	// Groups is the set of SecurityGroup numeric ids this Port belongs to
-	// (resolved from the pod's labels), folded into the datapath membership
-	// bitmap by the agent. Empty means "no groups" (legacy allow).
+	// Groups is the ids of the SecurityGroups enforced on this Port.
 	Groups []int32
+
+	// Conditions represent the latest available observations.
+	Conditions []metav1.Condition
 }
 
 // +genclient
@@ -492,10 +493,9 @@ const (
 
 // SecurityGroupSpec declares an intra-VPC policy group.
 type SecurityGroupSpec struct {
-	VPCRef      LocalVPCRef
-	PodSelector metav1.LabelSelector
-	Ingress     []SecurityGroupRule
-	Egress      []SecurityGroupEgressRule
+	VPCRef  LocalVPCRef
+	Ingress []SecurityGroupRule
+	Egress  []SecurityGroupEgressRule
 }
 
 // SecurityGroupRule admits traffic from one source, optionally port-narrowed.
@@ -535,9 +535,7 @@ type SecurityGroupStatus struct {
 // +genclient
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 
-// SecurityGroup is intra-VPC network policy (AWS-security-group-shaped):
-// destination-side eBPF enforcement of label-selected membership and
-// group/CIDR ingress rules within a single VPC.
+// SecurityGroup is a VPC's network policy: it selects member pods by label and admits traffic by group or by CIDR.
 type SecurityGroup struct {
 	metav1.TypeMeta
 	metav1.ObjectMeta
@@ -799,6 +797,9 @@ type PortClaimSpec struct {
 
 	// ParentRef makes the claim a secondary address of the interface that the named PortClaim, in the same VPC, pins.
 	ParentRef *LocalPortClaimRef
+
+	// SecurityGroups names the SecurityGroups of the VPC the claim's Port is attached to.
+	SecurityGroups []string
 }
 
 // PortClaimStatus is the identity pinned to the claim.

@@ -17,7 +17,6 @@ limitations under the License.
 package main
 
 import (
-	"net"
 	"strings"
 	"testing"
 
@@ -44,41 +43,6 @@ func TestGroupPeerReferenceBounds(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			if got := validGroupPeerReference(test.peer); got != test.valid {
 				t.Fatalf("reference validity = %v, want %v", got, test.valid)
-			}
-		})
-	}
-}
-
-func TestSecurityGroupCompilersRejectPortNarrowing(t *testing.T) {
-	_, cidr, err := net.ParseCIDR("192.0.2.0/24")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, test := range []struct {
-		name    string
-		compile func([]sdn.SecurityGroupPort) bool
-	}{
-		{"ingress group", func(ports []sdn.SecurityGroupPort) bool {
-			rows := compileRulePorts(100, 100, 1, 2, ports)
-			return len(rows) == 1 && rows[0].Port == 80
-		}},
-		{"egress group", func(ports []sdn.SecurityGroupPort) bool {
-			rows := compileEgressPorts(100, 100, 1, 2, ports)
-			return len(rows) == 1 && rows[0].Port == 80
-		}},
-		{"ingress CIDR", func(ports []sdn.SecurityGroupPort) bool {
-			rows := compileCidrPorts(100, cidr, 2, ports)
-			return len(rows) == 1 && rows[0].Port == 80
-		}},
-		{"egress CIDR", func(ports []sdn.SecurityGroupPort) bool {
-			rows := compileEgressCidrPorts(100, cidr, 2, ports)
-			return len(rows) == 1 && rows[0].Port == 80
-		}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			ports := []sdn.SecurityGroupPort{{Protocol: "TCP", Port: 65536}, {Protocol: "UDP", Port: -1}, {Protocol: "TCP", Port: 2147483647}, {Protocol: "TCP", Port: 80}}
-			if !test.compile(ports) {
-				t.Fatal("invalid port was narrowed into a datapath rule or valid port disappeared")
 			}
 		})
 	}

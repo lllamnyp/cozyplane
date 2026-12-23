@@ -194,8 +194,8 @@ ergonomics. Concretely we exploit:
   `Port/migrate`, `Port/status`, `VPC/peering`. The node agent gets RBAC to
   `bind` and write `status`, but not to mutate `spec`.
 - **Inline validation & defaulting** in the handler — no admission webhooks.
-  Overlap checks, MAC uniqueness, CIDR/dual-stack sanity, SG selector
-  resolvability, VNI uniqueness — all fail closed at write time.
+  Overlap checks, MAC uniqueness, CIDR/dual-stack sanity, the number of
+  SecurityGroups on a PortClaim, VNI uniqueness — all fail closed at write time.
 - **Projected (computed) resources** that aren't stored: `Port/effectivePolicy`
   (compiled SG ruleset for a port), `Subnet/allocations` (live free/used map),
   `VPC/topology`. Computed on read for debugging/observability.
@@ -226,8 +226,9 @@ Two tiers: **declarative** (authored by tenants/operators, desired state) and
   `VPCGateway`, because a bool on an object the tenant owns lets a tenant grant
   itself internet.
 - **`Subnet`** *(not built)* — `{ vpcRef, cidr, gateway, allocRanges[], dns }`.
-- **`SecurityGroup`** — `{ selector (labels, VPC-scoped), ingress[], egress[] }`;
-  rules reference other SGs / FQDNs / external CIDRs — never internal IPs.
+- **`SecurityGroup`** — `{ vpcRef, ingress[], egress[] }`; rules reference
+  other SGs or CIDRs. A Port is attached by its PortClaim's
+  `spec.securityGroups` or its pod's annotation.
 - **`NetworkAttachment`** *(not built, not planned)* — binds a workload class to
   `{ vpcRef, subnetRef, securityGroups[] }`. Secondary interfaces are declared
   in `k8s.v1.cni.cncf.io/networks` instead.

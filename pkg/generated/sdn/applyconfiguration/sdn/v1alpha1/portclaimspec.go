@@ -29,6 +29,8 @@ type PortClaimSpecApplyConfiguration struct {
 	IP *string `json:"ip,omitempty"`
 	// ParentRef makes the claim a secondary address of the interface that the named PortClaim, in the same VPC, pins.
 	ParentRef *LocalPortClaimRefApplyConfiguration `json:"parentRef,omitempty"`
+	// SecurityGroups names the SecurityGroups of the VPC the claim's Port is attached to, at most 16. A secondary address takes its parent's.
+	SecurityGroups []string `json:"securityGroups,omitempty"`
 }
 
 // PortClaimSpecApplyConfiguration constructs a declarative configuration of the PortClaimSpec type for use with
@@ -66,5 +68,15 @@ func (b *PortClaimSpecApplyConfiguration) WithIP(value string) *PortClaimSpecApp
 // If called multiple times, the ParentRef field is set to the value of the last call.
 func (b *PortClaimSpecApplyConfiguration) WithParentRef(value *LocalPortClaimRefApplyConfiguration) *PortClaimSpecApplyConfiguration {
 	b.ParentRef = value
+	return b
+}
+
+// WithSecurityGroups adds the given value to the SecurityGroups field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the SecurityGroups field.
+func (b *PortClaimSpecApplyConfiguration) WithSecurityGroups(values ...string) *PortClaimSpecApplyConfiguration {
+	for i := range values {
+		b.SecurityGroups = append(b.SecurityGroups, values[i])
+	}
 	return b
 }

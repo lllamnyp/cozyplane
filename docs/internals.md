@@ -91,10 +91,10 @@ maps and one program.
 | `ct_fwd` / `ct_rev` | LRU hash | the bridge's L4 NAT connection table | datapath (in-band) |
 | `svc_vips` | hash | {net, VIP, proto, port} → backend set + flags | agent (ServiceVIPs) |
 | `vpc_counters` | PERCPU hash | net id → {tx,rx bytes/packets} | datapath (in-band) |
-| `sg_members` | hash | {net, VPC IP} → `u64` group bitmap | agent (Ports' `status.groups`) |
-| `sg_rules` | hash | {dst net, src net, dst group, proto, port} → `u64` allowed-source bitmap | agent (SecurityGroups) |
-| `sg_egress` | hash | {src net, dst net, src group, proto, port} → allowed-dst-group bitmap | agent (SecurityGroups) |
-| `sg_cidr` | LPM trie | {net, proto, port, client CIDR} → allowed-group bitmap | agent (SecurityGroups) |
+| `sg_members` | hash | {net, VPC IP} → up to 16 group ids | agent (Ports' `status.groups`) |
+| `sg_rules` | hash | {dst net, src net, dst group, src group, proto, port} → presence | agent (SecurityGroups) |
+| `sg_egress` | hash | {src net, dst net, src group, dst group, proto, port} → presence | agent (SecurityGroups) |
+| `sg_cidr` / `sg_egress_cidr` | LPM trie | {net, group, proto, port, CIDR} → presence | agent (SecurityGroups) |
 | `sg_drops` | PERCPU hash | net id → policy-drop count | datapath (in-band) |
 | `params` | array | `[0]`=Geneve ifindex, `[1]`=default VNI | agent |
 
@@ -115,9 +115,9 @@ metered; north-south (gateway/floating) and ServiceVIP replies are a follow-up.
 Security groups (#7, intra-VPC policy — see [security-groups.md](security-groups.md)):
 `to_pod`, right after the isolation check, gates admitted east-west traffic
 destination-side. `sg_admit` (another stack-lean `noinline` subprogram, single
-`sg_query` pointer arg) looks up the destination's group bitmap in `sg_members`;
-if it is grouped, it unions the `sg_rules` allowed-source bitmaps for the
-destination's groups and admits only if that intersects the source's bitmap,
+`sg_query` pointer arg) looks up the destination's groups in `sg_members`; if
+it is grouped, it admits when, for one of those groups, `sg_cidr` covers the
+source address or `sg_rules` holds an entry for one of the source's groups,
 else drops and bumps `sg_drops`. TCP is gated on new connections only (SYN,
 no ACK) so replies pass without a conntrack; UDP always. **Egress** is the
 mirror (`sg_egress_admit` over the *source's* groups against `sg_egress`): a
@@ -129,16 +129,17 @@ The source's groups come from its *own* net
 (`sg_members[{srcnet, src}]`) and rules are keyed by `src_net` too, so a
 **peered** group can be admitted (`from: {group, vpc}`) while an unreferenced
 peer still hits the default-deny. Cross-peer identity is made authoritative by a
-**Geneve TLV**: `from_pod` stamps a grouped source's `{net, groups}` (from its
-veth, not the packet) into a Geneve option on encap; `from_overlay` — the only
-hook that sees tunnel metadata — reads it, runs `sg_admit` before delivery, and
-sets an `SG_OK` mark so `to_pod` skips the (spoofable) inference. So a
+**Geneve TLV**: `from_pod` stamps a grouped source's net (from its veth, not
+the packet) into a Geneve option on encap; `from_overlay` — the only hook that
+sees tunnel metadata — reads it, runs `sg_admit` before delivery, and sets an
+`SG_OK` mark so `to_pod` skips the (spoofable) inference. So a
 mutually-peered tenant can't wear another peer's *net*. (docs/security-groups.md
 has the trust model and its intra-VPC RPF caveat.)
 
 **North-south** (`from.cidr`): grouping closes a pod's north-south too — the
 `bridge_forward`/`floating_forward` DNAT points enforce SG before the `ct_fwd`
-alloc, `from: {cidr: 0.0.0.0/0}` reopening it via the `SG_WORLD` pseudo-group.
+alloc, `from: {cidr: 0.0.0.0/0}` reopening it through `sg_cidr`. A cidr rule
+matches pods of the VPC by their VPC address too.
 Kubelet stays exempt by *path*: pod-originated north-south is eBPF-redirected
 (from_pod/from_overlay stamp `NS_MARK`) and gated, while kubelet reaches
 `bridge_forward` via the kernel `/32` route unmarked and untouched — a first cut

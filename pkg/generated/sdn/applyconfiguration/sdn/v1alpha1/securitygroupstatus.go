@@ -28,8 +28,8 @@ import (
 //
 // SecurityGroupStatus is the observed state of a SecurityGroup.
 type SecurityGroupStatusApplyConfiguration struct {
-	// ID is the per-VPC numeric identity (1..63), allocated by the controller —
-	// the wire identity the datapath keys on. Zero means unallocated.
+	// ID is the per-VPC numeric identity the datapath keys on, allocated by the
+	// controller. Zero means unallocated.
 	ID *int32 `json:"id,omitempty"`
 	// Phase is the current lifecycle phase.
 	Phase *sdnv1alpha1.SecurityGroupPhase `json:"phase,omitempty"`

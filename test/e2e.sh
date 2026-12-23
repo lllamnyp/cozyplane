@@ -988,8 +988,10 @@ check_fail "cli(default) -> VPC IP still blocked after map recreation" \
   bash -c "$K exec cli -- wget -qO- -T3 http://10.0.0.2/ 2>/dev/null | grep -q ."
 
 phase "security groups: intra-VPC policy (#7)"
-# Labeled pods in vpc-a (all run the identity httpd on :80). Membership is
-# claim-time from the pod labels the CNI stamps, so the labels must be set here.
+# Pods in vpc-a (all run the identity httpd on :80). A pod joins a group by its
+# security-groups annotation, set further down on the running pods.
+sgattach() { $K -n team-a annotate pod "$1" --overwrite "sdn.cozystack.io/security-groups=$2" >/dev/null; }
+sggroups() { $K get ports -o jsonpath="{range .items[*]}{.spec.podName}{'='}{.status.groups}{'\n'}{end}" | awk -F= -v p="$1" '$1==p{print $2}'; }
 sglpod() { # sglpod <name> <label-yaml>
   $K -n team-a apply -f - >/dev/null <<EOF
 apiVersion: v1
@@ -1015,7 +1017,6 @@ kind: SecurityGroup
 metadata: {name: client, namespace: team-a}
 spec:
   vpcRef: {name: vpc-a}
-  podSelector: {matchLabels: {role: client}}
   # Egress is symmetric default-deny (v2): client must be allowed to reach web.
   egress: [{to: {group: web}, ports: [{protocol: TCP, port: 80}]}]
 ---
@@ -1024,9 +1025,10 @@ kind: SecurityGroup
 metadata: {name: web, namespace: team-a}
 spec:
   vpcRef: {name: vpc-a}
-  podSelector: {matchLabels: {role: web}}
   ingress: [{from: {group: client}, ports: [{protocol: TCP, port: 80}]}]
 EOF
+sgattach sgweb web
+sgattach sgcli client
 # Wait for id allocation + membership resolution.
 for i in $(seq 1 20); do
   g=$($K get ports -o jsonpath="{range .items[*]}{.spec.podName}{'='}{.status.groups}{'\n'}{end}" | awk -F= '$1=="sgweb"{print $2}')
@@ -1046,7 +1048,7 @@ $K apply -f - >/dev/null <<EOF
 apiVersion: sdn.cozystack.io/v1alpha1
 kind: SecurityGroup
 metadata: {name: client, namespace: team-a}
-spec: {vpcRef: {name: vpc-a}, podSelector: {matchLabels: {role: client}}}
+spec: {vpcRef: {name: vpc-a}}
 EOF
 sleep 3
 check_fail "sgcli -> sgweb:80 with no client egress rule (egress default-deny)" \
@@ -1058,7 +1060,6 @@ kind: SecurityGroup
 metadata: {name: client, namespace: team-a}
 spec:
   vpcRef: {name: vpc-a}
-  podSelector: {matchLabels: {role: client}}
   egress: [{to: {group: web}, ports: [{protocol: TCP, port: 80}]}]
 EOF
 sleep 3
@@ -1080,7 +1081,6 @@ kind: SecurityGroup
 metadata: {name: client, namespace: team-a}
 spec:
   vpcRef: {name: vpc-a}
-  podSelector: {matchLabels: {role: client}}
   egress:
   - {to: {group: web}, ports: [{protocol: TCP, port: 80}]}
   - {to: {cidr: 0.0.0.0/0}, ports: [{protocol: TCP, port: 80}]}
@@ -1095,7 +1095,6 @@ kind: SecurityGroup
 metadata: {name: client, namespace: team-a}
 spec:
   vpcRef: {name: vpc-a}
-  podSelector: {matchLabels: {role: client}}
   egress: [{to: {group: web}, ports: [{protocol: TCP, port: 80}]}]
 EOF
 sleep 3
@@ -1106,11 +1105,11 @@ phase "security groups: peered-group reference (v2, Geneve TLV)"
 # enforces). vpc-c is peered with vpc-a (a-to-c above).
 # NOTE: the pod is sgpeer, NOT cpeer — a pod named cpeer already exists (the
 # ServiceVIP section's, with an immutable hostname), and applying a different
-# spec over it is rejected, leaving a pod without this section's role label.
+# spec over it is rejected. It names its group before the group exists.
 $K -n team-a apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: Pod
-metadata: {name: sgpeer, namespace: team-a, labels: {role: cpeer}, annotations: {sdn.cozystack.io/vpc: vpc-c}}
+metadata: {name: sgpeer, namespace: team-a, annotations: {sdn.cozystack.io/vpc: vpc-c, sdn.cozystack.io/security-groups: cpeer}}
 spec: {nodeName: $W2, containers: [{name: c, image: busybox:1.36, command: ["sh","-c","$SRV"]}]}
 EOF
 $K apply -f - >/dev/null <<EOF
@@ -1119,7 +1118,6 @@ kind: SecurityGroup
 metadata: {name: cpeer, namespace: team-a}
 spec:
   vpcRef: {name: vpc-c}
-  podSelector: {matchLabels: {role: cpeer}}
   # Peer egress: cpeer (vpc-c) must be allowed to reach web in the peered vpc-a.
   egress: [{to: {group: web, vpc: {namespace: team-a, name: vpc-a}}, ports: [{protocol: TCP, port: 80}]}]
 EOF
@@ -1134,7 +1132,6 @@ kind: SecurityGroup
 metadata: {name: web, namespace: team-a}
 spec:
   vpcRef: {name: vpc-a}
-  podSelector: {matchLabels: {role: web}}
   ingress:
   - from: {group: client}
     ports: [{protocol: TCP, port: 80}]
@@ -1158,7 +1155,7 @@ check_fail "cli(default) -> sgweb.fabric before a cidr rule (N-S default-deny)" 
 $K -n team-a apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: Pod
-metadata: {name: probed, namespace: team-a, labels: {role: web}, annotations: {sdn.cozystack.io/vpc: vpc-a}}
+metadata: {name: probed, namespace: team-a, annotations: {sdn.cozystack.io/vpc: vpc-a, sdn.cozystack.io/security-groups: web}}
 spec:
   nodeName: $W
   containers:
@@ -1174,7 +1171,6 @@ kind: SecurityGroup
 metadata: {name: web, namespace: team-a}
 spec:
   vpcRef: {name: vpc-a}
-  podSelector: {matchLabels: {role: web}}
   ingress:
   - from: {group: client}
     ports: [{protocol: TCP, port: 80}]
@@ -1195,7 +1191,6 @@ kind: SecurityGroup
 metadata: {name: web, namespace: team-a}
 spec:
   vpcRef: {name: vpc-a}
-  podSelector: {matchLabels: {role: web}}
   ingress: [{from: {cidr: $1}, ports: [{protocol: TCP, port: 80}]}]
 EOF
 }
@@ -1205,6 +1200,164 @@ check "cli -> sgweb.fabric with from:{cidr:cli/32} (specific CIDR admits)" "sgwe
 websg "10.255.255.0/24"; sleep 4
 check_fail "cli -> sgweb.fabric with from:{cidr:unrelated/24} (specific CIDR denies)" \
   bash -c "$K exec cli -- wget -qO- -T3 http://$SGWEBFAB/ 2>/dev/null | grep -q ."
+
+# A cidr rule matches a pod of the VPC by its VPC address. web's only rule is
+# the unrelated /24 above, so nothing in the VPC reaches sgweb yet.
+SGNONE=$(vpcip sgnone)
+check_fail "sgnone -> sgweb with from:{cidr:unrelated/24} (in-VPC source outside the CIDR)" \
+  bash -c "$K -n team-a exec sgnone -- wget -qO- -T3 http://$SGWEB/ 2>/dev/null | grep -q ."
+websg "$SGNONE/32"; sleep 4
+check "sgnone -> sgweb with from:{cidr:sgnone/32} (in-VPC source admitted by CIDR)" "sgweb" httpid team-a sgnone "$SGWEB"
+check_fail "sgcli -> sgweb with from:{cidr:sgnone/32} (another in-VPC source stays out)" \
+  bash -c "$K -n team-a exec sgcli -- wget -qO- -T3 http://$SGWEB/ 2>/dev/null | grep -q ."
+websg "0.0.0.0/0"; sleep 4
+check "sgcli -> sgweb with from:{cidr:0.0.0.0/0} (all addresses include the VPC's own)" "sgweb" httpid team-a sgcli "$SGWEB"
+
+# Egress by CIDR reaches a pod of the VPC too, an ungrouped one included.
+check_fail "sgcli -> sgnone with no egress rule for it (grouped source, default-deny)" \
+  bash -c "$K -n team-a exec sgcli -- wget -qO- -T3 http://$SGNONE/ 2>/dev/null | grep -q ."
+$K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: SecurityGroup
+metadata: {name: client, namespace: team-a}
+spec:
+  vpcRef: {name: vpc-a}
+  egress:
+  - {to: {group: web}, ports: [{protocol: TCP, port: 80}]}
+  - {to: {cidr: $SGNONE/32}, ports: [{protocol: TCP, port: 80}]}
+EOF
+sleep 4
+check "sgcli -> sgnone with to:{cidr:sgnone/32} (in-VPC destination admitted by CIDR)" "sgnone" httpid team-a sgcli "$SGNONE"
+
+# More groups in one VPC than a 64-bit membership bitmap held: 70 fillers push
+# the next ids past 62, and a rule between two such groups must still enforce.
+websg "10.255.255.0/24"
+for i in $(seq 1 70); do cat <<EOF
+---
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: SecurityGroup
+metadata: {name: filler-$i, namespace: team-a}
+spec:
+  vpcRef: {name: vpc-a}
+EOF
+done | $K apply -f - >/dev/null
+for i in $(seq 1 30); do
+  n=$($K -n team-a get securitygroups -o jsonpath='{range .items[*]}{.status.id}{"\n"}{end}' | grep -c '^[1-9]')
+  [ "$n" -ge 72 ] && break; sleep 1
+done
+check_fail "sgcli -> sgweb before the high-id rule (web admits only an unrelated CIDR)" \
+  bash -c "$K -n team-a exec sgcli -- wget -qO- -T3 http://$SGWEB/ 2>/dev/null | grep -q ."
+$K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: SecurityGroup
+metadata: {name: hi-client, namespace: team-a}
+spec:
+  vpcRef: {name: vpc-a}
+---
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: SecurityGroup
+metadata: {name: hi-web, namespace: team-a}
+spec:
+  vpcRef: {name: vpc-a}
+  ingress: [{from: {group: hi-client}, ports: [{protocol: TCP, port: 80}]}]
+EOF
+sgattach sgweb web,hi-web
+sgattach sgcli client,hi-client
+for i in $(seq 1 30); do
+  case "$(sggroups sgweb)" in *,*) break;; esac; sleep 1
+done
+sleep 3
+check "hi-web and hi-client hold ids past 62" "2" bash -c \
+  "$K -n team-a get securitygroups hi-web hi-client -o jsonpath='{range .items[*]}{.status.id}{\"\n\"}{end}' | awk '\$1>62' | wc -l"
+check "sgcli -> sgweb:80 admitted by a rule between two groups with ids past 62" "sgweb" httpid team-a sgcli "$SGWEB"
+check_fail "sgnone -> sgweb still denied with 74 groups in the VPC" \
+  bash -c "$K -n team-a exec sgnone -- wget -qO- -T3 http://$SGWEB/ 2>/dev/null | grep -q ."
+sgattach sgweb web
+sgattach sgcli client
+$K -n team-a delete securitygroups hi-web hi-client $(for i in $(seq 1 70); do printf 'filler-%s ' "$i"; done) >/dev/null 2>&1
+
+phase "security groups: attachment by name"
+# A name with no group behind it closes the Port instead of leaving it
+# unfiltered: sgnone reaches sgweb by the CIDR rule until it names a group
+# that does not exist.
+websg "$SGNONE/32"; sleep 4
+check "sgnone -> sgweb by CIDR while sgnone names no group" "sgweb" httpid team-a sgnone "$SGWEB"
+sgattach sgnone no-such-group
+for i in $(seq 1 20); do [ "$(sggroups sgnone)" = "[65535]" ] && break; sleep 1; done
+sleep 3
+check "a Port naming a missing group carries the unresolved id" "[65535]" sggroups sgnone
+check "its GroupsResolved condition says a group is missing" "GroupNotFound" \
+  $K get ports -o jsonpath='{range .items[?(@.spec.podName=="sgnone")]}{.status.conditions[?(@.type=="GroupsResolved")].reason}{end}'
+check_fail "sgnone -> sgweb once sgnone names a missing group (closed, not unfiltered)" \
+  bash -c "$K -n team-a exec sgnone -- wget -qO- -T3 http://$SGWEB/ 2>/dev/null | grep -q ."
+# The group appears: the Port resolves it without being touched.
+$K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: SecurityGroup
+metadata: {name: no-such-group, namespace: team-a}
+spec:
+  vpcRef: {name: vpc-a}
+  egress: [{to: {group: web}, ports: [{protocol: TCP, port: 80}]}]
+EOF
+for i in $(seq 1 20); do case "$(sggroups sgnone)" in "[65535]"|"") sleep 1;; *) break;; esac; done
+sleep 3
+check "sgnone -> sgweb after the named group is created" "sgweb" httpid team-a sgnone "$SGWEB"
+$K -n team-a annotate pod sgnone sdn.cozystack.io/security-groups- >/dev/null
+$K -n team-a delete securitygroup no-such-group >/dev/null 2>&1
+for i in $(seq 1 20); do case "$(sggroups sgnone)" in ""|"[]") break;; esac; sleep 1; done
+
+# A PortClaim names its Port's groups, and they can change under a running pod.
+$K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: sgclaim, namespace: team-a}
+spec: {vpcRef: {name: vpc-a}, securityGroups: [client]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: sgclaimed, namespace: team-a, annotations: {sdn.cozystack.io/port-claim: sgclaim, sdn.cozystack.io/security-groups: web}}
+spec:
+  nodeName: $W2
+  containers: [{name: c, image: busybox:1.36, command: ["sh","-c","$SRV"]}]
+EOF
+$K -n team-a wait --for=condition=Ready pod/sgclaimed --timeout=60s >/dev/null 2>&1
+websg "10.255.255.0/24"
+$K -n team-a patch securitygroup web --type=merge -p '{"spec":{"ingress":[{"from":{"group":"client"},"ports":[{"protocol":"TCP","port":80}]}]}}' >/dev/null
+for i in $(seq 1 20); do case "$(sggroups sgclaimed)" in ""|"[]") sleep 1;; *) break;; esac; done
+sleep 4
+check "a claimed Port takes its claim's groups, not its pod's annotation" \
+  "[$($K -n team-a get securitygroup client -o jsonpath='{.status.id}')]" sggroups sgclaimed
+check "sgclaimed -> sgweb:80 as a member of client (cross-node)" "sgweb" httpid team-a sgclaimed "$SGWEB"
+$K -n team-a patch portclaim sgclaim --type=merge -p '{"spec":{"securityGroups":[]}}' >/dev/null
+for i in $(seq 1 20); do case "$(sggroups sgclaimed)" in ""|"[]") break;; esac; sleep 1; done
+sleep 3
+check_fail "sgclaimed -> sgweb after its claim drops the group" \
+  bash -c "$K -n team-a exec sgclaimed -- wget -qO- -T3 http://$SGWEB/ 2>/dev/null | grep -q ."
+# The limit is refused where the list is written.
+SEVENTEEN=$(for i in $(seq 1 17); do printf '"g%s",' "$i"; done | sed 's/,$//')
+check_fail "a PortClaim naming 17 groups is rejected by the apiserver" \
+  $K -n team-a patch portclaim sgclaim --type=merge -p "{\"spec\":{\"securityGroups\":[$SEVENTEEN]}}"
+check_fail "a PortClaim's address stays immutable" \
+  $K -n team-a patch portclaim sgclaim --type=merge -p '{"spec":{"ip":"10.0.0.250"}}'
+$K -n team-a apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sgmany
+  namespace: team-a
+  annotations:
+    sdn.cozystack.io/vpc: vpc-a
+    sdn.cozystack.io/security-groups: $(for i in $(seq 1 17); do printf 'g%s,' "$i"; done | sed 's/,$//')
+spec:
+  nodeName: $W
+  containers: [{name: c, image: busybox:1.36, command: ["sh","-c","$SRV"]}]
+EOF
+check_fail "a pod naming 17 groups is refused its network" \
+  $K -n team-a wait --for=condition=Ready pod/sgmany --timeout=20s
+check_ok "and the refusal says why" bash -c \
+  "$K -n team-a get events --field-selector involvedObject.name=sgmany -o jsonpath='{.items[*].message}' | grep -q 'security-groups'"
+$K -n team-a delete pod sgmany sgclaimed --wait=false >/dev/null 2>&1
+$K -n team-a delete portclaim sgclaim --wait=false >/dev/null 2>&1
 
 
 phase "LoadBalancer ingress: delivery for a status LB IP (lb-ingress.md)"

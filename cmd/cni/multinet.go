@@ -224,7 +224,7 @@ func claimedSecondary(secs []secondaryAttachment, claim *sdnv1alpha1.PortClaim) 
 }
 
 // addSecondaries attaches every secondary interface and writes the network-status annotation; on failure it releases the secondary interfaces it attached.
-func addSecondaries(ctx context.Context, args *skel.CmdArgs, conf *NetConf, secs []secondaryAttachment, podNS, podName, podUID, podLabels string, primary *current.Result) (err error) {
+func addSecondaries(ctx context.Context, args *skel.CmdArgs, conf *NetConf, secs []secondaryAttachment, podNS, podName, podUID, podGroups string, primary *current.Result) (err error) {
 	client, err := sdnClient()
 	if err != nil {
 		return fmt.Errorf("sdn client: %w", err)
@@ -256,7 +256,7 @@ func addSecondaries(ctx context.Context, args *skel.CmdArgs, conf *NetConf, secs
 		}
 		// A secondary interface routes by its VPC's default table; the pod's route-table annotation is its primary interface's.
 		vpcIP, pinnedMAC, port, bound, err := attachPortOn(ctx, client, sec.vpc, sec.sel.Namespace, state,
-			podNS, podName, podUID, sec.sel.Interface, sec.claim, podLabels, "")
+			podNS, podName, podUID, sec.sel.Interface, sec.claim, "", "")
 		if err != nil {
 			return fmt.Errorf("interface %s in vpc %s: %w", sec.sel.Interface, ref, err)
 		}
@@ -428,7 +428,7 @@ func resolveSecondaryAddrs(ctx context.Context, client sdnclientset.Interface, p
 }
 
 // addSecondaryAddrs binds each claim's Port to the pod as a further address of its parent's interface; on failure it releases the Ports it created.
-func addSecondaryAddrs(ctx context.Context, args *skel.CmdArgs, addrs []secondaryAddr, podNS, podName, podUID, podLabels string) (err error) {
+func addSecondaryAddrs(ctx context.Context, args *skel.CmdArgs, addrs []secondaryAddr, podNS, podName, podUID, podGroups string) (err error) {
 	client, err := sdnClient()
 	if err != nil {
 		return fmt.Errorf("sdn client: %w", err)
@@ -463,7 +463,7 @@ func addSecondaryAddrs(ctx context.Context, args *skel.CmdArgs, addrs []secondar
 		// The address answers on its interface's MAC, which is what its Port records.
 		claim := a.claim.DeepCopy()
 		claim.Status.MAC = podMAC.String()
-		ip, _, port, bound, err := attachPortOn(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, a.parent.ifName, claim, podLabels, a.parent.routeTable)
+		ip, _, port, bound, err := attachPortOn(ctx, client, vpc, vpcNS, state, podNS, podName, podUID, a.parent.ifName, claim, podGroups, a.parent.routeTable)
 		if err != nil {
 			return fmt.Errorf("secondary address of PortClaim %s/%s: %w", podNS, claim.Name, err)
 		}

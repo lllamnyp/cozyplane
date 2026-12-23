@@ -368,8 +368,7 @@ kind: Pod
 metadata:
   name: sgweb
   namespace: $NS
-  labels: {role: web}
-  annotations: {sdn.cozystack.io/vpc: sgvpc}
+  annotations: {sdn.cozystack.io/vpc: sgvpc, sdn.cozystack.io/security-groups: web}
 spec:
   nodeName: $W
   containers:
@@ -382,8 +381,7 @@ kind: Pod
 metadata:
   name: sgcli
   namespace: $NS
-  labels: {role: client}
-  annotations: {sdn.cozystack.io/vpc: sgvpc}
+  annotations: {sdn.cozystack.io/vpc: sgvpc, sdn.cozystack.io/security-groups: client}
 spec:
   nodeName: $W2
   containers:
@@ -401,7 +399,6 @@ kind: SecurityGroup
 metadata: {name: web, namespace: $NS}
 spec:
   vpcRef: {name: sgvpc}
-  podSelector: {matchLabels: {role: web}}
   ingress: [{from: {group: client}, ports: [{protocol: TCP, port: 8080}]}]
 ---
 apiVersion: sdn.cozystack.io/v1alpha1
@@ -409,28 +406,26 @@ kind: SecurityGroup
 metadata: {name: client, namespace: $NS}
 spec:
   vpcRef: {name: sgvpc}
-  podSelector: {matchLabels: {role: client}}
   egress: [{to: {group: web}, ports: [{protocol: TCP, port: 8080}]}]
 EOF
   # Wait for membership to resolve at all.
   for _ in $(seq 1 20); do [ "$(groups sgweb)" != "" ] && [ "$(groups sgweb)" != "[]" ] && break; sleep 2; done
-  served sgcli "http://$SGWEB:8080/" && pass "grouped client reaches web (membership resolved from labels)" \
+  served sgcli "http://$SGWEB:8080/" && pass "grouped client reaches web (membership resolved from the annotation)" \
     || fail "the SG rules did not admit the grouped client"
 
-  # THE POINT: relabel a RUNNING pod out of its group. v1 froze membership at
-  # claim time, so this changed nothing; it must now take effect.
-  $K -n "$NS" label pod sgcli role=bystander --overwrite >/dev/null
-  refused sgcli "http://$SGWEB:8080/" && pass "relabelled pod LOSES membership on a live pod (label-follows)" \
-    || fail "membership did not follow the label change (still admitted)"
+  # Detach a RUNNING pod from its group: it must take effect without a restart.
+  $K -n "$NS" annotate pod sgcli sdn.cozystack.io/security-groups- >/dev/null
+  refused sgcli "http://$SGWEB:8080/" && pass "detached pod LOSES membership on a live pod" \
+    || fail "membership did not follow the annotation change (still admitted)"
   for _ in $(seq 1 15); do [ "$(groups sgcli)" = "[]" ] || [ "$(groups sgcli)" = "" ] && break; sleep 2; done
   g=$(groups sgcli)
-  { [ "$g" = "[]" ] || [ -z "$g" ]; } && pass "Port.status.groups emptied for the relabelled pod" \
-    || fail "Port.status.groups still holds a group after the relabel (got '$g')"
+  { [ "$g" = "[]" ] || [ -z "$g" ]; } && pass "Port.status.groups emptied for the detached pod" \
+    || fail "Port.status.groups still holds a group after the detach (got '$g')"
 
   # And back: membership is not a one-way door.
-  $K -n "$NS" label pod sgcli role=client --overwrite >/dev/null
-  served sgcli "http://$SGWEB:8080/" && pass "relabelling back RE-JOINS the group (label-follows both ways)" \
-    || fail "membership did not follow the label back into the group"
+  $K -n "$NS" annotate pod sgcli sdn.cozystack.io/security-groups=client --overwrite >/dev/null
+  served sgcli "http://$SGWEB:8080/" && pass "attaching again RE-JOINS the group" \
+    || fail "membership did not follow the annotation back into the group"
 
   $K -n "$NS" delete securitygroup web client >/dev/null 2>&1
 fi

@@ -49,6 +49,11 @@ type PortClaimSpec struct {
 	// ParentRef makes the claim a secondary address of the interface that the named PortClaim, in the same VPC, pins.
 	// +optional
 	ParentRef *LocalPortClaimRef `json:"parentRef,omitempty"`
+
+	// SecurityGroups names the SecurityGroups of the VPC the claim's Port is attached to, at most 16. A secondary address takes its parent's.
+	// +listType=set
+	// +optional
+	SecurityGroups []string `json:"securityGroups,omitempty"`
 }
 
 // PortClaimStatus is the identity pinned to the claim.

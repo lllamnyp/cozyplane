@@ -42,7 +42,7 @@ func TestSecurityGroupRejectsUnusableReferences(t *testing.T) {
 				obj := base.DeepCopy()
 				test.edit(obj)
 				old := obj.DeepCopy()
-				old.Spec.PodSelector.MatchLabels = map[string]string{"role": "previous"}
+				old.Spec.Egress = append(old.Spec.Egress, sdn.SecurityGroupEgressRule{To: sdn.SecurityGroupPeer{CIDR: "192.0.2.0/24"}})
 				for _, errs := range []field.ErrorList{strategy.Validate(t.Context(), obj), strategy.ValidateUpdate(t.Context(), obj, old)} {
 					if len(errs) != 1 || len(diagnosticStatus(t, errs)) > 1024 {
 						t.Fatal("unusable reference admitted or unbounded diagnostic", errs)

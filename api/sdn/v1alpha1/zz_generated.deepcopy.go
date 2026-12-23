@@ -624,6 +624,11 @@ func (in *PortClaimSpec) DeepCopyInto(out *PortClaimSpec) {
 		*out = new(LocalPortClaimRef)
 		**out = **in
 	}
+	if in.SecurityGroups != nil {
+		in, out := &in.SecurityGroups, &out.SecurityGroups
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	return
 }
 
@@ -722,6 +727,13 @@ func (in *PortStatus) DeepCopyInto(out *PortStatus) {
 		in, out := &in.Groups, &out.Groups
 		*out = make([]int32, len(*in))
 		copy(*out, *in)
+	}
+	if in.Conditions != nil {
+		in, out := &in.Conditions, &out.Conditions
+		*out = make([]v1.Condition, len(*in))
+		for i := range *in {
+			(*in)[i].DeepCopyInto(&(*out)[i])
+		}
 	}
 	return
 }
@@ -1148,7 +1160,6 @@ func (in *SecurityGroupRule) DeepCopy() *SecurityGroupRule {
 func (in *SecurityGroupSpec) DeepCopyInto(out *SecurityGroupSpec) {
 	*out = *in
 	out.VPCRef = in.VPCRef
-	in.PodSelector.DeepCopyInto(&out.PodSelector)
 	if in.Ingress != nil {
 		in, out := &in.Ingress, &out.Ingress
 		*out = make([]SecurityGroupRule, len(*in))

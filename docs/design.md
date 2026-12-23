@@ -215,11 +215,16 @@ network has no route, no ARP visibility, and never appears in the pod's conntrac
 
 ## 7. Network identity & security groups (first-class)
 
-- Each port gets a **security identity** derived from workload metadata (labels)
+- Each port gets a **security identity**, the SecurityGroups it is attached to,
   **scoped to its VPC**, so identities never collide or leak across tenants.
-- **`SecurityGroup`** selects ports by metadata and defines ingress/egress in
-  terms of *other security groups*, FQDNs, or external CIDRs — never internal IP
-  ranges.
+- A port is **attached to `SecurityGroup`s by name**, on its PortClaim or its
+  pod. A group does not select its members: a port holds a bounded number of
+  groups, and only the port's owner can keep to a bound. A group defines
+  ingress/egress in
+  terms of *other security groups* or CIDRs. A CIDR matches a peer by its
+  address wherever the peer is: a pod of the VPC or of a peer by its VPC
+  address, anything else by the address it arrives with. Membership stays by
+  metadata; an address range is only ever a rule's peer.
 - Enforcement is in eBPF at both ends; the Geneve identity TLV lets the
   destination enforce on identity directly.
 - This subsumes what we use Cilium for today. **Cilium compatibility is not a
@@ -423,7 +428,7 @@ CRDs (sketch):
 
 - `VPC` / `Subnet` — tenant network(s): CIDRs, dual-stack, MTU, routing.
 - `PortBinding` — pinned `{VPC, IP, MAC}` ↔ workload identity; migration-stable.
-- `SecurityGroup` — metadata-selected ports; rules over identities/FQDNs/CIDRs.
+- `SecurityGroup` — rules over identities/CIDRs; ports are attached to it by name.
 - ~~`NetworkAttachment`~~ — not built; secondary interfaces are declared by
   annotation (§9).
 - `GatewayPolicy` / `ServiceExposure` — what crosses the VPC gateway (DNS, API,

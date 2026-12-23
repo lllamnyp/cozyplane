@@ -27,13 +27,7 @@ import (
 // SecurityGroupApplyConfiguration represents a declarative configuration of the SecurityGroup type for use
 // with apply.
 //
-// SecurityGroup is intra-VPC network policy, AWS-security-group-shaped: it
-// selects member pods by label and admits inbound traffic from other groups (in
-// the same VPC) or from north-south CIDRs. While no group selects a pod its
-// intra-VPC ingress is unrestricted (today's behavior); once any group selects
-// it, its ingress is default-deny, opened only by the union of its groups'
-// rules. Enforcement is destination-side in the eBPF datapath, so it is
-// placement-independent.
+// SecurityGroup is a set of rules that admit traffic by group or by CIDR; a Port is attached to it by its PortClaim or its pod's annotation.
 type SecurityGroupApplyConfiguration struct {
 	v1.TypeMetaApplyConfiguration    `json:",inline"`
 	*v1.ObjectMetaApplyConfiguration `json:"metadata,omitempty"`

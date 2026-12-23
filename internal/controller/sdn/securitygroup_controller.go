@@ -18,14 +18,14 @@ package sdn
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,12 +36,7 @@ import (
 	"github.com/lllamnyp/cozyplane/internal/sdnref"
 )
 
-// SecurityGroupReconciler allocates each SecurityGroup a per-VPC numeric id
-// (1..MaxSecurityGroupsPerVPC-1 — id MaxSecurityGroupsPerVPC is the reserved
-// north-south pseudo-group in the datapath) and reports readiness. The id is
-// the datapath's wire identity, scoped to the VPC (net), so distinct VPCs reuse
-// the same ids freely. Allocation is a live API read, with the same
-// deterministic duplicate repair as VNI allocation.
+// SecurityGroupReconciler allocates each SecurityGroup an id unique in its VPC and reports readiness.
 type SecurityGroupReconciler struct {
 	client.Client
 
@@ -112,15 +107,13 @@ func (r *SecurityGroupReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	return ctrl.Result{}, nil
 }
 
-// allocateID returns the lowest id in [1, MaxSecurityGroupsPerVPC) not used by
-// another SecurityGroup in the SAME VPC (owner namespace + local VPC name). A
-// live read, like VNI allocation. Returns 0 when the VPC is already full.
+// allocateID returns the lowest id not used by another SecurityGroup of sg's VPC, or 0 when none is free.
 func (r *SecurityGroupReconciler) allocateID(ctx context.Context, sg *sdnv1alpha1.SecurityGroup) (int32, error) {
 	used, err := r.usedIDs(ctx, sg)
 	if err != nil {
 		return 0, err
 	}
-	for id := int32(1); id < sdnv1alpha1.MaxSecurityGroupsPerVPC; id++ {
+	for id := int32(1); id <= sdnv1alpha1.MaxSecurityGroupsPerVPC; id++ {
 		if !used[id] {
 			return id, nil
 		}
@@ -186,33 +179,39 @@ func (r *SecurityGroupReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// PortMembershipReconciler resolves a Port's SecurityGroup membership from the
-// pod's LIVE labels, writing the group ids into Port.status.groups — the input
-// the agent folds into the datapath membership bitmap. Membership FOLLOWS
-// labels (docs/security-groups.md § Membership): it is recomputed on Port
-// creation, on any SecurityGroup change in the Port's VPC, and on the pod's own
-// label edits — the contract NetworkPolicy has always had. The CNI's pod-labels
-// annotation is only the fallback for when the Port has no live pod (a
-// persistent VM Port between launchers; a CRD-mode install with no pod access),
-// so membership holds steady instead of collapsing to "no groups".
+// PortMembershipReconciler resolves the SecurityGroups a Port names into Port.status.groups.
 type PortMembershipReconciler struct {
 	client.Client
 }
 
-// podLabelsFor returns the labels to evaluate selectors against: the live pod's
-// if the Port names one that exists, else the claim-time snapshot.
-func (r *PortMembershipReconciler) podLabelsFor(ctx context.Context, port *sdnv1alpha1.Port) map[string]string {
-	ns := port.Labels[sdnv1alpha1.LabelPodNamespace]
-	name := port.Labels[sdnv1alpha1.LabelPodName]
-	if ns != "" && name != "" {
-		var pod corev1.Pod
-		if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &pod); err == nil {
-			if pod.DeletionTimestamp == nil {
-				return pod.Labels
+// declaredGroups returns the SecurityGroup names a Port is attached to: its PortClaim's, or else its pod's annotation.
+func (r *PortMembershipReconciler) declaredGroups(ctx context.Context, port *sdnv1alpha1.Port) ([]string, error) {
+	if ns, name := port.Labels[sdnv1alpha1.LabelClaimNamespace], port.Labels[sdnv1alpha1.LabelClaimName]; ns != "" && name != "" {
+		var claim sdnv1alpha1.PortClaim
+		if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &claim); err != nil {
+			return nil, client.IgnoreNotFound(err)
+		}
+		if ref := claim.Spec.ParentRef; ref != nil {
+			var parent sdnv1alpha1.PortClaim
+			if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: ref.Name}, &parent); err != nil {
+				return nil, client.IgnoreNotFound(err)
 			}
+			return parent.Spec.SecurityGroups, nil
+		}
+		return claim.Spec.SecurityGroups, nil
+	}
+	// The annotation speaks for the pod's primary interface; its group names belong to that interface's VPC.
+	if port.Labels[sdnv1alpha1.LabelPodInterface] != "" {
+		return nil, nil
+	}
+	value := port.Annotations[sdnv1alpha1.AnnotationSecurityGroups]
+	if ns, name := port.Labels[sdnv1alpha1.LabelPodNamespace], port.Labels[sdnv1alpha1.LabelPodName]; ns != "" && name != "" {
+		var pod corev1.Pod
+		if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &pod); err == nil && pod.DeletionTimestamp == nil {
+			value = pod.Annotations[sdnv1alpha1.AnnotationSecurityGroups]
 		}
 	}
-	return decodePodLabels(port.Annotations[sdnv1alpha1.AnnotationPodLabels])
+	return sdnref.ParseSecurityGroups(value)
 }
 
 func (r *PortMembershipReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -226,31 +225,56 @@ func (r *PortMembershipReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 
-	podLabels := r.podLabelsFor(ctx, &port)
-
-	// Evaluate every SecurityGroup in the Port's VPC (owner namespace + name).
-	var groups sdnv1alpha1.SecurityGroupList
-	if err := r.List(ctx, &groups, client.InNamespace(port.Spec.VPCRef.Namespace)); err != nil {
-		return ctrl.Result{}, fmt.Errorf("list SecurityGroups: %w", err)
+	cond := metav1.Condition{
+		Type:               sdnv1alpha1.PortConditionGroupsResolved,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Resolved",
+		ObservedGeneration: port.Generation,
 	}
 	var ids []int32
-	for i := range groups.Items {
-		sg := &groups.Items[i]
-		if sg.Spec.VPCRef.Name != port.Spec.VPCRef.Name || sg.Status.ID == 0 {
-			continue
+	names, err := r.declaredGroups(ctx, &port)
+	if err != nil {
+		// An invalid declaration closes the Port: an unfiltered one would be the opposite of what was asked.
+		ids = []int32{sdnv1alpha1.SecurityGroupIDUnresolved}
+		cond.Status = metav1.ConditionFalse
+		cond.Reason = "InvalidAnnotation"
+		cond.Message = fmt.Sprintf("%s: %v", sdnv1alpha1.AnnotationSecurityGroups, err)
+	} else if len(names) != 0 {
+		var groups sdnv1alpha1.SecurityGroupList
+		if err := r.List(ctx, &groups, client.InNamespace(port.Spec.VPCRef.Namespace)); err != nil {
+			return ctrl.Result{}, fmt.Errorf("list SecurityGroups: %w", err)
 		}
-		sel, err := metav1.LabelSelectorAsSelector(&sg.Spec.PodSelector)
-		if err != nil {
-			logger.Error(err, "invalid podSelector", "securityGroup", sg.Name)
-			continue
+		byName := map[string]int32{}
+		for i := range groups.Items {
+			sg := &groups.Items[i]
+			if sg.Spec.VPCRef.Name == port.Spec.VPCRef.Name && sg.Status.ID != 0 {
+				byName[sg.Name] = sg.Status.ID
+			}
 		}
-		if sel.Matches(labels.Set(podLabels)) {
-			ids = append(ids, sg.Status.ID)
+		var missing []string
+		for _, name := range names {
+			if id, ok := byName[name]; ok {
+				ids = append(ids, id)
+			} else {
+				missing = append(missing, name)
+			}
 		}
+		if len(missing) != 0 {
+			ids = append(ids, sdnv1alpha1.SecurityGroupIDUnresolved)
+			cond.Status = metav1.ConditionFalse
+			cond.Reason = "GroupNotFound"
+			cond.Message = fmt.Sprintf("no SecurityGroup with an id in VPC %s/%s: %s", port.Spec.VPCRef.Namespace, port.Spec.VPCRef.Name, strings.Join(missing, ", "))
+		}
+		slices.Sort(ids)
+		ids = slices.Compact(ids)
 	}
-	slices.Sort(ids)
 
-	if slices.Equal(port.Status.Groups, ids) {
+	// A Port that names no groups carries the condition only to report that an earlier problem is gone.
+	changed := false
+	if len(ids) != 0 || apimeta.FindStatusCondition(port.Status.Conditions, cond.Type) != nil {
+		changed = apimeta.SetStatusCondition(&port.Status.Conditions, cond)
+	}
+	if slices.Equal(port.Status.Groups, ids) && !changed {
 		return ctrl.Result{}, nil
 	}
 	port.Status.Groups = ids
@@ -264,8 +288,7 @@ func (r *PortMembershipReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	return ctrl.Result{}, nil
 }
 
-// mapSGToPorts re-enqueues every Port in a SecurityGroup's VPC when the group
-// changes — a selector or id change can move any Port in or out of the group.
+// mapSGToPorts re-enqueues every Port in a SecurityGroup's VPC: the group's id may have changed.
 func (r *PortMembershipReconciler) mapSGToPorts(ctx context.Context, obj client.Object) []ctrl.Request {
 	sg, ok := obj.(*sdnv1alpha1.SecurityGroup)
 	if !ok {
@@ -285,10 +308,7 @@ func (r *PortMembershipReconciler) mapSGToPorts(ctx context.Context, obj client.
 	return reqs
 }
 
-// mapPodToPorts re-enqueues the Port(s) a pod owns when the pod changes — the
-// label-follows trigger. The CNI stamps pod-namespace/pod-name on every Port it
-// creates, so the reverse index is a plain list filter (Ports are cluster-scoped
-// and few per node; a field index is the optimization if this ever shows up).
+// mapPodToPorts re-enqueues the Ports of a pod: its annotation may have changed.
 func (r *PortMembershipReconciler) mapPodToPorts(ctx context.Context, obj client.Object) []ctrl.Request {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
@@ -308,24 +328,25 @@ func (r *PortMembershipReconciler) mapPodToPorts(ctx context.Context, obj client
 	return reqs
 }
 
+// mapClaimToPorts re-enqueues the Ports of a PortClaim's namespace that belong to a claim: the claim's or its secondary addresses'.
+func (r *PortMembershipReconciler) mapClaimToPorts(ctx context.Context, obj client.Object) []ctrl.Request {
+	var ports sdnv1alpha1.PortList
+	if err := r.List(ctx, &ports, client.MatchingLabels{sdnv1alpha1.LabelClaimNamespace: obj.GetNamespace()}); err != nil {
+		return nil
+	}
+	var reqs []ctrl.Request
+	for i := range ports.Items {
+		reqs = append(reqs, ctrl.Request{NamespacedName: types.NamespacedName{Name: ports.Items[i].Name}})
+	}
+	return reqs
+}
+
 func (r *PortMembershipReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&sdnv1alpha1.Port{}).
 		Watches(&sdnv1alpha1.SecurityGroup{}, handler.EnqueueRequestsFromMapFunc(r.mapSGToPorts)).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapPodToPorts)).
+		Watches(&sdnv1alpha1.PortClaim{}, handler.EnqueueRequestsFromMapFunc(r.mapClaimToPorts)).
 		Named("portmembership").
 		Complete(r)
-}
-
-// decodePodLabels parses the JSON pod-labels annotation; a missing or malformed
-// value yields an empty set (the Port simply matches only empty selectors).
-func decodePodLabels(s string) map[string]string {
-	if s == "" {
-		return nil
-	}
-	var m map[string]string
-	if err := json.Unmarshal([]byte(s), &m); err != nil {
-		return nil
-	}
-	return m
 }

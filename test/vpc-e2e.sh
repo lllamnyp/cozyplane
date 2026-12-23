@@ -235,15 +235,14 @@ $K -n "$NS" exec a1 -- nslookup -timeout=4 kubernetes.default >/dev/null 2>&1 \
 
 # ---------------------------------------------------------------------------
 phase "SecurityGroup: intra-VPC policy still enforces"
-$K -n "$NS" label pod a1 role=web --overwrite >/dev/null
-$K -n "$NS" label pod a2 role=client --overwrite >/dev/null
+$K -n "$NS" annotate pod a1 sdn.cozystack.io/security-groups=web --overwrite >/dev/null
+$K -n "$NS" annotate pod a2 sdn.cozystack.io/security-groups=client --overwrite >/dev/null
 apply <<EOF
 apiVersion: sdn.cozystack.io/v1alpha1
 kind: SecurityGroup
 metadata: {name: web, namespace: $NS}
 spec:
   vpcRef: {name: va}
-  podSelector: {matchLabels: {role: web}}
   ingress: [{from: {group: client}, ports: [{protocol: TCP, port: 8080}]}]
 ---
 apiVersion: sdn.cozystack.io/v1alpha1
@@ -251,16 +250,16 @@ kind: SecurityGroup
 metadata: {name: client, namespace: $NS}
 spec:
   vpcRef: {name: va}
-  podSelector: {matchLabels: {role: client}}
   egress: [{to: {group: web}, ports: [{protocol: TCP, port: 8080}]}]
 EOF
 got=""
 for _ in $(seq 1 10); do got=$(who a2 "http://$A1:8080/"); [ "$got" = "a1" ] && break; sleep 3; done
 [ "$got" = "a1" ] && pass "the grouped client is admitted by the SG rules" \
   || fail "SG rules did not admit the grouped client (got '$got')"
-$K -n "$NS" label pod a2 role=bystander --overwrite >/dev/null
-refused a2 "http://$A1:8080/" && pass "relabelling a live pod out of its group cuts it off (label-follows)" \
-  || fail "SG membership did not follow the label change"
+$K -n "$NS" annotate pod a2 sdn.cozystack.io/security-groups- >/dev/null
+refused a2 "http://$A1:8080/" && pass "detaching a live pod from its group cuts it off" \
+  || fail "SG membership did not follow the annotation change"
+$K -n "$NS" annotate pod a1 sdn.cozystack.io/security-groups- >/dev/null
 $K -n "$NS" delete securitygroup web client >/dev/null 2>&1
 
 # ---------------------------------------------------------------------------

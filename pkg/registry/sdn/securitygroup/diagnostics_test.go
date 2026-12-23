@@ -24,7 +24,6 @@ import (
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
@@ -83,7 +82,7 @@ func TestSecurityGroupReportsEveryInvalidRule(t *testing.T) {
 func TestSecurityGroupDiagnosticRecoveryAndImmutableVPC(t *testing.T) {
 	strategy := NewStrategy(nil)
 	peerVPC := &sdn.VPCRef{Namespace: "tenant-b", Name: "vpc-b"}
-	obj := &sdn.SecurityGroup{Spec: sdn.SecurityGroupSpec{VPCRef: sdn.LocalVPCRef{Name: "vpc"}, PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"role": "app"}}, Ingress: []sdn.SecurityGroupRule{
+	obj := &sdn.SecurityGroup{Spec: sdn.SecurityGroupSpec{VPCRef: sdn.LocalVPCRef{Name: "vpc"}, Ingress: []sdn.SecurityGroupRule{
 		{From: sdn.SecurityGroupPeer{CIDR: "192.0.2.7/24"}, Ports: []sdn.SecurityGroupPort{{Protocol: "TCP", Port: 0}}},
 		{From: sdn.SecurityGroupPeer{Group: "peer", VPC: peerVPC}, Ports: []sdn.SecurityGroupPort{{Protocol: "UDP", Port: 65535}}},
 	}, Egress: make([]sdn.SecurityGroupEgressRule, 4096)}}

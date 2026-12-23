@@ -20,7 +20,6 @@ import (
 	"testing"
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestSecurityGroupAdmissionRejectsWildcardPortOverflow(t *testing.T) {
@@ -40,10 +39,5 @@ func TestSecurityGroupAdmissionRejectsWildcardPortOverflow(t *testing.T) {
 		if accepted := len(strategy.ValidateUpdate(t.Context(), obj, base)) == 0; accepted != test.valid {
 			t.Fatal("unexpected update admission", test, accepted)
 		}
-	}
-	obj := base.DeepCopy()
-	obj.Spec.PodSelector.MatchExpressions = []metav1.LabelSelectorRequirement{{Key: "role", Operator: "invalid", Values: []string{"app"}}}
-	if len(strategy.Validate(t.Context(), obj)) == 0 || len(strategy.ValidateUpdate(t.Context(), obj, base)) == 0 {
-		t.Fatal("invalid selector admitted; it would silently select no protected endpoints")
 	}
 }
