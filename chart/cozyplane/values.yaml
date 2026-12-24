@@ -88,6 +88,13 @@ agent:
       # Sized for the same preallocated map footprint as the request above, with
       # headroom for new maps — not for the Go heap.
       memory: 512Mi
+  # Placement of the agent pods, set on the pod spec as is. The agent is the
+  # CNI, and a node it does not run on gets no pod networking, so the default
+  # tolerates every taint. A tolerations list replaces it.
+  nodeSelector: {}
+  affinity: {}
+  tolerations:
+    - operator: Exists
 
 controller:
   replicas: 1
@@ -98,6 +105,11 @@ controller:
       memory: 64Mi
     limits:
       memory: 128Mi
+  # Placement of the controller pods, set on the pod spec as is.
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
+  topologySpreadConstraints: []
 
 # The export ValidatingAdmissionPolicy that gates VPCBinding creation on the
 # 'export' verb of the referenced VPC. Requires Kubernetes >= 1.30. Disable only

@@ -116,6 +116,57 @@ etcd:
     emptyDir: {}
 ```
 
+## Placement
+
+Each workload takes its scheduling rules from values and gets them as written, on its pod spec or on the `EtcdCluster`. A value replaces the chart default instead of merging with it, and `[]` removes a default list.
+
+| Workload | Values | Default |
+| --- | --- | --- |
+| apiserver | `nodeSelector`, `affinity`, `tolerations`, `topologySpreadConstraints` | soft spread over nodes (`ScheduleAnyway`) |
+| operator-managed etcd | `etcd.operator.affinity`, `etcd.operator.tolerations`, `etcd.operator.topologySpreadConstraints` | hard spread over nodes (`DoNotSchedule`) |
+| built-in etcd | `etcd.nodeSelector`, `etcd.affinity`, `etcd.tolerations`, `etcd.topologySpreadConstraints` | none |
+
+The `EtcdCluster` API has no `nodeSelector`. Pin the members with `etcd.operator.affinity.nodeAffinity`.
+
+### etcd members
+
+By default no two members share a node while some node has none. Members that share a node fail together, and losing two of three loses quorum. A member on a node-local volume never leaves its node, so a shared node stays shared.
+
+```yaml
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: DoNotSchedule
+    nodeTaintsPolicy: Ignore
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/instance: cozyplane-etcd
+```
+
+The skew is counted over the nodes that exist, so fewer nodes than members do not block a start: one node takes all three members, two nodes take two and one. A node the members cannot run on because of a taint still counts, as a node with no member:
+
+- A node with a taint the members do not tolerate, such as a tainted control plane. While one exists, every other node takes at most one member, and members beyond the number of schedulable nodes stay Pending. Add the taint to `etcd.operator.tolerations` (etcd-operator v0.6.0 or later; older operators drop the field), or set `nodeTaintsPolicy: Honor` in your own constraint. Do it before the first install or while every member is Ready; for a member that is already Pending see [Changing placement on a running cluster](#changing-placement-on-a-running-cluster).
+- A cordoned node, or a node that is down while its `Node` object exists. A member pushed off it waits for that node or a node with no member, instead of joining another member and staying there once the node is back. `nodeTaintsPolicy: Honor` gives this up.
+
+Nodes that `etcd.operator.affinity.nodeAffinity` excludes do not count.
+
+### Changing placement on a running cluster
+
+The operator copies `affinity`, `tolerations` and `topologySpreadConstraints` into an `EtcdMember` when it creates the member, and builds the member's Pod from that copy. A change moves no running member; only members created afterwards follow it.
+
+Change placement while every member is Ready. The operator then records the new rules in the `EtcdCluster`'s `status.observed`, and builds every new member from there.
+
+To move a member off a node it shares, replace it: delete its `EtcdMember`, and the operator removes it from the etcd cluster, deletes its PVC with it, and adds a new member built from `status.observed`. The new member starts on an empty volume and copies its data from the others. So replace a member only while the others are Ready and hold quorum, and never with `replicas: 1`, where the member's volume is the only copy of the data. By default the etcd-operator chart denies deleting an `EtcdMember` unless it carries the `allow-deletion` annotation, so set that first:
+
+```sh
+kubectl annotate etcdmember.etcd-operator.cozystack.io <member> --namespace <namespace> etcd-operator.cozystack.io/allow-deletion=true
+kubectl delete etcdmember.etcd-operator.cozystack.io <member> --namespace <namespace>
+```
+
+Delete one member at a time. Right after a deletion `Ready` can still show the old count, so before the next one check that `kubectl get etcdmember.etcd-operator.cozystack.io --namespace <namespace>` lists the replacement, then wait until `kubectl get etcdcluster.etcd-operator.cozystack.io cozyplane-etcd --namespace <namespace>` shows `Ready` equal to `Replicas`.
+
+A member that is already Pending keeps the rules it was created with. On a cluster that has bootstrapped, change the values and check `status.observed`. Only if it still shows the old rules, [force the progress deadline](https://github.com/cozystack/etcd-operator/blob/v0.6.0/docs/operations.md#forcing-escalation-shortening-the-deadline). Once it shows the new rules, replace the Pending member right away, as above. A cluster whose first member never started has to be [recreated](https://github.com/cozystack/etcd-operator/blob/v0.6.0/docs/operations.md#availablefalsebootstrapfailed). With `replicas: 1`, make the member's node schedulable again instead.
+
 ## Legacy: installs that served `sdn.cozystack.io` from CRDs
 
 This section applies only to clusters installed from cozyplane before

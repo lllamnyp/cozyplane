@@ -194,6 +194,7 @@ split-horizon resolver already gives).
 - [x] CRD-served API (prototype) with RBAC and validation
 - [x] Aggregated apiserver (extension API) — built and served
 - [x] Durable etcd (operator-managed, TLS/headless) with a built-in single-pod fallback
+- [x] etcd members spread one per node by default (a `DoNotSchedule` hostname spread on the `EtcdCluster`), and every chart workload takes its placement from values — [chart/cozyplane-apiserver/README.md](../chart/cozyplane-apiserver/README.md) § Placement. The rule was set by hand on a real cluster (etcd-operator v0.6.0) and its scheduler cases (one node, fewer nodes than members, tainted and cordoned nodes) checked on kind; the chart itself is verified by rendering only
 - [x] Default-deny VPC attachment: a `VPCBinding` authorizes use, the VPC's namespace is ownership
 - Migration cutover adopts the Kube-OVN model (replaces the `/migrate`+`/bind` subresource idea — the only caller is our own controller, and Kube-OVN exposes no such API) — `live-migration.md`
   - [x] Stage 1 — the PortClaim controller keeps `spec.node` on the live pod of the current node, else the only live pod (generic; the former `VMI.status.nodeName` watch is removed)
