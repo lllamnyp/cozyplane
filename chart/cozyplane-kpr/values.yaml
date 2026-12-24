@@ -4,7 +4,7 @@
 # procedure and how the pin is refreshed.
 # It imports Cilium's LB control plane, so it is a large image and a SEPARATE
 # component from the cozyplane agent — never co-mingled.
-image: ghcr.io/lllamnyp/cozyplane-kpr@sha256:ba0b4babaddcda91af3c4aab58d5f999541b0bcd5437d1af7ba1edf5bfce03da
+image: ghcr.io/lllamnyp/cozyplane-kpr@sha256:3833a198d206a0bb2b5378e2d2760030279391d5d52f135872e52897615dc1a2
 imagePullPolicy: IfNotPresent
 imagePullSecrets: []
 
