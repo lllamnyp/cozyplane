@@ -173,8 +173,7 @@ spec:
       dnsPolicy: Default
       serviceAccountName: cozyplane-agent
       priorityClassName: {{ .Values.agent.priorityClassName }}
-      tolerations:
-        - operator: Exists
+      {{- include "cozyplane.placement" .Values.agent | nindent 6 }}
       terminationGracePeriodSeconds: 5
       {{- include "cozyplane.imagePullSecrets" . | nindent 6 }}
       initContainers:

@@ -30,3 +30,10 @@ bpffsRoot: /sys/fs/bpf
 # verify, and one that black-holes silently when the fabric denies it. Hence
 # opt-in (docs/lb-ingress.md, DSR caveats).
 clusterDSR: false
+
+# Placement of the kpr pods, set on the pod spec as is. The default tolerates
+# every taint, so kpr runs on every node; a tolerations list replaces it.
+nodeSelector: {}
+affinity: {}
+tolerations:
+  - operator: Exists

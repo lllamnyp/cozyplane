@@ -53,6 +53,7 @@ most likely to set:
   `00-cozyplane.conflist` to sort ahead of a co-installed CNI (e.g. Cilium).
 - `genevePort` — override only to avoid a clash with another overlay on 6081.
 - `exportPolicy.enabled` — the VPCBinding export admission gate (needs k8s 1.30+).
+- `agent.nodeSelector`, `agent.affinity`, `agent.tolerations`, and the same plus `topologySpreadConstraints` under `controller` — pod placement, set as written. The agent's default tolerates every taint, so it runs on every node.
 - `crds.enabled` — the `local.sdn.cozystack.io` CRDs (default true; disable
   only if you install them out-of-band). It does not affect the tenant group,
   which has no CRDs.
