@@ -13,6 +13,25 @@ resources:
   limits:
     memory: 256Mi
 
+# Placement of the apiserver pods, set on the pod spec as is. A value replaces
+# the chart default; `[]` removes the default spread (README.md § Placement).
+nodeSelector: {}
+affinity: {}
+tolerations: []
+# Prefers one replica per node but never leaves one Pending: the server is
+# stateless, so replicas sharing a node cost availability only until one is
+# rescheduled, while DoNotSchedule can stall a replica or a rollout.
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app: cozyplane-apiserver
+    # Spreads each ReplicaSet on its own; counted together, a rollout can end
+    # with both new pods on one node.
+    matchLabelKeys: [pod-template-hash]
+
 etcd:
   # Operator-managed etcd (the aenix-io etcd-operator; Cozystack ships it):
   # replicated, PVC-backed, TLS end to end. The production path, and the default
@@ -36,6 +55,26 @@ etcd:
     # a member's data survives losing the node it was scheduled on. Cozystack's
     # storage layers (linstor, blockstor) both provide a "replicated" class.
     storageClass: "replicated"
+    # Placement of the members, set on the EtcdCluster as is; a value replaces
+    # the chart default. The EtcdCluster has no nodeSelector: use
+    # affinity.nodeAffinity. A change moves no running member (README.md §
+    # Placement).
+    affinity: {}
+    tolerations: []
+    # No two members on one node while some node has none. A preference is not
+    # enough: other scores can outweigh it, and a member on node-local storage
+    # never leaves its node. Fewer nodes than members still start; the README
+    # covers the cases that leave a member Pending.
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        # The API default, spelled out: a cordoned node still counts, so a
+        # drained member waits for it instead of joining another member.
+        nodeTaintsPolicy: Ignore
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/instance: cozyplane-etcd
   # Built-in single-pod etcd (dev/evaluation only).
   image: registry.k8s.io/etcd:3.5.16-0
   # Storage for the built-in single-pod etcd. Default is a PVC: an emptyDir
@@ -55,3 +94,8 @@ etcd:
       memory: 128Mi
     limits:
       memory: 256Mi
+  # Placement of the built-in etcd pod, set on the pod spec as is.
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
+  topologySpreadConstraints: []

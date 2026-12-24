@@ -121,6 +121,7 @@ spec:
     medium: Memory
     {{- end }}
     size: {{ .Values.etcd.operator.size }}
+  {{- include "cozyplane-apiserver.placement" .Values.etcd.operator | nindent 2 }}
   options:
     autoCompactionMode: periodic
     autoCompactionRetention: "5m"
