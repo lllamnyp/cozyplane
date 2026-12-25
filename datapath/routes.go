@@ -28,22 +28,27 @@ const (
 	RouteInternet   RouteKind = 4
 	RouteBlackhole  RouteKind = 5
 	RouteUnresolved RouteKind = 6
+	RoutePort       RouteKind = 7
 )
 
 // Route is one vpc_routes entry: within route table Table, CIDR goes to Kind
-// (and, for RouteNAT, NAT gateway NATGateway).
+// (and, for RouteNAT, NAT gateway NATGateway; for RoutePort, the Port with VPC
+// address Port).
 type Route struct {
 	Table      uint32
 	CIDR       string
 	Kind       RouteKind
 	NATGateway uint16
+	Port       string
 }
 
-// SyncRoutes makes vpc_routes exactly `want` (docs/vpc-egress.md §5.1). Two
+// SyncRoutes makes vpc_routes and rt_port exactly `want` (docs/vpc-egress.md
+// §5.1). rt_port goes first: a new route to a Port finds its Port. Two
 // entries for one {table, CIDR} are an error: the agent resolves precedence
 // before it calls this.
 func (m *Manager) SyncRoutes(want []Route) error {
 	w := map[overlayLpmKey]overlayRtVal{}
+	hops := map[overlayLpmKey]overlayAddr128{}
 	for _, r := range want {
 		key, err := lpmKey(r.Table, r.CIDR)
 		if err != nil {
@@ -53,8 +58,51 @@ func (m *Manager) SyncRoutes(want []Route) error {
 			return fmt.Errorf("route table %d: two entries for %s", r.Table, r.CIDR)
 		}
 		w[key] = overlayRtVal{Kind: uint8(r.Kind), Natgw: r.NATGateway}
+		if r.Kind == RoutePort {
+			hop, err := addr128Str(r.Port)
+			if err != nil {
+				return fmt.Errorf("route table %d: %s: %w", r.Table, r.CIDR, err)
+			}
+			hops[key] = hop
+		}
+	}
+	if err := syncMap(m.objs.RtPort, hops); err != nil {
+		return err
 	}
 	return syncMap(m.objs.VpcRoutes, w)
+}
+
+// ForwardPorts is how many Ports of a VPC may forward from one prefix (FWD_PORTS
+// in bpf/overlay.c).
+const ForwardPorts = 8
+
+// ForwardSource is a prefix outside VPC Net that Ports of it may forward from.
+type ForwardSource struct {
+	Net  uint32
+	CIDR string
+}
+
+// SyncForwardSources makes fwd_src exactly `want`: the VPC addresses of the Ports
+// that may send packets into the VPC from each prefix (docs/vpc-egress.md §3.4).
+func (m *Manager) SyncForwardSources(want map[ForwardSource][]string) error {
+	w := map[overlayLpmKey]overlayFwdPorts{}
+	for src, ips := range want {
+		key, err := lpmKey(src.Net, src.CIDR)
+		if err != nil {
+			return err
+		}
+		if len(ips) > ForwardPorts {
+			return fmt.Errorf("net %d: %d Ports forward from %s, at most %d fit", src.Net, len(ips), src.CIDR, ForwardPorts)
+		}
+		var v overlayFwdPorts
+		for i, s := range ips {
+			if v.Ip[i], err = addr128Str(s); err != nil {
+				return err
+			}
+		}
+		w[key] = v
+	}
+	return syncMap(m.objs.FwdSrc, w)
 }
 
 // PortTable assigns a local Port {net, VPC IP} its route table.
@@ -83,6 +131,7 @@ var routeDropNames = map[uint32]string{
 	1: "unresolved",
 	2: "no_floating_ip",
 	3: "no_route",
+	4: "no_port",
 }
 
 // RouteDrops returns route_drops as {net: {reason: count}}.

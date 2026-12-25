@@ -157,6 +157,9 @@ struct cozy_mac {
 #define SG_OK          0x200000  // bit 21: from_overlay already enforced security groups (TLV)
 #define NS_MARK        0x400000  // bit 22: pod-originated north-south (subject to SG); host-
                                  // originated (kubelet) reaches the bridge unmarked and exempt
+#define RT_HOP         0x800000  // bit 23: vpc_egress routed this packet to the Port it is delivered to
+#define RT_FWD         0x1000000 // bit 24: forwarded by a Port a route names as target, from_router admitted
+                                 // its source (docs/vpc-egress.md §3.4)
 #define TUN_F_GATEWAY  (1 << 23) // top bit of the Geneve VNI; real VNIs are < 2^23
 
 // Security-group identity TLV (docs/security-groups.md). The source node stamps
@@ -190,6 +193,14 @@ struct sg_geneve_opt_v1 {
 // kernel forwards it to the local pod. VPC frames are redirected by
 // from_overlay before the kernel routes them, so the MAC is immaterial there.
 #define OVERLAY_DMAC { 0x02, 0xcf, 0xcf, 0xcf, 0xcf, 0xcf }
+// A VPC frame does carry two marks there, for packets of a route to a Port
+// (docs/vpc-egress.md §5.2). They cost no bytes, unlike a Geneve option, so a
+// full-size packet still fits the underlay. Only this datapath writes them: every
+// encapsulation overwrites the MAC the pod sent.
+//   02:cf:ce:<route table id>  deliver to the Port that table routes the packet to
+//   02:cf:cd:00:00:00          forwarded by such a Port, its source is admitted
+#define RT_DMAC_HOP 0xce
+#define RT_DMAC_FWD 0xcd
 // GATEWAY_MAC is the MAC of every host veth; it must match GatewayMAC in api/sdn/v1alpha1.
 #define GATEWAY_MAC { 0x02, 0x43, 0x5a, 0x50, 0x4c, 0x4e }
 // Source MAC of host-routed overlay frames: geneve_rx drops a frame sourced from its own (shared) MAC.
@@ -512,6 +523,7 @@ struct {
 #define RT_INTERNET   4
 #define RT_BLACKHOLE  5
 #define RT_UNRESOLVED 6
+#define RT_PORT       7
 
 struct rt_val {
 	__u8 kind;
@@ -541,6 +553,35 @@ struct {
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } vpc_routes SEC(".maps");
+
+// rt_port: {table id, prefix} -> the VPC address of the Port the route points at,
+// for the RT_PORT entries of vpc_routes. A map of its own because vpc_routes is
+// pinned and its value has no room for an address.
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__type(key, struct lpm_key);
+	__type(value, struct addr128);
+	__uint(max_entries, 16384);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} rt_port SEC(".maps");
+
+// fwd_src: {net, prefix} -> the Ports that may send packets from an address in
+// the prefix, i.e. the targets of the VPC's routes that cover it (§3.4). A zero
+// address ends a short list.
+#define FWD_PORTS 8
+struct fwd_ports {
+	struct addr128 ip[FWD_PORTS];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__type(key, struct lpm_key);
+	__type(value, struct fwd_ports);
+	__uint(max_entries, 16384);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} fwd_src SEC(".maps");
 
 #define NAT_BASE_PORT  1024 // ports 1024..65535 are cut into blocks (§4.3)
 #define NATGW_BLOCKS   8    // active blocks a node may hold per NAT gateway
@@ -701,6 +742,7 @@ struct {
 #define RTD_UNRESOLVED     1
 #define RTD_NO_FLOATING_IP 2
 #define RTD_NO_ROUTE       3
+#define RTD_NO_PORT        4
 
 struct route_drop_key {
 	__u32 net;
@@ -4177,14 +4219,15 @@ struct {
 // else affected).
 struct {
 	__uint(type, BPF_MAP_TYPE_PROG_ARRAY);
-	__uint(max_entries, 8); // 0: lb_ingress (from_uplink), 1: lb_dsr
+	__uint(max_entries, 10); // 0: lb_ingress (from_uplink), 1: lb_dsr
 	                        // (from_overlay), 2: hf_ingress (host firewall,
 	                        // every host-stack fall-through), 3: hf_egress
 	                        // (node -> remote pod, from_pod's remotes hit),
 	                        // 4: vpc_egress (from_pod's route decision),
 	                        // 5: from_pod (vpc_egress hands a packet back),
 	                        // 6: nat_reverse (from_uplink, from_overlay),
-	                        // 7: endpoint (from_pod's VPCEndpoint hit)
+	                        // 7: endpoint (from_pod's VPCEndpoint hit),
+	                        // 8: from_router (from_pod's anti-spoof miss)
 	__type(key, __u32);
 	__type(value, __u32);
 } lb_prog SEC(".maps");
@@ -5404,9 +5447,98 @@ static __always_inline int rt_back(struct __sk_buff *skb)
 	return TC_ACT_SHOT;
 }
 
+// encap_rt sends a packet of a route to a Port to another node, under the VPC's
+// VNI: kind RT_DMAC_HOP toward the Port, with the route table that chose it, or
+// RT_DMAC_FWD from it.
+static __always_inline int encap_rt(struct __sk_buff *skb, __u32 net, __u32 node_ip, __u8 kind, __u32 table)
+{
+	__u32 geneve = cfg(CFG_GENEVE_IFINDEX);
+	if (!geneve)
+		return TC_ACT_SHOT;
+	__u8 dmac[6] = { 0x02, 0xcf, kind, table >> 16, table >> 8, table };
+	if (bpf_skb_store_bytes(skb, 0, dmac, sizeof(dmac), 0) < 0)
+		return TC_ACT_SHOT;
+	struct bpf_tunnel_key tkey = { .tunnel_id = net, .remote_ipv4 = node_ip };
+	if (bpf_skb_set_tunnel_key(skb, &tkey, sizeof(tkey), BPF_F_ZERO_CSUM_TX) < 0)
+		return TC_ACT_SHOT;
+	return bpf_redirect(geneve, 0);
+}
+
+// rt_l4_fixed reports whether the L4 header is where the security-group checks
+// read it: they take a fixed offset, so IP options or an IPv6 extension header
+// would show them other bytes.
+static __always_inline int rt_l4_fixed(struct __sk_buff *skb, const struct pkt *p)
+{
+	if (!p->is_v6) {
+		__u8 vihl;
+		return bpf_skb_load_bytes(skb, IP_HDR_OFF, &vihl, 1) == 0 && vihl == 0x45;
+	}
+	switch (p->proto) {
+	case 0:   // hop-by-hop options
+	case 43:  // routing
+	case 44:  // fragment
+	case 51:  // authentication
+	case 60:  // destination options
+	case 135: // mobility
+		return 0;
+	}
+	return 1;
+}
+
+// cozyplane_to_router (lb_prog slot 9): hands a packet to the Port its route
+// names, addresses unchanged (docs/vpc-egress.md §3.4). Tail-called from
+// vpc_egress, whose stack has no room for it. The sender's groups decide here
+// whether the packet may leave the VPC toward the destination, as for every other
+// route; the target's groups are not asked, they are about the target's own
+// traffic.
+SEC("tc")
+int cozyplane_to_router(struct __sk_buff *skb)
+{
+	struct pkt p;
+	if (parse_ip(skb, &p) < 0)
+		return TC_ACT_SHOT;
+	__u32 ifindex = skb->ifindex;
+	__u32 *sp = bpf_map_lookup_elem(&ports, &ifindex);
+	if (!sp)
+		return TC_ACT_SHOT;
+	__u32 net = PORT_NET(*sp);
+	struct local_key pk = { .net = net, .ip = p.src };
+	__u32 *tbl = bpf_map_lookup_elem(&port_rt, &pk);
+	if (!tbl)
+		return TC_ACT_SHOT;
+	__u32 table = *tbl;
+	// rt_port holds only the RT_PORT routes, and vpc_egress has just matched one.
+	struct lpm_key rk = { .prefixlen = LPM_FULL, .scope_net = table, .addr = p.dst };
+	struct addr128 *hp = bpf_map_lookup_elem(&rt_port, &rk);
+	if (!hp) {
+		route_drop(net, RTD_NO_PORT);
+		return TC_ACT_SHOT;
+	}
+	struct addr128 hop = *hp;
+	if (!rt_l4_fixed(skb, &p) || !ns_egress_ok(skb, net, p.is_v6, p.proto, p.src, p.dst))
+		return TC_ACT_SHOT;
+	struct endpoint *ep = local_of(net, hop);
+	if (ep) {
+		// The target's own packet to a destination routed to it: it would
+		// come straight back.
+		if (ep->ifindex == ifindex) {
+			route_drop(net, RTD_NO_PORT);
+			return TC_ACT_SHOT;
+		}
+		skb->mark |= RT_HOP;
+		return deliver_local(skb, ep);
+	}
+	__u32 *node = remote_of(net, hop);
+	if (!node) {
+		route_drop(net, RTD_NO_PORT);
+		return TC_ACT_SHOT;
+	}
+	return encap_rt(skb, net, *node, RT_DMAC_HOP, table);
+}
+
 // cozyplane_vpc_egress (lb_prog slot 4): the route decision for a VPC Port's
 // off-VPC or peered packet (docs/vpc-egress.md §3, §5.2). It acts on nat,
-// internet, blackhole and unresolved routes; everything else goes back to
+// internet, port, blackhole and unresolved routes; everything else goes back to
 // from_pod unchanged.
 SEC("tc")
 int cozyplane_vpc_egress(struct __sk_buff *skb)
@@ -5445,6 +5577,8 @@ int cozyplane_vpc_egress(struct __sk_buff *skb)
 	__u32 natgw = r->natgw;
 	if (kind == RT_LOCAL || kind == RT_PEER)
 		return rt_back(skb);
+	if (kind == RT_PORT)
+		bpf_tail_call(skb, &lb_prog, 9);
 	if (kind == RT_NAT)
 		return p.is_v6 ? nat_snat6(skb, &p, srcnet, natgw) : nat_snat(skb, &p, srcnet, natgw);
 	if (kind == RT_INTERNET) {
@@ -5468,6 +5602,76 @@ int cozyplane_vpc_egress(struct __sk_buff *skb)
 	}
 	route_drop(srcnet, RTD_UNRESOLVED);
 	return TC_ACT_SHOT;
+}
+
+// cozyplane_from_router (lb_prog slot 8): a VPC Port's packet whose source is not
+// the Port's own address, tail-called from from_pod's anti-spoof check
+// (docs/vpc-egress.md §3.4). It goes on only when
+//   - the source lies in a destination that a route of this VPC sends to this
+//     very Port, so what the Port forwards is what it was given to route;
+//   - the source is nobody's inside: not an address of the VPC or of a peer, not
+//     the cluster's, not link-local. A route such as 0.0.0.0/0 covers them all;
+//   - the destination is an address of the same VPC: not a peer, which routes
+//     nothing to this Port, and not the outside.
+// Everything else is the spoofing it looks like, dropped and counted as such. The
+// destination's groups judge the packet in to_pod.
+SEC("tc")
+int cozyplane_from_router(struct __sk_buff *skb)
+{
+	struct pkt p;
+	if (parse_ip(skb, &p) < 0)
+		return TC_ACT_SHOT;
+	__u32 ifindex = skb->ifindex;
+	__u32 *sp = bpf_map_lookup_elem(&ports, &ifindex);
+	if (!sp)
+		return TC_ACT_SHOT;
+	__u32 net = PORT_NET(*sp);
+	if (!net || (*sp & PORT_F_GATEWAY))
+		return TC_ACT_SHOT;
+
+	int ok = 0;
+	struct lpm_key k = { .prefixlen = LPM_FULL, .scope_net = net, .addr = p.src };
+	struct fwd_ports *f = bpf_map_lookup_elem(&fwd_src, &k);
+	if (f) {
+		for (int i = 0; i < FWD_PORTS; i++) {
+			if (addr128_zero(&f->ip[i]))
+				break;
+			struct endpoint *ep = local_of(net, f->ip[i]);
+			if (ep && ep->ifindex == ifindex) {
+				ok = 1;
+				break;
+			}
+		}
+	}
+	if (ok && p.is_v6) {
+		// Link-local, multicast, unspecified and loopback.
+		if (v6_link_scoped(&p.src) || (p.src.b[0] == 0 && p.src.b[1] == 0))
+			ok = 0;
+	} else if (ok) {
+		// 0/8, 127/8, 169.254/16 (the pod's gateway and the ServiceVIP
+		// loopback among them), multicast and above.
+		__u32 a = bpf_ntohl(v4_of_128(&p.src));
+		__u8 top = a >> 24;
+		if (top == 0 || top == 127 || top >= 224 || (a >> 16) == 0xa9fe)
+			ok = 0;
+	}
+	if (!ok || net_of(&networks, net, p.src) || is_internal(p.src) || !rt_l4_fixed(skb, &p) ||
+	    net_of(&networks, net, p.dst) != net) {
+		__u64 *d = bpf_map_lookup_elem(&sg_drops, &net);
+		if (d)
+			(*d)++;
+		return TC_ACT_SHOT;
+	}
+
+	struct endpoint *l = local_of(net, p.dst);
+	if (l) {
+		skb->mark |= RT_FWD;
+		return deliver_local(skb, l);
+	}
+	__u32 *node = remote_of(net, p.dst);
+	if (!node)
+		return TC_ACT_SHOT;
+	return encap_rt(skb, net, *node, RT_DMAC_FWD, 0);
 }
 
 // cozyplane_endpoint: a VPC pod's packet to a VPCEndpoint address
@@ -5628,12 +5832,15 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 	// origin veth: the source must own the address it claims — locals[{srcnet,
 	// p.src}] must resolve to THIS veth. A forged co-VPC IP maps to a different
 	// veth (or nothing); drop it before it can influence any downstream
-	// identity decision. Gateway legs are exempt (they forward off-VPC sources).
+	// identity decision. Gateway legs are exempt (they forward off-VPC sources),
+	// and from_router lets the target of a route forward from that route's
+	// destination (docs/vpc-egress.md §3.4); it drops everything else.
 	// Inline, no callee (from_pod's 496-byte frame; the 544 lesson); the drop
 	// counts against the per-VPC sg_drops counter.
 	if (srcnet && !is_gw) {
 		struct endpoint *self = local_of(srcnet, p.src);
 		if (!self || self->ifindex != ifindex) {
+			bpf_tail_call(skb, &lb_prog, 8);
 			__u64 *d = bpf_map_lookup_elem(&sg_drops, &srcnet);
 			if (d)
 				(*d)++;
@@ -5949,6 +6156,43 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 	return TC_ACT_OK;
 }
 
+// to_pod_routed delivers a packet of a route to a Port (docs/vpc-egress.md §3.4).
+// Toward the target (RT_HOP) the sender's groups have already judged it. From the
+// target (RT_FWD) it comes from outside the VPC, so the destination's groups judge
+// it like any other north-south source: only a from:{cidr} rule admits it. TCP is
+// SYN-gated and a grouped pod gets no fragments, as on a floating IP.
+static __always_inline int to_pod_routed(struct __sk_buff *skb, struct pkt *p, __u32 routed)
+{
+	__u32 ifindex = skb->ifindex;
+	__u32 *dp = bpf_map_lookup_elem(&ports, &ifindex);
+	__u32 net = dp ? PORT_NET(*dp) : 0;
+	if (!net)
+		return TC_ACT_SHOT;
+	if (routed & RT_FWD) {
+		if (!p->is_v6) {
+			__be16 frag = 0;
+			bpf_skb_load_bytes(skb, IP_HDR_OFF + 6, &frag, 2);
+			if (frag & bpf_htons(0x3fff)) {
+				struct local_key dk = { .net = net, .ip = p->dst };
+				struct sg_ids *dm = bpf_map_lookup_elem(&sg_members, &dk);
+				if (dm && dm->id[0]) {
+					count_sg_drop(net);
+					return TC_ACT_SHOT;
+				}
+			}
+		}
+		__u16 dport;
+		__u32 l4off = p->is_v6 ? (ETH_HLEN + 40) : (ETH_HLEN + 20);
+		if (sg_l4(skb, p->proto, l4off, &dport) &&
+		    !ns_sg_admit(net, p->dst, p->src, p->proto, dport)) {
+			count_sg_drop(net);
+			return TC_ACT_SHOT;
+		}
+	}
+	count_dir(net, skb->len, 1);
+	return TC_ACT_OK;
+}
+
 // cozyplane_to_pod: destination-side hook (pod ingress). Every delivery path
 // leaves via the destination veth, so this runs for same-node, cross-node, and
 // node->pod traffic alike — the placement-independent point for ingress policy.
@@ -5958,6 +6202,13 @@ int cozyplane_to_pod(struct __sk_buff *skb)
 	struct pkt p;
 	if (parse_ip(skb, &p) < 0)
 		return TC_ACT_OK;
+
+	// A packet of a route to a Port (docs/vpc-egress.md §3.4). Its outside
+	// address must meet none of the lookups below: a floating IP or a fabric IP
+	// may well equal it.
+	__u32 routed = skb->mark & (RT_HOP | RT_FWD);
+	if (routed)
+		return to_pod_routed(skb, &p, routed);
 
 	// The split-horizon resolver's DNS reply re-enters the pod here; un-NAT it
 	// before the bridge below would masquerade it to the gateway address.
@@ -6218,6 +6469,33 @@ int cozyplane_from_overlay(struct __sk_buff *skb)
 		if (HF_ARMED())
 			bpf_tail_call(skb, &lb_prog, 2);
 		return TC_ACT_OK;
+	}
+
+	// A packet of a route to a Port, marked in the inner MAC by encap_rt.
+	__u8 dmac[6];
+	if (bpf_skb_load_bytes(skb, 0, dmac, sizeof(dmac)) == 0 && !gw &&
+	    dmac[0] == 0x02 && dmac[1] == 0xcf && (dmac[2] == RT_DMAC_HOP || dmac[2] == RT_DMAC_FWD)) {
+		struct local_key to = { .net = vni, .ip = p.dst };
+		__u32 table = 0, mark = RT_FWD;
+		if (dmac[2] == RT_DMAC_HOP) {
+			table = (__u32)dmac[3] << 16 | (__u32)dmac[4] << 8 | dmac[5];
+			struct lpm_key rk = { .prefixlen = LPM_FULL, .scope_net = table, .addr = p.dst };
+			struct addr128 *hop = bpf_map_lookup_elem(&rt_port, &rk);
+			if (!hop)
+				return TC_ACT_SHOT;
+			to.ip = *hop;
+			mark = RT_HOP;
+		}
+		struct endpoint *rep = bpf_map_lookup_elem(&locals, &to);
+		if (rep) {
+			skb->mark |= mark;
+			return deliver_local(skb, rep);
+		}
+		// Moved to another node by a live migration.
+		__u32 *moved = bpf_map_lookup_elem(&migrate_fwd, &to);
+		if (moved)
+			return encap_rt(skb, vni, *moved, dmac[2], table);
+		return TC_ACT_SHOT;
 	}
 
 	// A local pod in this VPC (intra-VPC, peered, or a gateway->tenant reply).
