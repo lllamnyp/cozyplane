@@ -3246,12 +3246,14 @@ static __always_inline int floating_forward(struct __sk_buff *skb, struct iphdr 
 	// North-south security groups (v2): a floating IP is a deliberate external
 	// surface, so it is gated unconditionally (external clients are never
 	// kubelet/node-originated — the fabric IP carries those). Default-deny for a
-	// grouped pod, reopened by a from.cidr rule.
-	if (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
-		__u16 sp, dp;
+	// grouped pod, reopened by a from.cidr rule. SYN-gated for TCP (sg_l4):
+	// unlike a fabric IP, a floating IP also carries the replies to connections
+	// the pod opened itself, and those come to an ephemeral port no rule names.
+	__u16 dp;
+	if (sg_l4(skb, proto, ETH_HLEN + 20, &dp)) {
 		struct addr128 client128;
 		v4_to_128(&client128, ip->saddr);
-		if (l4_ports(skb, &sp, &dp) == 0 && !ns_sg_admit(net, vpc_ip, client128, proto, dp)) {
+		if (!ns_sg_admit(net, vpc_ip, client128, proto, dp)) {
 			count_sg_drop(net);
 			return TC_ACT_SHOT;
 		}
@@ -3564,13 +3566,12 @@ static __always_inline int floating_forward6(struct __sk_buff *skb, struct pkt *
 		return TC_ACT_SHOT;
 	}
 	// North-south security groups (v2), the v6 twin of floating_forward: gated
-	// unconditionally (external surface, never node-originated).
-	if (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
-		__u16 sp, dp;
-		if (l4_ports6(skb, &sp, &dp) == 0 && !ns_sg_admit(net, vpc_ip, p->src, proto, dp)) {
-			count_sg_drop(net);
-			return TC_ACT_SHOT;
-		}
+	// unconditionally (external surface, never node-originated), SYN-gated for
+	// TCP so the replies to the pod's own connections pass.
+	__u16 dp;
+	if (sg_l4(skb, proto, ETH_HLEN + 40, &dp) && !ns_sg_admit(net, vpc_ip, p->src, proto, dp)) {
+		count_sg_drop(net);
+		return TC_ACT_SHOT;
 	}
 	nat_addr6(skb, proto, IP6_DADDR_OFF, &p->dst, &vpc_ip);
 	// The EIP door, inbound — v6 twin (docs/north-south.md).
