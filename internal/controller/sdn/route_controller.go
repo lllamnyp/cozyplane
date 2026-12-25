@@ -19,6 +19,7 @@ package sdn
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 
@@ -302,9 +303,9 @@ func resolvePortClaimTarget(name string, dst netip.Prefix, table *sdnv1alpha1.Ro
 // first whether or not they are resolved, so one that starts to work never takes
 // the place of one that does. tables names the VPC's route tables.
 func forwardPortsFull(rt *sdnv1alpha1.Route, tables map[string]bool, routes []sdnv1alpha1.Route) (netip.Prefix, bool) {
-	type entry struct {
-		dst   netip.Prefix
-		claim string
+	type source struct { // a destination, and the claims that may forward from it
+		dst    netip.Prefix
+		claims map[string]bool
 	}
 	type slot struct {
 		table string
@@ -336,8 +337,8 @@ func forwardPortsFull(rt *sdnv1alpha1.Route, tables map[string]bool, routes []sd
 	})
 
 	taken := map[slot]bool{} // a later route to the same destination is in Conflict
-	var admitted []entry
-	covers := func(e entry, p netip.Prefix) bool { return e.dst.Bits() <= p.Bits() && e.dst.Contains(p.Addr()) }
+	var sources []source
+	covers := func(o, p netip.Prefix) bool { return o.Bits() <= p.Bits() && o.Contains(p.Addr()) }
 	for _, o := range sorted {
 		dst, err := netip.ParsePrefix(o.Spec.Destination)
 		s := slot{o.Spec.RouteTableRef.Name, dst}
@@ -348,27 +349,38 @@ func forwardPortsFull(rt *sdnv1alpha1.Route, tables map[string]bool, routes []sd
 		if o.Spec.Target.PortClaim == nil {
 			continue
 		}
-		e := entry{dst, o.Spec.Target.PortClaim.Name}
-		full := func(p netip.Prefix) bool {
-			ports := map[string]bool{e.claim: true}
-			for _, a := range admitted {
-				if covers(a, p) {
-					ports[a.claim] = true
-				}
+		claim := o.Spec.Target.PortClaim.Name
+		full := func(claims map[string]bool) bool { return len(claims) >= maxForwardPorts && !claims[claim] }
+
+		own, known := source{dst, map[string]bool{}}, false
+		var within []source // what else this route lets the claim forward from
+		for _, s := range sources {
+			if covers(s.dst, dst) {
+				maps.Copy(own.claims, s.claims)
 			}
-			return len(ports) > maxForwardPorts
+			if covers(dst, s.dst) {
+				within = append(within, s)
+				known = known || s.dst == dst
+			}
 		}
-		over, refused := dst, full(dst)
-		for _, a := range admitted {
-			if !refused && covers(e, a.dst) && full(a.dst) {
-				over, refused = a.dst, true
+		over, refused := dst, full(own.claims)
+		for _, s := range within {
+			if !refused && full(s.claims) {
+				over, refused = s.dst, true
 			}
 		}
 		if o.UID == rt.UID {
 			return over, refused
 		}
-		if !refused {
-			admitted = append(admitted, e)
+		if refused {
+			continue
+		}
+		for _, s := range within {
+			s.claims[claim] = true
+		}
+		if !known {
+			own.claims[claim] = true
+			sources = append(sources, own)
 		}
 	}
 	return netip.Prefix{}, false
