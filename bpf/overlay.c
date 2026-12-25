@@ -5485,6 +5485,23 @@ static __always_inline int rt_l4_fixed(struct __sk_buff *skb, const struct pkt *
 	return 1;
 }
 
+// rt_frag_grouped reports whether the packet is an IPv4 fragment (MF set or a
+// non-zero offset) and ip a Port in some group. sg_l4 cannot classify a fragment,
+// so on a route to a Port a grouped pod neither sends nor gets any. IPv6 fragments
+// never come this far (rt_l4_fixed).
+static __always_inline int rt_frag_grouped(struct __sk_buff *skb, const struct pkt *p, __u32 net, struct addr128 ip)
+{
+	__be16 frag = 0;
+	if (p->is_v6)
+		return 0;
+	bpf_skb_load_bytes(skb, IP_HDR_OFF + 6, &frag, 2);
+	if (!(frag & bpf_htons(0x3fff)))
+		return 0;
+	struct local_key k = { .net = net, .ip = ip };
+	struct sg_ids *m = bpf_map_lookup_elem(&sg_members, &k);
+	return m && m->id[0];
+}
+
 // cozyplane_to_router (lb_prog slot 9): hands a packet to the Port its route
 // names, addresses unchanged (docs/vpc-egress.md §3.4). Tail-called from
 // vpc_egress, whose stack has no room for it. The sender's groups decide here
@@ -5515,8 +5532,12 @@ int cozyplane_to_router(struct __sk_buff *skb)
 		return TC_ACT_SHOT;
 	}
 	struct addr128 hop = *hp;
-	if (!rt_l4_fixed(skb, &p) || !ns_egress_ok(skb, net, p.is_v6, p.proto, p.src, p.dst))
+	if (!rt_l4_fixed(skb, &p))
 		return TC_ACT_SHOT;
+	if (rt_frag_grouped(skb, &p, net, p.src) || !ns_egress_ok(skb, net, p.is_v6, p.proto, p.src, p.dst)) {
+		count_sg_drop(net);
+		return TC_ACT_SHOT;
+	}
 	struct endpoint *ep = local_of(net, hop);
 	if (ep) {
 		// The target's own packet to a destination routed to it: it would
@@ -6169,17 +6190,9 @@ static __always_inline int to_pod_routed(struct __sk_buff *skb, struct pkt *p, _
 	if (!net)
 		return TC_ACT_SHOT;
 	if (routed & RT_FWD) {
-		if (!p->is_v6) {
-			__be16 frag = 0;
-			bpf_skb_load_bytes(skb, IP_HDR_OFF + 6, &frag, 2);
-			if (frag & bpf_htons(0x3fff)) {
-				struct local_key dk = { .net = net, .ip = p->dst };
-				struct sg_ids *dm = bpf_map_lookup_elem(&sg_members, &dk);
-				if (dm && dm->id[0]) {
-					count_sg_drop(net);
-					return TC_ACT_SHOT;
-				}
-			}
+		if (rt_frag_grouped(skb, p, net, p->dst)) {
+			count_sg_drop(net);
+			return TC_ACT_SHOT;
 		}
 		__u16 dport;
 		__u32 l4off = p->is_v6 ? (ETH_HLEN + 40) : (ETH_HLEN + 20);

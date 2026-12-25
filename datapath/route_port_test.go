@@ -311,14 +311,8 @@ func TestRoutePortSourceCheck(t *testing.T) {
 					t.Fatalf("verdict %d, want %d", ret, tc.want)
 				}
 				if tc.want == lbVPCActShot {
-					var perCPU []uint64
-					var drops uint64
-					err := coll.Maps["sg_drops"].Lookup(uint32(rtPortNet), &perCPU)
-					for _, n := range perCPU {
-						drops += n
-					}
-					if err != nil || drops != 1 {
-						t.Errorf("sg_drops = %d (%v), want 1", drops, err)
+					if drops := rtPortDrops(t, coll); drops != 1 {
+						t.Errorf("sg_drops = %d, want 1", drops)
 					}
 					return
 				}
@@ -401,4 +395,67 @@ func TestRoutePortRefusesIPOptions(t *testing.T) {
 			t.Errorf("%s -> %s with IP options: verdict %d, want drop", tc.src, tc.dst, ret)
 		}
 	}
+}
+
+// A fragment hides from the groups what the whole packet would show them, so a
+// grouped pod sends none toward the router, whatever its rules, and gets none from
+// it; the drop is counted. Pods in no group and the router itself are not judged.
+func TestRoutePortFragments(t *testing.T) {
+	f := rtPortFamilies[0]
+	for _, fr := range []struct {
+		name string
+		off  uint16
+	}{{"the first fragment", 0x2000}, {"a middle one", 0x2001}, {"the last one", 0x0001}, {"don't fragment", 0x4000}} {
+		t.Run(fr.name, func(t *testing.T) {
+			isFrag := fr.off != 0x4000
+			for _, tc := range []struct {
+				name     string
+				grouped  bool
+				prog     string
+				mark     uint32
+				src, dst net.IP
+				ok       uint32
+			}{
+				{"a pod in no group sends", false, "cozyplane_from_pod", 0, f.pod, f.remote, lbVPCActRedirect},
+				{"a grouped pod sends", true, "cozyplane_from_pod", 0, f.pod, f.remote, lbVPCActRedirect},
+				{"a pod in no group gets", false, "cozyplane_to_pod", rtPortMarkFwd, f.remote, f.pod, floatSGActOK},
+				{"a grouped pod gets", true, "cozyplane_to_pod", rtPortMarkFwd, f.remote, f.pod, floatSGActOK},
+			} {
+				coll := rtPortLoad(t, f, f.pod)
+				rtPortPut(t, coll, "sg_drops", uint32(rtPortNet), make([]uint64, ebpf.MustPossibleCPU()))
+				if tc.grouped {
+					rtPortGroupPod(t, coll, f, f.remoteCIDR)
+				}
+				for _, proto := range []byte{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {
+					pkt := rtPortPacket(tc.src, tc.dst, proto, 0, 80)
+					binary.BigEndian.PutUint16(pkt[20:], fr.off)
+					want, drops := tc.ok, uint64(0)
+					if isFrag && tc.grouped {
+						want, drops = lbVPCActShot, 1
+					}
+					before := rtPortDrops(t, coll)
+					if ret, _, _ := rtPortRun(t, coll, tc.prog, tc.mark, pkt); ret != want {
+						t.Errorf("%s, protocol %d: verdict %d, want %d", tc.name, proto, ret, want)
+					}
+					if got := rtPortDrops(t, coll) - before; got != drops {
+						t.Errorf("%s, protocol %d: %d drops counted, want %d", tc.name, proto, got, drops)
+					}
+				}
+			}
+		})
+	}
+}
+
+// rtPortDrops is what the VPC's security-group drop counter says.
+func rtPortDrops(t *testing.T, coll *ebpf.Collection) uint64 {
+	t.Helper()
+	var perCPU []uint64
+	if err := coll.Maps["sg_drops"].Lookup(uint32(rtPortNet), &perCPU); err != nil {
+		t.Fatalf("read sg_drops: %v", err)
+	}
+	var n uint64
+	for _, c := range perCPU {
+		n += c
+	}
+	return n
 }
