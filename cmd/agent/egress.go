@@ -180,15 +180,21 @@ func claimPortIP(ports []*sdnv1alpha1.Port, ns, claim, vpc, dst string) string {
 // tablesFor returns the VPCs whose routes this node programs: those it hosts a Port
 // of, and for migrateFwdGrace those it no longer does. A node that lost a router to
 // a live migration needs its routes to pass on what other nodes still send here
-// (migrate_fwd). lastHosted is the caller's memory between calls.
-func tablesFor(hosted map[vpcKey]bool, lastHosted map[vpcKey]time.Time, now time.Time) map[vpcKey]bool {
+// (migrate_fwd). The grace period starts on the first call that finds the Ports
+// gone: the last one that saw them may be a whole sweep ago. leftAt is the caller's
+// memory between calls, zero for a VPC that is still hosted.
+func tablesFor(hosted map[vpcKey]bool, leftAt map[vpcKey]time.Time, now time.Time) map[vpcKey]bool {
 	for k := range hosted {
-		lastHosted[k] = now
+		leftAt[k] = time.Time{}
 	}
 	out := map[vpcKey]bool{}
-	for k, at := range lastHosted {
-		if now.Sub(at) > migrateFwdGrace {
-			delete(lastHosted, k)
+	for k, at := range leftAt {
+		if !hosted[k] && at.IsZero() {
+			at = now
+			leftAt[k] = at
+		}
+		if !hosted[k] && now.Sub(at) > migrateFwdGrace {
+			delete(leftAt, k)
 			continue
 		}
 		out[k] = true
@@ -498,8 +504,8 @@ type egressWatcher struct {
 	more        map[uint32]bool
 	idleSince   map[types.UID]time.Time
 	active      map[uint32]int
-	// lastHosted is when this node last hosted a Port of a VPC. Only resync uses it.
-	lastHosted map[vpcKey]time.Time
+	// leftAt is tablesFor's memory between calls. Only resync uses it.
+	leftAt map[vpcKey]time.Time
 }
 
 // watchEgress starts the VPC egress watcher (docs/vpc-egress.md §6).
@@ -514,7 +520,7 @@ func watchEgress(ctx context.Context, sdn sdninformers.SharedInformerFactory, lo
 		pressure:    map[uint32]uint64{},
 		more:        map[uint32]bool{},
 		idleSince:   map[types.UID]time.Time{},
-		lastHosted:  map[vpcKey]time.Time{},
+		leftAt:      map[vpcKey]time.Time{},
 		pending:     map[types.UID]time.Time{},
 		pendingName: map[types.UID]string{},
 		blockIdle:   map[datapath.NATBlock]time.Time{},
@@ -634,7 +640,7 @@ func (w *egressWatcher) resync(ctx context.Context) {
 			portTables[datapath.PortTable{Net: uint32(vpc.Status.VNI), IP: p.Spec.IP}] = t
 		}
 	}
-	routed := tablesFor(hosted, w.lastHosted, time.Now())
+	routed := tablesFor(hosted, w.leftAt, time.Now())
 	var hostedTables []*sdnv1alpha1.RouteTable
 	for _, t := range tables {
 		if routed[vpcKey{t.Namespace, t.Spec.VPCRef.Name}] {

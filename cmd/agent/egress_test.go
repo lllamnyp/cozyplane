@@ -176,7 +176,8 @@ func TestPlanForwardSources(t *testing.T) {
 }
 
 // A node keeps a VPC's routes for as long as it passes on the packets of a Port
-// that moved away, and no longer.
+// that moved away, and no longer. That time starts when the Port is found gone, not
+// when it was last seen, up to a sweep earlier.
 func TestTablesForOutlivesTheLastPort(t *testing.T) {
 	v, start, last := vpcKey{"t", "v"}, time.Now(), map[vpcKey]time.Time{}
 	for _, tc := range []struct {
@@ -186,9 +187,13 @@ func TestTablesForOutlivesTheLastPort(t *testing.T) {
 	}{
 		{0, false, false},
 		{0, true, true},
-		{migrateFwdGrace, false, true},
-		{migrateFwdGrace + time.Second, false, false},
-		{migrateFwdGrace + time.Second, false, false},
+		{29 * time.Second, false, true},
+		{29*time.Second + migrateFwdGrace, false, true},
+		{30*time.Second + migrateFwdGrace, false, false},
+		{31*time.Second + migrateFwdGrace, false, false},
+		{60 * time.Second, true, true}, // back again: the time starts anew
+		{89 * time.Second, false, true},
+		{90*time.Second + migrateFwdGrace, false, false},
 	} {
 		hosted := map[vpcKey]bool{}
 		if tc.hosted {
