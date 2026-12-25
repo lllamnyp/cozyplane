@@ -17,7 +17,9 @@ limitations under the License.
 package main
 
 import (
+	"fmt"
 	"net"
+	"reflect"
 	"testing"
 	"time"
 
@@ -67,7 +69,7 @@ func TestPlanRoutesPrecedence(t *testing.T) {
 		egRoute("main", "192.0.2.0/24", sdnv1alpha1.RouteStateConflict, bh),
 	}
 	got := planRoutes([]*sdnv1alpha1.RouteTable{egTable("main", "v", 7, true, 0)}, routes, vpcs,
-		map[uint32][]string{100: {"10.50.0.0/16", "10.60.0.0/16"}}, map[vpcKey]uint32{{"t", "egress"}: 3})
+		map[uint32][]string{100: {"10.50.0.0/16", "10.60.0.0/16"}}, map[vpcKey]uint32{{"t", "egress"}: 3}, nil)
 	want := map[string]datapath.Route{
 		"0.0.0.0/0":       {Table: 7, CIDR: "0.0.0.0/0", Kind: datapath.RouteNAT, NATGateway: 3},
 		"10.0.0.0/16":     {Table: 7, CIDR: "10.0.0.0/16", Kind: datapath.RouteLocal},
@@ -82,6 +84,94 @@ func TestPlanRoutesPrecedence(t *testing.T) {
 		if w, ok := want[r.CIDR]; !ok || w != r {
 			t.Errorf("route %s = %+v, want %+v", r.CIDR, r, want[r.CIDR])
 		}
+	}
+}
+
+func egClaimPort(ns, claim, vpcNS, vpc, ip string) *sdnv1alpha1.Port {
+	return &sdnv1alpha1.Port{
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+			sdnv1alpha1.LabelClaimNamespace: ns, sdnv1alpha1.LabelClaimName: claim,
+		}},
+		Spec: sdnv1alpha1.PortSpec{VPCRef: sdnv1alpha1.VPCRef{Namespace: vpcNS, Name: vpc}, IP: ip},
+	}
+}
+
+// planRoutes: a Route to a PortClaim is programmed with the address of the
+// claim's Port in the table's VPC. A Port of another tenant's claim, or in another
+// VPC, never stands in for it: the route drops instead.
+func TestPlanRoutesPortClaim(t *testing.T) {
+	vpcs := map[vpcKey]*sdnv1alpha1.VPC{{"t", "v"}: egVPC("v", 100, "10.0.0.0/16")}
+	tables := []*sdnv1alpha1.RouteTable{egTable("main", "v", 7, true, 0)}
+	target := sdnv1alpha1.RouteTarget{PortClaim: &sdnv1alpha1.LocalPortClaimRef{Name: "router"}}
+	for _, tc := range []struct {
+		name  string
+		state sdnv1alpha1.RouteState
+		ports []*sdnv1alpha1.Port
+		want  datapath.Route
+	}{
+		{"bound", sdnv1alpha1.RouteStateActive, []*sdnv1alpha1.Port{
+			egClaimPort("t", "other", "t", "v", "10.0.0.3"),
+			egClaimPort("t", "router", "t", "v", "fd00::4"),
+			egClaimPort("t", "router", "t", "v", "10.0.0.4"),
+		}, datapath.Route{Table: 7, CIDR: "192.0.2.0/24", Kind: datapath.RoutePort, Port: "10.0.0.4"}},
+		{"no Port", sdnv1alpha1.RouteStateActive, nil,
+			datapath.Route{Table: 7, CIDR: "192.0.2.0/24", Kind: datapath.RouteUnresolved}},
+		{"foreign Ports", sdnv1alpha1.RouteStateActive, []*sdnv1alpha1.Port{
+			egClaimPort("u", "router", "t", "v", "10.0.0.4"),
+			egClaimPort("t", "router", "u", "v", "10.0.0.4"),
+			egClaimPort("t", "router", "t", "w", "10.0.0.4"),
+		}, datapath.Route{Table: 7, CIDR: "192.0.2.0/24", Kind: datapath.RouteUnresolved}},
+		{"not resolved by the controller", sdnv1alpha1.RouteStateUnresolved, []*sdnv1alpha1.Port{egClaimPort("t", "router", "t", "v", "10.0.0.4")},
+			datapath.Route{Table: 7, CIDR: "192.0.2.0/24", Kind: datapath.RouteUnresolved}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := planRoutes(tables, []*sdnv1alpha1.Route{egRoute("main", "192.0.2.0/24", tc.state, target)}, vpcs, nil, nil, tc.ports)
+			for _, r := range got {
+				if r.CIDR == tc.want.CIDR && r != tc.want {
+					t.Errorf("route = %+v, want %+v", r, tc.want)
+				}
+			}
+			if len(got) != 2 { // and the local route
+				t.Errorf("got %d routes, want 2: %+v", len(got), got)
+			}
+		})
+	}
+}
+
+// planForwardSources: a prefix lists exactly the Ports that a route covering it
+// points at, within one VPC.
+func TestPlanForwardSources(t *testing.T) {
+	port := func(table uint32, cidr, ip string) datapath.Route {
+		return datapath.Route{Table: table, CIDR: cidr, Kind: datapath.RoutePort, Port: ip}
+	}
+	got, over := planForwardSources([]datapath.Route{
+		port(1, "192.0.0.0/16", "10.0.0.4"),
+		port(2, "192.0.2.0/24", "10.0.0.5"), // another table of the same VPC
+		port(1, "2001:db8::/32", "fd00::4"),
+		port(3, "192.0.2.0/24", "10.0.0.9"), // another VPC
+		{Table: 1, CIDR: "0.0.0.0/0", Kind: datapath.RouteNAT, NATGateway: 3},
+		{Table: 1, CIDR: "198.51.100.0/24", Kind: datapath.RouteUnresolved},
+	}, map[uint32]uint32{1: 100, 2: 100, 3: 200})
+	want := map[datapath.ForwardSource][]string{
+		{Net: 100, CIDR: "192.0.0.0/16"}:  {"10.0.0.4"},
+		{Net: 100, CIDR: "192.0.2.0/24"}:  {"10.0.0.4", "10.0.0.5"},
+		{Net: 100, CIDR: "2001:db8::/32"}: {"fd00::4"},
+		{Net: 200, CIDR: "192.0.2.0/24"}:  {"10.0.0.9"},
+	}
+	if !reflect.DeepEqual(got, want) || len(over) != 0 {
+		t.Errorf("sources = %v (over %v), want %v", got, over, want)
+	}
+
+	var many []datapath.Route
+	netOf := map[uint32]uint32{}
+	for i := range datapath.ForwardPorts + 1 {
+		many = append(many, port(uint32(i+1), "192.0.2.0/24", fmt.Sprintf("10.0.0.%d", i+2)))
+		netOf[uint32(i+1)] = 100
+	}
+	got, over = planForwardSources(many, netOf)
+	src := datapath.ForwardSource{Net: 100, CIDR: "192.0.2.0/24"}
+	if len(got[src]) != datapath.ForwardPorts || len(over) != 1 {
+		t.Errorf("%d Ports kept, over = %v; want %d and the prefix reported", len(got[src]), over, datapath.ForwardPorts)
 	}
 }
 
