@@ -1353,6 +1353,13 @@ struct {
 	__uint(max_entries, 1);
 } float_ct_scratch SEC(".maps");
 
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__type(key, __u32);
+	__type(value, struct sg_cidr_key);
+	__uint(max_entries, 1);
+} float_sg_scratch SEC(".maps");
+
 // np_cidr: ipBlock rules, both directions (increment 2). LPM on the queried
 // address (the SOURCE for an ingress rule, the DESTINATION for egress) with
 // {dir, proto, port, identity} fully specified ahead of it — the composite-LPM
@@ -3241,7 +3248,11 @@ static __always_inline int bridge_reverse6(struct __sk_buff *skb, struct pkt *p,
 }
 
 // float_pin records a UDP datagram a grouped pod sends from its floating IP, so
-// that float_pinned admits the answer. l4off is the L4 header offset.
+// that float_pinned admits the answer. l4off is the L4 header offset; the caller
+// keeps out a fragment without that header. A peer an ingress rule admits gets no
+// pin: it needs none, and a pin would outlive the rule and let the clients of an
+// open service fill the map. The rules are walked here because a call to
+// sg_admit does not fit the stack.
 static __always_inline void float_pin(struct __sk_buff *skb, __u32 net, struct addr128 *pod, struct addr128 *peer, __u32 l4off)
 {
 	struct local_key mk = { .net = net, .ip = *pod };
@@ -3258,6 +3269,24 @@ static __always_inline void float_pin(struct __sk_buff *skb, __u32 net, struct a
 	if (bpf_skb_load_bytes(skb, l4off, &k->pport, 2) < 0 ||
 	    bpf_skb_load_bytes(skb, l4off + 2, &k->rport, 2) < 0)
 		return;
+	struct sg_cidr_key *ck = bpf_map_lookup_elem(&float_sg_scratch, &zero);
+	if (!ck)
+		return;
+	ck->prefixlen = SG_CIDR_FIXED + 128;
+	ck->net = net;
+	ck->proto = IPPROTO_UDP;
+	ck->addr = *peer;
+	for (int i = 0; i < SG_MAX_PER_PORT; i++) {
+		ck->group = m->id[i];
+		if (!ck->group)
+			break;
+		ck->port = k->pport;
+		if (bpf_map_lookup_elem(&sg_cidr, ck))
+			return;
+		ck->port = 0;
+		if (bpf_map_lookup_elem(&sg_cidr, ck))
+			return;
+	}
 	__u64 now = bpf_ktime_get_ns();
 	asm volatile("" ::: "memory");
 	bpf_map_update_elem(&float_ct, k, &now, BPF_ANY);
@@ -3367,6 +3396,8 @@ static __always_inline int floating_egress_snat(struct __sk_buff *skb, struct ip
 {
 	if (ip->ihl != 5)
 		return FLOAT_MISS;
+	// Payload stands where the ports would be.
+	int later_frag = ip->frag_off & bpf_htons(0x1fff);
 	__u8 proto = ip->protocol;
 	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP && proto != IPPROTO_ICMP)
 		return FLOAT_MISS;
@@ -3385,7 +3416,7 @@ static __always_inline int floating_egress_snat(struct __sk_buff *skb, struct ip
 	// Ungrouped pods, replies (SYN-gated) and ICMP pass inside ns_egress_ok.
 	if (!ns_egress_ok(skb, net, 0, proto, src128, dst128))
 		return TC_ACT_SHOT;
-	if (proto == IPPROTO_UDP)
+	if (proto == IPPROTO_UDP && !later_frag)
 		float_pin(skb, net, &src128, &dst128, ETH_HLEN + 20);
 	// Floating egress leaves by the link that carries the public address — only
 	// there is that source valid for the wire.
@@ -3685,7 +3716,7 @@ static __always_inline int floating_egress_snat6(struct __sk_buff *skb, struct p
 	// SG egress gates a floating pod's off-VPC traffic (the v4 twin's rationale).
 	if (!ns_egress_ok(skb, net, 1, proto, p->src, p->dst))
 		return TC_ACT_SHOT;
-	if (proto == IPPROTO_UDP)
+	if (proto == IPPROTO_UDP) // a fragment has another next header
 		float_pin(skb, net, &p->src, &p->dst, ETH_HLEN + 40);
 	// The link that can source this address. ext_links is v4-only today:
 	// EnsureFloatingUplink returns early for a v6 address, so nothing writes a

@@ -432,6 +432,7 @@ const (
 	overlayMapFloatCt               = "float_ct"
 	overlayMapFloatCtScratch        = "float_ct_scratch"
 	overlayMapFloatNet              = "float_net"
+	overlayMapFloatSgScratch        = "float_sg_scratch"
 	overlayMapFloatUplinkMac        = "float_uplink_mac"
 	overlayMapFloating              = "floating"
 	overlayMapFloatingEgress        = "floating_egress"
@@ -572,6 +573,7 @@ type overlayMapSpecs struct {
 	FloatCt        *ebpf.MapSpec `ebpf:"float_ct"`
 	FloatCtScratch *ebpf.MapSpec `ebpf:"float_ct_scratch"`
 	FloatNet       *ebpf.MapSpec `ebpf:"float_net"`
+	FloatSgScratch *ebpf.MapSpec `ebpf:"float_sg_scratch"`
 	FloatUplinkMac *ebpf.MapSpec `ebpf:"float_uplink_mac"`
 	Floating       *ebpf.MapSpec `ebpf:"floating"`
 	FloatingEgress *ebpf.MapSpec `ebpf:"floating_egress"`
@@ -666,6 +668,7 @@ type overlayMaps struct {
 	FloatCt        *ebpf.Map `ebpf:"float_ct"`
 	FloatCtScratch *ebpf.Map `ebpf:"float_ct_scratch"`
 	FloatNet       *ebpf.Map `ebpf:"float_net"`
+	FloatSgScratch *ebpf.Map `ebpf:"float_sg_scratch"`
 	FloatUplinkMac *ebpf.Map `ebpf:"float_uplink_mac"`
 	Floating       *ebpf.Map `ebpf:"floating"`
 	FloatingEgress *ebpf.Map `ebpf:"floating_egress"`
@@ -736,6 +739,7 @@ func (m *overlayMaps) Close() error {
 		m.FloatCt,
 		m.FloatCtScratch,
 		m.FloatNet,
+		m.FloatSgScratch,
 		m.FloatUplinkMac,
 		m.Floating,
 		m.FloatingEgress,

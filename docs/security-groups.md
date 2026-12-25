@@ -491,7 +491,19 @@ allocation (so a denied packet leaks no connection state):
    reply-pin in `float_ct`: for 180 seconds after the pod last sent, datagrams
    from that address and port to the port it sent from pass without a rule.
    Every datagram the pod sends renews the pin, one it receives does not. A
-   datagram that answers nothing needs a `from: {cidr}` rule.
+   datagram that answers nothing needs a `from: {cidr}` rule. A pod leaves no
+   pin for a peer that an ingress rule already admits to that port, so removing
+   the rule cuts the peer off.
+
+   Limits of the reply-pin:
+
+   - A datagram the pod sends to a peer after its rule was removed is a pin like
+     any other: a pod that goes on sending keeps the peer's answers coming.
+   - `float_ct` is one LRU table of 65,536 entries per node, with no limit per
+     VPC. A pod that sends to very many addresses and ports pushes out the pins
+     of other pods on the node; a flow recovers when its pod sends again.
+   - The table is local to the node. After a live migration answers are dropped
+     until the pod sends from the new node.
 
    The SYN-gate is the same trade as east-west, but here the sender can be
    anyone on the internet: a grouped pod's floating IP receives TCP packets
