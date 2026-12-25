@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"slices"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -30,6 +31,10 @@ import (
 
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 )
+
+// maxForwardPorts is how many Ports may forward from one prefix of a VPC
+// (docs/vpc-egress.md §3.4); the agent's datapath.ForwardPorts must equal it.
+const maxForwardPorts = 8
 
 // maxRouteTableID bounds RouteTable ids (docs/vpc-egress.md §2.2).
 const maxRouteTableID = 1<<24 - 1
@@ -290,6 +295,85 @@ func resolvePortClaimTarget(name string, dst netip.Prefix, table *sdnv1alpha1.Ro
 	return unresolved("NoAddressOfFamily", "PortClaim %q has no address of the destination's family", name)
 }
 
+// forwardPortsFull reports the prefix that keeps rt, a route to a PortClaim, out:
+// maxForwardPorts other claims may already forward from it by the VPC's older
+// routes. A Port may forward from every prefix within a destination routed to it,
+// so rt counts for its own destination and for the longer ones. Older routes come
+// first whether or not they are resolved, so one that starts to work never takes
+// the place of one that does. tables names the VPC's route tables.
+func forwardPortsFull(rt *sdnv1alpha1.Route, tables map[string]bool, routes []sdnv1alpha1.Route) (netip.Prefix, bool) {
+	type entry struct {
+		dst   netip.Prefix
+		claim string
+	}
+	type slot struct {
+		table string
+		dst   netip.Prefix
+	}
+	var sorted []*sdnv1alpha1.Route
+	claims := map[string]bool{}
+	for i := range routes {
+		o := &routes[i]
+		if !tables[o.Spec.RouteTableRef.Name] || !o.DeletionTimestamp.IsZero() {
+			continue
+		}
+		sorted = append(sorted, o)
+		if pc := o.Spec.Target.PortClaim; pc != nil {
+			claims[pc.Name] = true
+		}
+	}
+	if len(claims) <= maxForwardPorts {
+		return netip.Prefix{}, false
+	}
+	slices.SortFunc(sorted, func(a, b *sdnv1alpha1.Route) int {
+		switch {
+		case older(a, b):
+			return -1
+		case older(b, a):
+			return 1
+		}
+		return 0
+	})
+
+	taken := map[slot]bool{} // a later route to the same destination is in Conflict
+	var admitted []entry
+	covers := func(e entry, p netip.Prefix) bool { return e.dst.Bits() <= p.Bits() && e.dst.Contains(p.Addr()) }
+	for _, o := range sorted {
+		dst, err := netip.ParsePrefix(o.Spec.Destination)
+		s := slot{o.Spec.RouteTableRef.Name, dst}
+		if err != nil || taken[s] {
+			continue
+		}
+		taken[s] = true
+		if o.Spec.Target.PortClaim == nil {
+			continue
+		}
+		e := entry{dst, o.Spec.Target.PortClaim.Name}
+		full := func(p netip.Prefix) bool {
+			ports := map[string]bool{e.claim: true}
+			for _, a := range admitted {
+				if covers(a, p) {
+					ports[a.claim] = true
+				}
+			}
+			return len(ports) > maxForwardPorts
+		}
+		over, refused := dst, full(dst)
+		for _, a := range admitted {
+			if !refused && covers(e, a.dst) && full(a.dst) {
+				over, refused = a.dst, true
+			}
+		}
+		if o.UID == rt.UID {
+			return over, refused
+		}
+		if !refused {
+			admitted = append(admitted, e)
+		}
+	}
+	return netip.Prefix{}, false
+}
+
 // Reconcile sets the Route's state and Resolved condition.
 func (r *RouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	rt := &sdnv1alpha1.Route{}
@@ -327,6 +411,22 @@ func (r *RouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	}
 
 	v := resolveRoute(rt, table, vpc, natgws.Items, claims.Items, routes.Items)
+	if v.state == sdnv1alpha1.RouteStateActive && rt.Spec.Target.PortClaim != nil {
+		var list sdnv1alpha1.RouteTableList
+		if err := r.List(ctx, &list, ns); err != nil {
+			return ctrl.Result{}, fmt.Errorf("list RouteTables: %w", err)
+		}
+		tables := map[string]bool{}
+		for i := range list.Items {
+			if list.Items[i].Spec.VPCRef == table.Spec.VPCRef {
+				tables[list.Items[i].Name] = true
+			}
+		}
+		if p, full := forwardPortsFull(rt, tables, routes.Items); full {
+			v = routeVerdict{sdnv1alpha1.RouteStateUnresolved, "TooManyForwardingPorts",
+				fmt.Sprintf("older routes already let %d PortClaims forward from %s, the most a VPC allows for one prefix", maxForwardPorts, p)}
+		}
+	}
 	status := sdnv1alpha1.RouteStatus{
 		State:      v.state,
 		Conditions: append([]metav1.Condition(nil), rt.Status.Conditions...),

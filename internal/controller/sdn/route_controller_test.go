@@ -18,6 +18,8 @@ package sdn
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 )
@@ -145,6 +148,143 @@ func TestResolveRouteToPortClaim(t *testing.T) {
 				t.Errorf("verdict = %s/%s (%s), want %s/%s", got.state, got.reason, got.message, tc.want, tc.reason)
 			}
 		})
+	}
+}
+
+// At most maxForwardPorts Ports may forward from one prefix of a VPC. The newest
+// route is the one refused, never a working one, and its status says so.
+func TestRouteForwardPortsLimit(t *testing.T) {
+	to := func(i int) sdnv1alpha1.RouteTarget {
+		return sdnv1alpha1.RouteTarget{PortClaim: &sdnv1alpha1.LocalPortClaimRef{Name: fmt.Sprintf("router-%d", i)}}
+	}
+	for _, tc := range []struct {
+		name string
+		// The destination of the i-th of the eight older routes.
+		dst    func(i int) string
+		table  func(i int) string
+		target func(i int) sdnv1alpha1.RouteTarget
+		// The newest route is the ninth.
+		newest  string
+		claim   int
+		refused string
+	}{
+		{"a ninth Port for the prefix", nil, nil, nil, "192.0.2.0/24", 9, "192.0.2.0/24"},
+		{"within the prefix", nil, nil, nil, "192.0.2.128/25", 9, "192.0.2.128/25"},
+		{"around the prefix", nil, nil, nil, "0.0.0.0/0", 9, "192.0.2.0/24"},
+		{"another prefix", nil, nil, nil, "198.51.100.0/24", 9, ""},
+		{"a Port that has the prefix", nil, nil, nil, "0.0.0.0/0", 3, ""},
+		{"prefixes that share nothing", func(i int) string { return fmt.Sprintf("192.0.2.%d/32", i) }, nil, nil, "0.0.0.0/0", 9, ""},
+		{"one of the older ones in another VPC", nil, func(i int) string {
+			if i == 1 {
+				return "elsewhere"
+			}
+			return fmt.Sprintf("table-%d", i)
+		}, nil, "192.0.2.0/24", 9, ""},
+		{"one of the older ones to nowhere", nil, nil, func(i int) sdnv1alpha1.RouteTarget {
+			if i == 1 {
+				return sdnv1alpha1.RouteTarget{Blackhole: &sdnv1alpha1.RouteBlackholeTarget{}}
+			}
+			return to(i)
+		}, "192.0.2.0/24", 9, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vpc := vpcWithCIDRs("t", "v", 100, "10.0.0.0/16")
+			objs := []client.Object{vpc}
+			addTable := func(name, vpc string) {
+				objs = append(objs, &sdnv1alpha1.RouteTable{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "t", UID: types.UID(name)},
+					Spec:       sdnv1alpha1.RouteTableSpec{VPCRef: sdnv1alpha1.LocalVPCRef{Name: vpc}},
+				})
+			}
+			addTable("elsewhere", "other")
+			var names []string
+			for i := 1; i <= 9; i++ {
+				claim := &sdnv1alpha1.PortClaim{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("router-%d", i), Namespace: "t"}}
+				claim.Spec.VPCRef = &sdnv1alpha1.VPCRef{Name: "v"}
+				claim.Status.IPs = []string{fmt.Sprintf("10.0.0.%d", 100-i)}
+				addTable(fmt.Sprintf("table-%d", i), "v")
+
+				dst, table, target := "192.0.2.0/24", fmt.Sprintf("table-%d", i), to(i)
+				if i == 9 {
+					dst, target = tc.newest, to(tc.claim)
+				} else {
+					if tc.dst != nil {
+						dst = tc.dst(i)
+					}
+					if tc.table != nil {
+						table = tc.table(i)
+					}
+					if tc.target != nil {
+						target = tc.target(i)
+					}
+				}
+				r := route(fmt.Sprintf("r%d", i), table, dst, target, time.Duration(10-i)*time.Hour)
+				names = append(names, r.Name)
+				objs = append(objs, claim, &r)
+			}
+			rec := &RouteReconciler{Client: egressClient(t, egressScheme(t), objs...)}
+			for i, name := range names {
+				key := types.NamespacedName{Namespace: "t", Name: name}
+				if _, err := rec.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+					t.Fatal(err)
+				}
+				got := &sdnv1alpha1.Route{}
+				if err := rec.Get(context.Background(), key, got); err != nil {
+					t.Fatal(err)
+				}
+				if got.Spec.RouteTableRef.Name == "elsewhere" {
+					continue
+				}
+				cond := meta.FindStatusCondition(got.Status.Conditions, sdnv1alpha1.RouteConditionResolved)
+				if i < 8 || tc.refused == "" {
+					if got.Status.State != sdnv1alpha1.RouteStateActive {
+						t.Errorf("%s: %+v, want Active", name, cond)
+					}
+					continue
+				}
+				if got.Status.State != sdnv1alpha1.RouteStateUnresolved || cond == nil || cond.Reason != "TooManyForwardingPorts" ||
+					!strings.Contains(cond.Message, "from "+tc.refused+",") {
+					t.Errorf("%s: %s, %+v; want it refused over %s", name, got.Status.State, cond, tc.refused)
+				}
+			}
+		})
+	}
+}
+
+// What counts toward the limit: a claim once, however many routes it has, and only
+// routes that may take effect.
+func TestForwardPortsFullCounts(t *testing.T) {
+	const p, q = "192.0.2.0/24", "198.51.100.0/24"
+	type spec struct {
+		claim, table int
+		dst          string
+	}
+	eight := func(dst string, n int) (out []spec) {
+		for i := 1; i <= n; i++ {
+			out = append(out, spec{i, i, dst})
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name   string
+		routes []spec // oldest first; the last one is asked about
+	}{
+		{"a claim that already has the prefix", append(eight(p, 8), spec{9, 9, q}, spec{3, 3, "0.0.0.0/0"})},
+		{"a route in Conflict", append(eight(p, 7), spec{8, 1, p}, spec{9, 9, p})},
+		{"a refused route", append(append(eight(p, 8), eight(q, 7)...), spec{9, 9, "0.0.0.0/0"}, spec{10, 10, q})},
+	} {
+		tables := map[string]bool{}
+		var routes []sdnv1alpha1.Route
+		for i, r := range tc.routes {
+			table := fmt.Sprintf("table-%d", r.table)
+			tables[table] = true
+			routes = append(routes, route(fmt.Sprintf("r%d", i), table, r.dst,
+				sdnv1alpha1.RouteTarget{PortClaim: &sdnv1alpha1.LocalPortClaimRef{Name: fmt.Sprintf("router-%d", r.claim)}},
+				time.Duration(100-i)*time.Hour))
+		}
+		if at, full := forwardPortsFull(&routes[len(routes)-1], tables, routes); full {
+			t.Errorf("%s counts: refused over %s", tc.name, at)
+		}
 	}
 }
 

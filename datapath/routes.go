@@ -73,7 +73,7 @@ func (m *Manager) SyncRoutes(want []Route) error {
 }
 
 // ForwardPorts is how many Ports of a VPC may forward from one prefix (FWD_PORTS
-// in bpf/overlay.c).
+// in bpf/overlay.c, maxForwardPorts in the controller).
 const ForwardPorts = 8
 
 // ForwardSource is a prefix outside VPC Net that Ports of it may forward from.
