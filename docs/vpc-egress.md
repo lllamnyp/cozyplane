@@ -339,7 +339,8 @@ tenant's VPC.
 At most 8 Ports may forward from one prefix of a VPC, counting the routes to shorter
 prefixes that contain it. A route that would add a ninth is `Unresolved` with the
 reason `TooManyForwardingPorts`. Older routes come first, so a new one never takes the
-grant from a router that works.
+grant from a router that works. Age is that of the Route, not of its destination:
+changing the destination of an old route can get the newest router refused.
 
 A longer route in the table does not narrow the grant. With `0.0.0.0/0` to a router
 and `203.0.113.0/24` to a blackhole or a NAT gateway, traffic to `203.0.113.0/24` does
