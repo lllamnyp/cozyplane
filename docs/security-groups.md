@@ -482,8 +482,19 @@ allocation (so a denied packet leaks no connection state):
 2. `sg_admit` with the destination pod, the packet's L4 port and the client
    address, marked as outside the VPC: the client has no groups, so only an
    `sg_cidr` entry of one of the pod's groups admits it. An ungrouped pod
-   short-circuits to allow. No rule ⇒ drop (+ `sg_drops`). Stateless in the
-   client IP, so every packet of a flow decides the same way — no SYN-gate.
+   short-circuits to allow. No rule ⇒ drop (+ `sg_drops`).
+3. On the bridge path every packet of a flow goes to the pod's port and decides
+   the same way — no SYN-gate. A floating IP is SYN-gated for TCP, as east-west
+   is: it is the pod's own address outbound too, so it also receives the replies
+   to connections the pod opened, on an ephemeral port no rule names. UDP is
+   gated per packet, so the reply to a pod's own UDP query from a floating IP
+   needs a `from: {cidr}` rule (cluster DNS does not take this path).
+
+   The SYN-gate is the same trade as east-west, but here the sender can be
+   anyone on the internet: a grouped pod's floating IP receives TCP packets
+   that are not a new connection (a bare ACK, SYN-ACK, RST, FIN or no flags at
+   all) from any source and on any port. IPv4 fragments to a grouped pod's
+   floating IP are dropped, because their ports and flags cannot be checked.
 
 The east-west `to_pod` check is unchanged (it runs only for non-bridge,
 non-floating traffic — those paths return earlier).
