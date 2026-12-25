@@ -175,6 +175,34 @@ func TestPlanForwardSources(t *testing.T) {
 	}
 }
 
+// A node keeps a VPC's routes for as long as it passes on the packets of a Port
+// that moved away, and no longer.
+func TestTablesForOutlivesTheLastPort(t *testing.T) {
+	v, start, last := vpcKey{"t", "v"}, time.Now(), map[vpcKey]time.Time{}
+	for _, tc := range []struct {
+		after  time.Duration
+		hosted bool
+		want   bool
+	}{
+		{0, false, false},
+		{0, true, true},
+		{migrateFwdGrace, false, true},
+		{migrateFwdGrace + time.Second, false, false},
+		{migrateFwdGrace + time.Second, false, false},
+	} {
+		hosted := map[vpcKey]bool{}
+		if tc.hosted {
+			hosted[v] = true
+		}
+		if got := tablesFor(hosted, last, start.Add(tc.after))[v]; got != tc.want {
+			t.Errorf("after %s, hosted %v: %v, want %v", tc.after, tc.hosted, got, tc.want)
+		}
+	}
+	if len(last) != 0 {
+		t.Errorf("remembers %v", last)
+	}
+}
+
 // A Port gets the table its pod named, else the VPC's (oldest) default; a
 // named table that does not exist or belongs to another VPC gives none.
 func TestPortTableOf(t *testing.T) {

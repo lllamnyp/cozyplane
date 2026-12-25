@@ -177,6 +177,25 @@ func claimPortIP(ports []*sdnv1alpha1.Port, ns, claim, vpc, dst string) string {
 	return ""
 }
 
+// tablesFor returns the VPCs whose routes this node programs: those it hosts a Port
+// of, and for migrateFwdGrace those it no longer does. A node that lost a router to
+// a live migration needs its routes to pass on what other nodes still send here
+// (migrate_fwd). lastHosted is the caller's memory between calls.
+func tablesFor(hosted map[vpcKey]bool, lastHosted map[vpcKey]time.Time, now time.Time) map[vpcKey]bool {
+	for k := range hosted {
+		lastHosted[k] = now
+	}
+	out := map[vpcKey]bool{}
+	for k, at := range lastHosted {
+		if now.Sub(at) > migrateFwdGrace {
+			delete(lastHosted, k)
+			continue
+		}
+		out[k] = true
+	}
+	return out
+}
+
 // planForwardSources derives fwd_src from the compiled routes (docs/vpc-egress.md
 // §3.4): a Port may forward from a prefix when some route of its VPC, in any of
 // the VPC's tables, sends a destination covering the prefix to that Port. netOf
@@ -479,6 +498,8 @@ type egressWatcher struct {
 	more        map[uint32]bool
 	idleSince   map[types.UID]time.Time
 	active      map[uint32]int
+	// lastHosted is when this node last hosted a Port of a VPC. Only resync uses it.
+	lastHosted map[vpcKey]time.Time
 }
 
 // watchEgress starts the VPC egress watcher (docs/vpc-egress.md §6).
@@ -493,6 +514,7 @@ func watchEgress(ctx context.Context, sdn sdninformers.SharedInformerFactory, lo
 		pressure:    map[uint32]uint64{},
 		more:        map[uint32]bool{},
 		idleSince:   map[types.UID]time.Time{},
+		lastHosted:  map[vpcKey]time.Time{},
 		pending:     map[types.UID]time.Time{},
 		pendingName: map[types.UID]string{},
 		blockIdle:   map[datapath.NATBlock]time.Time{},
@@ -612,9 +634,10 @@ func (w *egressWatcher) resync(ctx context.Context) {
 			portTables[datapath.PortTable{Net: uint32(vpc.Status.VNI), IP: p.Spec.IP}] = t
 		}
 	}
+	routed := tablesFor(hosted, w.lastHosted, time.Now())
 	var hostedTables []*sdnv1alpha1.RouteTable
 	for _, t := range tables {
-		if hosted[vpcKey{t.Namespace, t.Spec.VPCRef.Name}] {
+		if routed[vpcKey{t.Namespace, t.Spec.VPCRef.Name}] {
 			hostedTables = append(hostedTables, t)
 		}
 	}
