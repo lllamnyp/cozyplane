@@ -486,9 +486,12 @@ allocation (so a denied packet leaks no connection state):
 3. On the bridge path every packet of a flow goes to the pod's port and decides
    the same way — no SYN-gate. A floating IP is SYN-gated for TCP, as east-west
    is: it is the pod's own address outbound too, so it also receives the replies
-   to connections the pod opened, on an ephemeral port no rule names. UDP is
-   gated per packet, so the reply to a pod's own UDP query from a floating IP
-   needs a `from: {cidr}` rule (cluster DNS does not take this path).
+   to connections the pod opened, on an ephemeral port no rule names. UDP has no
+   SYN, so a datagram a grouped pod sends from its floating IP leaves a
+   reply-pin in `float_ct`: for 180 seconds after the pod last sent, datagrams
+   from that address and port to the port it sent from pass without a rule.
+   Every datagram the pod sends renews the pin, one it receives does not. A
+   datagram that answers nothing needs a `from: {cidr}` rule.
 
    The SYN-gate is the same trade as east-west, but here the sender can be
    anyone on the internet: a grouped pod's floating IP receives TCP packets

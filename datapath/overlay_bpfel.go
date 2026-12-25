@@ -84,6 +84,15 @@ type overlayExtEgress struct {
 	Mask    uint32
 }
 
+type overlayFloatCtKey struct {
+	_     structs.HostLayout
+	Pod   overlayAddr128
+	Peer  overlayAddr128
+	Net   uint32
+	Pport uint16
+	Rport uint16
+}
+
 type overlayFloatNet struct {
 	_    structs.HostLayout
 	Base uint32
@@ -420,6 +429,8 @@ const (
 	overlayMapDnsIps                = "dns_ips"
 	overlayMapExtLinks              = "ext_links"
 	overlayMapFabricOf              = "fabric_of"
+	overlayMapFloatCt               = "float_ct"
+	overlayMapFloatCtScratch        = "float_ct_scratch"
 	overlayMapFloatNet              = "float_net"
 	overlayMapFloatUplinkMac        = "float_uplink_mac"
 	overlayMapFloating              = "floating"
@@ -558,6 +569,8 @@ type overlayMapSpecs struct {
 	DnsIps         *ebpf.MapSpec `ebpf:"dns_ips"`
 	ExtLinks       *ebpf.MapSpec `ebpf:"ext_links"`
 	FabricOf       *ebpf.MapSpec `ebpf:"fabric_of"`
+	FloatCt        *ebpf.MapSpec `ebpf:"float_ct"`
+	FloatCtScratch *ebpf.MapSpec `ebpf:"float_ct_scratch"`
 	FloatNet       *ebpf.MapSpec `ebpf:"float_net"`
 	FloatUplinkMac *ebpf.MapSpec `ebpf:"float_uplink_mac"`
 	Floating       *ebpf.MapSpec `ebpf:"floating"`
@@ -650,6 +663,8 @@ type overlayMaps struct {
 	DnsIps         *ebpf.Map `ebpf:"dns_ips"`
 	ExtLinks       *ebpf.Map `ebpf:"ext_links"`
 	FabricOf       *ebpf.Map `ebpf:"fabric_of"`
+	FloatCt        *ebpf.Map `ebpf:"float_ct"`
+	FloatCtScratch *ebpf.Map `ebpf:"float_ct_scratch"`
 	FloatNet       *ebpf.Map `ebpf:"float_net"`
 	FloatUplinkMac *ebpf.Map `ebpf:"float_uplink_mac"`
 	Floating       *ebpf.Map `ebpf:"floating"`
@@ -718,6 +733,8 @@ func (m *overlayMaps) Close() error {
 		m.DnsIps,
 		m.ExtLinks,
 		m.FabricOf,
+		m.FloatCt,
+		m.FloatCtScratch,
 		m.FloatNet,
 		m.FloatUplinkMac,
 		m.Floating,

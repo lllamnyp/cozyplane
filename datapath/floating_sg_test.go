@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"golang.org/x/sys/unix"
@@ -146,7 +147,7 @@ func TestFloatingSecurityGroupGatesNewConnections(t *testing.T) {
 				{"a new connection to another port", unix.IPPROTO_TCP, tcpSYN, 40000, 443, floatSGActShot},
 				{"the SYN-ACK of the pod's own connection", unix.IPPROTO_TCP, tcpSYN | tcpACK, 443, 40000, floatSGActOK},
 				{"data of the pod's own connection", unix.IPPROTO_TCP, tcpACK, 443, 40000, floatSGActOK},
-				{"a datagram to a port no rule admits", unix.IPPROTO_UDP, 0, 53, 40000, floatSGActShot},
+				{"a datagram that answers nothing", unix.IPPROTO_UDP, 0, 53, 40000, floatSGActShot},
 			} {
 				opts := ebpf.RunOptions{
 					Data:    floatSGPacket(f, tc.proto, tc.flags, tc.sport, tc.dport),
@@ -170,6 +171,123 @@ func TestFloatingSecurityGroupGatesNewConnections(t *testing.T) {
 				if got := net.IP(dst); !got.Equal(f.vpc) {
 					t.Errorf("%s: delivered to %s, want the pod's VPC address %s", tc.name, got, f.vpc)
 				}
+			}
+		})
+	}
+}
+
+// floatSGQuery sends a datagram from the pod out of its floating IP and returns
+// the verdict of cozyplane_vpc_egress.
+func floatSGQuery(t *testing.T, coll *ebpf.Collection, f floatSGFamily, sport, dport uint16) uint32 {
+	t.Helper()
+	prog := coll.Programs["cozyplane_vpc_egress"]
+	if prog == nil {
+		t.Fatal("cozyplane_vpc_egress is not in the object")
+	}
+	const (
+		table    = 1
+		internet = 4 // RT_INTERNET
+		uplink   = 2 // CFG_UPLINK_IFINDEX
+	)
+	public, _ := addr128(f.public)
+	vpc, _ := addr128(f.vpc)
+	pod := overlayLocalKey{Net: lbVPCNet, Ip: vpc}
+	for name, row := range map[string][2]any{
+		"ports":           {uint32(1), uint32(lbVPCNet)},
+		"port_rt":         {&pod, uint32(table)},
+		"vpc_routes":      {&overlayLpmKey{Prefixlen: 32, ScopeNet: table}, &overlayRtVal{Kind: internet}},
+		"floating_egress": {&pod, &public},
+		"params":          {uint32(uplink), uint32(1)},
+		"sg_egress_cidr": {&overlaySgCidrKey{
+			Prefixlen: 96, Net: lbVPCNet, Group: floatSGGroup, Port: htons(53), Proto: unix.IPPROTO_UDP,
+		}, uint8(1)},
+	} {
+		if err := coll.Maps[name].Put(row[0], row[1]); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	out := f
+	out.client, out.public = f.vpc, f.client
+	ret, err := prog.Run(&ebpf.RunOptions{
+		Data:    floatSGPacket(out, unix.IPPROTO_UDP, 0, sport, dport),
+		DataOut: make([]byte, 256),
+		Context: lbVPCSkb{Ifindex: 1, IngressIfindex: 1},
+	})
+	if err != nil {
+		t.Fatalf("query: test run: %v", err)
+	}
+	return ret
+}
+
+// UDP has no SYN to gate on: the answer to a datagram the pod sent passes by the
+// pin that datagram left, and nothing else does.
+func TestFloatingSecurityGroupAdmitsUDPReplies(t *testing.T) {
+	const redirect = 7 // TC_ACT_REDIRECT
+	for _, f := range floatSGFamilies {
+		t.Run(f.name, func(t *testing.T) {
+			coll := floatSGLoad(t, f)
+			deliver := func(from net.IP, sport, dport uint16) uint32 {
+				t.Helper()
+				in := f
+				in.client = from
+				ret, err := coll.Programs["cozyplane_to_pod"].Run(&ebpf.RunOptions{
+					Data:    floatSGPacket(in, unix.IPPROTO_UDP, 0, sport, dport),
+					DataOut: make([]byte, 256),
+					Context: lbVPCSkb{Ifindex: 1, IngressIfindex: 1},
+				})
+				if err != nil {
+					t.Fatalf("test run: %v", err)
+				}
+				return ret
+			}
+
+			if got := deliver(f.client, 53, 40000); got != floatSGActShot {
+				t.Errorf("a datagram before the query: verdict %d, want %d", got, floatSGActShot)
+			}
+			if got := floatSGQuery(t, coll, f, 40000, 53); got != redirect {
+				t.Fatalf("the query: verdict %d, want %d", got, redirect)
+			}
+			if got := floatSGQuery(t, coll, f, 40001, 123); got != floatSGActShot {
+				t.Errorf("a query no egress rule admits: verdict %d, want %d", got, floatSGActShot)
+			}
+
+			stranger := append(net.IP{}, f.client...)
+			stranger[len(stranger)-1]++
+			for _, tc := range []struct {
+				name         string
+				from         net.IP
+				sport, dport uint16
+				want         uint32
+			}{
+				{"the answer", f.client, 53, 40000, floatSGActOK},
+				{"another address", stranger, 53, 40000, floatSGActShot},
+				{"another port of the peer", f.client, 54, 40000, floatSGActShot},
+				{"another port of the pod", f.client, 53, 40002, floatSGActShot},
+				{"the answer to a denied query", f.client, 123, 40001, floatSGActShot},
+			} {
+				if got := deliver(tc.from, tc.sport, tc.dport); got != tc.want {
+					t.Errorf("%s: verdict %d, want %d", tc.name, got, tc.want)
+				}
+			}
+
+			var (
+				key  overlayFloatCtKey
+				sent uint64
+				pins int
+			)
+			pin := coll.Maps["float_ct"]
+			for it := pin.Iterate(); it.Next(&key, &sent); {
+				pins++
+			}
+			if pins != 1 {
+				t.Fatalf("%d pins, want 1", pins)
+			}
+			// 180 seconds earlier; wraps on a host that booted since, as the check does.
+			if err := pin.Put(&key, sent-180*uint64(time.Second)); err != nil {
+				t.Fatalf("float_ct: %v", err)
+			}
+			if got := deliver(f.client, 53, 40000); got != floatSGActShot {
+				t.Errorf("an answer after the pin expired: verdict %d, want %d", got, floatSGActShot)
 			}
 		})
 	}

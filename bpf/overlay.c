@@ -1320,6 +1320,39 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } np_ct SEC(".maps");
 
+// float_ct: the UDP reply-pin of a floating IP (docs/security-groups.md). A
+// grouped pod's own UDP query leaves from its public address, and the answer
+// comes to a port no ingress rule names; TCP needs no pin, being SYN-gated.
+// Keyed by the VPC address, not the public one: a public address can move to
+// another pod, and a pin must not move with it. The value is when the pod last
+// sent (ktime ns); a pin older than FLOAT_UDP_TIMEOUT_NS admits nothing.
+#define FLOAT_UDP_TIMEOUT_NS (180ULL * 1000000000ULL)
+
+struct float_ct_key {
+	struct addr128 pod;
+	struct addr128 peer;
+	__u32 net;
+	__u16 pport; // the pod's port, network order
+	__u16 rport; // the peer's port
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__type(key, struct float_ct_key);
+	__type(value, __u64);
+	__uint(max_entries, 65536);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} float_ct SEC(".maps");
+
+// The key is built here, not on the stack: to_pod and from_pod are close to the
+// 512-byte limit.
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__type(key, __u32);
+	__type(value, struct float_ct_key);
+	__uint(max_entries, 1);
+} float_ct_scratch SEC(".maps");
+
 // np_cidr: ipBlock rules, both directions (increment 2). LPM on the queried
 // address (the SOURCE for an ingress rule, the DESTINATION for egress) with
 // {dir, proto, port, identity} fully specified ahead of it — the composite-LPM
@@ -1802,7 +1835,7 @@ static __attribute__((noinline)) int sg_egress_admit(struct sg_query *q)
 // ACK clear): the reply direction of an admitted flow carries ACK and passes
 // without a connection table, giving AWS-stateful-shaped semantics for TCP with
 // no conntrack. UDP is always gated (stateless — intra-VPC UDP between grouped
-// pods needs symmetric rules). Other protocols are never gated in v1. l4off is
+// pods needs symmetric rules); a floating IP adds a reply-pin (float_ct). Other protocols are never gated in v1. l4off is
 // the L4 header offset (34 for v4, 54 for v6, no IP options — as l4_ports).
 // Returns 1 to gate (with *dport, network order, set), 0 to skip.
 static __always_inline int sg_l4(struct __sk_buff *skb, __u8 proto, __u32 l4off, __u16 *dport)
@@ -3207,6 +3240,48 @@ static __always_inline int bridge_reverse6(struct __sk_buff *skb, struct pkt *p,
 	return deliver_net0(skb, rv->client_ip);
 }
 
+// float_pin records a UDP datagram a grouped pod sends from its floating IP, so
+// that float_pinned admits the answer. l4off is the L4 header offset.
+static __always_inline void float_pin(struct __sk_buff *skb, __u32 net, struct addr128 *pod, struct addr128 *peer, __u32 l4off)
+{
+	struct local_key mk = { .net = net, .ip = *pod };
+	struct sg_ids *m = bpf_map_lookup_elem(&sg_members, &mk);
+	if (!m || !m->id[0])
+		return; // no group: nothing gates the answer
+	__u32 zero = 0;
+	struct float_ct_key *k = bpf_map_lookup_elem(&float_ct_scratch, &zero);
+	if (!k)
+		return;
+	k->pod = *pod;
+	k->peer = *peer;
+	k->net = net;
+	if (bpf_skb_load_bytes(skb, l4off, &k->pport, 2) < 0 ||
+	    bpf_skb_load_bytes(skb, l4off + 2, &k->rport, 2) < 0)
+		return;
+	__u64 now = bpf_ktime_get_ns();
+	asm volatile("" ::: "memory");
+	bpf_map_update_elem(&float_ct, k, &now, BPF_ANY);
+}
+
+// float_pinned tells whether a UDP datagram to a floating IP answers one the
+// pod sent to that peer and port within FLOAT_UDP_TIMEOUT_NS.
+static __always_inline int float_pinned(struct __sk_buff *skb, __u32 net, struct addr128 *pod, struct addr128 *peer, __u32 l4off)
+{
+	__u32 zero = 0;
+	struct float_ct_key *k = bpf_map_lookup_elem(&float_ct_scratch, &zero);
+	if (!k)
+		return 0;
+	k->pod = *pod;
+	k->peer = *peer;
+	k->net = net;
+	if (bpf_skb_load_bytes(skb, l4off, &k->rport, 2) < 0 ||
+	    bpf_skb_load_bytes(skb, l4off + 2, &k->pport, 2) < 0)
+		return 0;
+	asm volatile("" ::: "memory");
+	__u64 *sent = bpf_map_lookup_elem(&float_ct, k);
+	return sent && bpf_ktime_get_ns() - *sent < FLOAT_UDP_TIMEOUT_NS;
+}
+
 // floating_forward is the inbound half of a floating IP, done in to_pod when a
 // packet's destination is a floating address: a stateless DNAT public->VPC that
 // keeps the external client as the source (no masquerade). Sanctioned
@@ -3247,7 +3322,8 @@ static __always_inline int floating_forward(struct __sk_buff *skb, struct iphdr 
 	// surface, so it is gated unconditionally (external clients are never
 	// kubelet/node-originated — the fabric IP carries those). Default-deny for a
 	// grouped pod, reopened by a from.cidr rule. TCP is SYN-gated (sg_l4) for
-	// the replies to the pod's own connections (docs/security-groups.md).
+	// the replies to the pod's own connections, and a UDP one needs a pin
+	// (float_pinned); see docs/security-groups.md.
 	if (ip->frag_off & bpf_htons(0x3fff)) {
 		// sg_l4 cannot classify a fragment (MF set or a non-zero offset), so a
 		// grouped pod gets none.
@@ -3262,7 +3338,8 @@ static __always_inline int floating_forward(struct __sk_buff *skb, struct iphdr 
 	if (sg_l4(skb, proto, ETH_HLEN + 20, &dp)) {
 		struct addr128 client128;
 		v4_to_128(&client128, ip->saddr);
-		if (!ns_sg_admit(net, vpc_ip, client128, proto, dp)) {
+		if (!ns_sg_admit(net, vpc_ip, client128, proto, dp) &&
+		    !(proto == IPPROTO_UDP && float_pinned(skb, net, &vpc_ip, &client128, ETH_HLEN + 20))) {
 			count_sg_drop(net);
 			return TC_ACT_SHOT;
 		}
@@ -3308,6 +3385,8 @@ static __always_inline int floating_egress_snat(struct __sk_buff *skb, struct ip
 	// Ungrouped pods, replies (SYN-gated) and ICMP pass inside ns_egress_ok.
 	if (!ns_egress_ok(skb, net, 0, proto, src128, dst128))
 		return TC_ACT_SHOT;
+	if (proto == IPPROTO_UDP)
+		float_pin(skb, net, &src128, &dst128, ETH_HLEN + 20);
 	// Floating egress leaves by the link that carries the public address — only
 	// there is that source valid for the wire.
 	__u32 uplink;
@@ -3578,7 +3657,8 @@ static __always_inline int floating_forward6(struct __sk_buff *skb, struct pkt *
 	// unconditionally, SYN-gated for TCP. A fragment was already dropped above:
 	// its next header is neither TCP nor UDP.
 	__u16 dp;
-	if (sg_l4(skb, proto, ETH_HLEN + 40, &dp) && !ns_sg_admit(net, vpc_ip, p->src, proto, dp)) {
+	if (sg_l4(skb, proto, ETH_HLEN + 40, &dp) && !ns_sg_admit(net, vpc_ip, p->src, proto, dp) &&
+	    !(proto == IPPROTO_UDP && float_pinned(skb, net, &vpc_ip, &p->src, ETH_HLEN + 40))) {
 		count_sg_drop(net);
 		return TC_ACT_SHOT;
 	}
@@ -3605,6 +3685,8 @@ static __always_inline int floating_egress_snat6(struct __sk_buff *skb, struct p
 	// SG egress gates a floating pod's off-VPC traffic (the v4 twin's rationale).
 	if (!ns_egress_ok(skb, net, 1, proto, p->src, p->dst))
 		return TC_ACT_SHOT;
+	if (proto == IPPROTO_UDP)
+		float_pin(skb, net, &p->src, &p->dst, ETH_HLEN + 40);
 	// The link that can source this address. ext_links is v4-only today:
 	// EnsureFloatingUplink returns early for a v6 address, so nothing writes a
 	// v6 entry, which leaves the node-wide cell as the v6 answer until v6

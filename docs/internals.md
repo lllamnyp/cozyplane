@@ -1196,6 +1196,7 @@ The footprint is dominated by a handful of maps:
 | `ct_fwd`, `ct_rev` | 262,144 each | yes (LRU) |
 | `svc_fwd`, `svc_rev` | 262,144 each | yes (LRU) |
 | `np_ct` | 131,072 | yes (LRU) |
+| `float_ct` | 65,536 | yes (LRU) |
 | `np_allow`, `remotes` | 524,288 / 131,072 | no (LPM, on demand) |
 
 That is ~100MB+ of kernel memory before a single packet is forwarded. **PERCPU**
