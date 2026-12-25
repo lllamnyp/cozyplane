@@ -89,7 +89,58 @@ func TestResolveRoute(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := tc.r
-			got := resolveRoute(&r, tc.table, tc.vpc, tc.natgws, append(tc.others, r))
+			got := resolveRoute(&r, tc.table, tc.vpc, tc.natgws, nil, append(tc.others, r))
+			if got.state != tc.want || got.reason != tc.reason {
+				t.Errorf("verdict = %s/%s (%s), want %s/%s", got.state, got.reason, got.message, tc.want, tc.reason)
+			}
+		})
+	}
+}
+
+// A route to a PortClaim is Active only for a claim of the table's own VPC that
+// has an address: its Port may forward into that VPC.
+func TestResolveRouteToPortClaim(t *testing.T) {
+	table := &sdnv1alpha1.RouteTable{
+		ObjectMeta: metav1.ObjectMeta{Name: "main", Namespace: "t"},
+		Spec:       sdnv1alpha1.RouteTableSpec{VPCRef: sdnv1alpha1.LocalVPCRef{Name: "v"}},
+	}
+	claim := func(vpc *sdnv1alpha1.VPCRef, parent string, ips ...string) sdnv1alpha1.PortClaim {
+		c := sdnv1alpha1.PortClaim{ObjectMeta: metav1.ObjectMeta{Name: "router", Namespace: "t"}}
+		c.Spec.VPCRef = vpc
+		if parent != "" {
+			c.Spec.ParentRef = &sdnv1alpha1.LocalPortClaimRef{Name: parent}
+		}
+		c.Status.IPs = ips
+		return c
+	}
+	own := &sdnv1alpha1.VPCRef{Name: "v"}
+	for _, tc := range []struct {
+		name   string
+		dst    string
+		claims []sdnv1alpha1.PortClaim
+		want   sdnv1alpha1.RouteState
+		reason string
+	}{
+		{"a claim of the VPC", "192.0.2.0/24", []sdnv1alpha1.PortClaim{claim(own, "", "10.0.0.4")}, sdnv1alpha1.RouteStateActive, "Resolved"},
+		{"the VPC's namespace spelled out", "192.0.2.0/24", []sdnv1alpha1.PortClaim{claim(&sdnv1alpha1.VPCRef{Namespace: "t", Name: "v"}, "", "10.0.0.4")},
+			sdnv1alpha1.RouteStateActive, "Resolved"},
+		{"missing", "192.0.2.0/24", nil, sdnv1alpha1.RouteStateUnresolved, "PortClaimNotFound"},
+		{"of another VPC", "192.0.2.0/24", []sdnv1alpha1.PortClaim{claim(&sdnv1alpha1.VPCRef{Name: "other"}, "", "10.0.0.4")},
+			sdnv1alpha1.RouteStateUnresolved, "PortClaimInAnotherVPC"},
+		{"of another tenant's VPC with the same name", "192.0.2.0/24",
+			[]sdnv1alpha1.PortClaim{claim(&sdnv1alpha1.VPCRef{Namespace: "u", Name: "v"}, "", "10.0.0.4")},
+			sdnv1alpha1.RouteStateUnresolved, "PortClaimInAnotherVPC"},
+		{"on the default network", "192.0.2.0/24", []sdnv1alpha1.PortClaim{claim(nil, "", "10.0.0.4")},
+			sdnv1alpha1.RouteStateUnresolved, "PortClaimInAnotherVPC"},
+		{"a secondary address", "192.0.2.0/24", []sdnv1alpha1.PortClaim{claim(own, "nic", "10.0.0.4")},
+			sdnv1alpha1.RouteStateUnresolved, "PortClaimIsSecondary"},
+		{"never bound", "192.0.2.0/24", []sdnv1alpha1.PortClaim{claim(own, "")}, sdnv1alpha1.RouteStateUnresolved, "PortClaimPending"},
+		{"no address of the family", "2001:db8::/32", []sdnv1alpha1.PortClaim{claim(own, "", "10.0.0.4")},
+			sdnv1alpha1.RouteStateUnresolved, "NoAddressOfFamily"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := route("r", "main", tc.dst, sdnv1alpha1.RouteTarget{PortClaim: &sdnv1alpha1.LocalPortClaimRef{Name: "router"}}, 0)
+			got := resolveRoute(&r, table, vpcWithCIDRs("t", "v", 100, "10.0.0.0/16"), nil, tc.claims, nil)
 			if got.state != tc.want || got.reason != tc.reason {
 				t.Errorf("verdict = %s/%s (%s), want %s/%s", got.state, got.reason, got.message, tc.want, tc.reason)
 			}

@@ -2020,11 +2020,17 @@ func schema_cozyplane_api_sdn_v1alpha1_RouteTarget(ref common.ReferenceCallback)
 							Ref:         ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.RouteBlackholeTarget"),
 						},
 					},
+					"portClaim": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PortClaim hands the traffic, addresses unchanged, to the Port of the named PortClaim: a VM of the same VPC that routes, such as a VPN gateway or a firewall. That Port may in turn send packets into the VPC whose source lies in the route's destination; no other Port may (docs/vpc-egress.md §3.4).",
+							Ref:         ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalPortClaimRef"),
+						},
+					},
 				},
 			},
 		},
 		Dependencies: []string{
-			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalNATGatewayRef", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.RouteBlackholeTarget", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.RouteInternetTarget"},
+			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalNATGatewayRef", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalPortClaimRef", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.RouteBlackholeTarget", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.RouteInternetTarget"},
 	}
 }
 

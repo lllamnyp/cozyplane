@@ -182,10 +182,10 @@ type routeVerdict struct {
 }
 
 // ResolveRoute decides a Route's state from the objects it depends on. tables,
-// natgws and routes are the namespace's; vpc is the table's VPC (nil when the
+// natgws, claims and routes are the namespace's; vpc is the table's VPC (nil when the
 // table or the VPC is missing).
 func resolveRoute(rt *sdnv1alpha1.Route, table *sdnv1alpha1.RouteTable, vpc *sdnv1alpha1.VPC,
-	natgws []sdnv1alpha1.NATGateway, routes []sdnv1alpha1.Route) routeVerdict {
+	natgws []sdnv1alpha1.NATGateway, claims []sdnv1alpha1.PortClaim, routes []sdnv1alpha1.Route) routeVerdict {
 	dst, err := netip.ParsePrefix(rt.Spec.Destination)
 	if err != nil {
 		return routeVerdict{sdnv1alpha1.RouteStateUnresolved, "InvalidDestination", err.Error()}
@@ -242,7 +242,52 @@ func resolveRoute(rt *sdnv1alpha1.Route, table *sdnv1alpha1.RouteTable, vpc *sdn
 				fmt.Sprintf("NATGateway %q has no IPv6 address", ng.Name)}
 		}
 	}
+	if pc := rt.Spec.Target.PortClaim; pc != nil {
+		if v, ok := resolvePortClaimTarget(pc.Name, dst, table, claims); !ok {
+			return v
+		}
+	}
 	return routeVerdict{sdnv1alpha1.RouteStateActive, "Resolved", "the route is programmed as declared"}
+}
+
+// resolvePortClaimTarget checks the PortClaim a route points at; ok is false when
+// the verdict it returns is the route's. The claim must live in the table's own
+// VPC: its Port gets to forward into that VPC.
+func resolvePortClaimTarget(name string, dst netip.Prefix, table *sdnv1alpha1.RouteTable,
+	claims []sdnv1alpha1.PortClaim) (v routeVerdict, ok bool) {
+	unresolved := func(reason, format string, args ...any) (routeVerdict, bool) {
+		return routeVerdict{sdnv1alpha1.RouteStateUnresolved, reason, fmt.Sprintf(format, args...)}, false
+	}
+	var claim *sdnv1alpha1.PortClaim
+	for i := range claims {
+		if claims[i].Name == name {
+			claim = &claims[i]
+		}
+	}
+	if claim == nil {
+		return unresolved("PortClaimNotFound", "PortClaim %q does not exist", name)
+	}
+	ref := claim.Spec.VPCRef
+	if ref == nil || ref.Name != table.Spec.VPCRef.Name || (ref.Namespace != "" && ref.Namespace != table.Namespace) {
+		return unresolved("PortClaimInAnotherVPC", "PortClaim %q is not in the table's VPC %q", name, table.Spec.VPCRef.Name)
+	}
+	if claim.Spec.ParentRef != nil {
+		return unresolved("PortClaimIsSecondary", "PortClaim %q is a secondary address; name the claim of the interface, %q",
+			name, claim.Spec.ParentRef.Name)
+	}
+	ips := claim.Status.IPs
+	if len(ips) == 0 && claim.Status.IP != "" {
+		ips = []string{claim.Status.IP}
+	}
+	if len(ips) == 0 {
+		return unresolved("PortClaimPending", "PortClaim %q has no address yet: no pod has bound it", name)
+	}
+	for _, ip := range ips {
+		if a, err := netip.ParseAddr(ip); err == nil && a.Is4() == dst.Addr().Is4() {
+			return routeVerdict{}, true
+		}
+	}
+	return unresolved("NoAddressOfFamily", "PortClaim %q has no address of the destination's family", name)
 }
 
 // Reconcile sets the Route's state and Resolved condition.
@@ -259,6 +304,10 @@ func (r *RouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	var natgws sdnv1alpha1.NATGatewayList
 	if err := r.List(ctx, &natgws, ns); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list NATGateways: %w", err)
+	}
+	var claims sdnv1alpha1.PortClaimList
+	if err := r.List(ctx, &claims, ns); err != nil {
+		return ctrl.Result{}, fmt.Errorf("list PortClaims: %w", err)
 	}
 	var table *sdnv1alpha1.RouteTable
 	t := &sdnv1alpha1.RouteTable{}
@@ -277,7 +326,7 @@ func (r *RouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		}
 	}
 
-	v := resolveRoute(rt, table, vpc, natgws.Items, routes.Items)
+	v := resolveRoute(rt, table, vpc, natgws.Items, claims.Items, routes.Items)
 	status := sdnv1alpha1.RouteStatus{
 		State:      v.state,
 		Conditions: append([]metav1.Condition(nil), rt.Status.Conditions...),
@@ -300,8 +349,8 @@ func (r *RouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 }
 
 // SetupWithManager wires the controller. A Route depends on its siblings (for
-// conflicts), its table, the table's VPC and the namespace's NAT gateways, so a
-// change to any of them re-reconciles the namespace's Routes.
+// conflicts), its table, the table's VPC and the namespace's NAT gateways and
+// PortClaims, so a change to any of them re-reconciles the namespace's Routes.
 func (r *RouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	m := handler.EnqueueRequestsFromMapFunc(r.mapNamespace)
 	return ctrl.NewControllerManagedBy(mgr).
@@ -309,6 +358,7 @@ func (r *RouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&sdnv1alpha1.Route{}, m).
 		Watches(&sdnv1alpha1.RouteTable{}, m).
 		Watches(&sdnv1alpha1.NATGateway{}, m).
+		Watches(&sdnv1alpha1.PortClaim{}, m).
 		Watches(&sdnv1alpha1.VPC{}, m).
 		Named("route").
 		Complete(r)
