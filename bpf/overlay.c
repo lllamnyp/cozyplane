@@ -3246,9 +3246,18 @@ static __always_inline int floating_forward(struct __sk_buff *skb, struct iphdr 
 	// North-south security groups (v2): a floating IP is a deliberate external
 	// surface, so it is gated unconditionally (external clients are never
 	// kubelet/node-originated — the fabric IP carries those). Default-deny for a
-	// grouped pod, reopened by a from.cidr rule. SYN-gated for TCP (sg_l4):
-	// unlike a fabric IP, a floating IP also carries the replies to connections
-	// the pod opened itself, and those come to an ephemeral port no rule names.
+	// grouped pod, reopened by a from.cidr rule. TCP is SYN-gated (sg_l4) for
+	// the replies to the pod's own connections (docs/security-groups.md).
+	if (ip->frag_off & bpf_htons(0x3fff)) {
+		// sg_l4 cannot classify a fragment (MF set or a non-zero offset), so a
+		// grouped pod gets none.
+		struct local_key dk = { .net = net, .ip = vpc_ip };
+		struct sg_ids *dm = bpf_map_lookup_elem(&sg_members, &dk);
+		if (dm && dm->id[0]) {
+			count_sg_drop(net);
+			return TC_ACT_SHOT;
+		}
+	}
 	__u16 dp;
 	if (sg_l4(skb, proto, ETH_HLEN + 20, &dp)) {
 		struct addr128 client128;
@@ -3566,8 +3575,8 @@ static __always_inline int floating_forward6(struct __sk_buff *skb, struct pkt *
 		return TC_ACT_SHOT;
 	}
 	// North-south security groups (v2), the v6 twin of floating_forward: gated
-	// unconditionally (external surface, never node-originated), SYN-gated for
-	// TCP so the replies to the pod's own connections pass.
+	// unconditionally, SYN-gated for TCP. A fragment was already dropped above:
+	// its next header is neither TCP nor UDP.
 	__u16 dp;
 	if (sg_l4(skb, proto, ETH_HLEN + 40, &dp) && !ns_sg_admit(net, vpc_ip, p->src, proto, dp)) {
 		count_sg_drop(net);

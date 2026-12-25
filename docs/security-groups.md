@@ -490,6 +490,12 @@ allocation (so a denied packet leaks no connection state):
    gated per packet, so the reply to a pod's own UDP query from a floating IP
    needs a `from: {cidr}` rule (cluster DNS does not take this path).
 
+   The SYN-gate is the same trade as east-west, but here the sender can be
+   anyone on the internet: a grouped pod's floating IP receives TCP packets
+   that are not a new connection (a bare ACK, SYN-ACK, RST, FIN or no flags at
+   all) from any source and on any port. IPv4 fragments to a grouped pod's
+   floating IP are dropped, because their ports and flags cannot be checked.
+
 The east-west `to_pod` check is unchanged (it runs only for non-bridge,
 non-floating traffic — those paths return earlier).
 
