@@ -334,8 +334,18 @@ Any other packet is the spoofing it looks like: dropped, counted in
 deleted, stops being Active, or the claim's Port is gone. Only the VPC's namespace
 can create Routes (§2.6), so a tenant that merely attaches pods through a
 `VPCBinding` cannot give one of them the grant, and no route reaches into another
-tenant's VPC. At most 8 Ports may forward from one prefix of a VPC; the agent logs
-the ones it leaves out.
+tenant's VPC.
+
+At most 8 Ports may forward from one prefix of a VPC, counting the routes to shorter
+prefixes that contain it. A route that would add a ninth is `Unresolved` with the
+reason `TooManyForwardingPorts`. Older routes come first, so a new one never takes the
+grant from a router that works.
+
+A longer route in the table does not narrow the grant. With `0.0.0.0/0` to a router
+and `203.0.113.0/24` to a blackhole or a NAT gateway, traffic to `203.0.113.0/24` does
+not go through the router, yet the router may still send from those addresses into the
+VPC. A blackhole stops what leaves the VPC, not what enters it; use SecurityGroups for
+that, or name the router's prefixes instead of `0.0.0.0/0`.
 
 **SecurityGroups.** The router is a door of the VPC, so both ends are judged as
 north-south traffic:
@@ -344,6 +354,8 @@ north-south traffic:
 - entering, the receiver needs a `from: {cidr}` rule that covers the remote source;
 - TCP is checked on the opening packet only. UDP is checked per packet, so a reply
   from the remote site needs a rule too, as on a floating IP;
+- a Port in a group neither sends nor receives IPv4 fragments through the router: the
+  groups cannot judge them. They are counted in `cozyplane_sg_drops_total`;
 - the router's own groups do not judge what passes through it, only what is
   addressed to it. Filtering transit is the router's job.
 
@@ -356,6 +368,9 @@ north-south traffic:
 - What the remote site sends to a ServiceVIP is dropped: it must address the pods.
 - A packet with IPv4 options or an IPv6 extension header, a v6 fragment included,
   is dropped: the group checks read the port at a fixed offset.
+- Live migration of the router interrupts its traffic. The new node programs the
+  VPC's routes only once the Port is there, unless it already hosts a Port of the VPC.
+  The old node keeps them for 15 s to pass on what other nodes still send to it.
 - The return path is not automatic. The remote site needs its own route to the
   VPC, which the VPN normally provides.
 
@@ -587,7 +602,9 @@ inner destination MAC, which nothing else reads on a VPC frame and every
 encapsulation overwrites: `02:cf:ce:<table id>` toward the target, so the receiving
 node finds the same target in the same table, and `02:cf:cd:00:00:00` from it. A
 Geneve option would do too, but would push a full-size packet over the underlay's
-MTU. A node that does not know these marks drops the packet.
+MTU. An agent that predates these marks drops the packet, or, on a node that hosts the
+VPC's gateway pod, hands it to that pod, which may send it to the internet. So create
+routes to a Port once every agent is updated, and delete them before a rollback.
 
 `from_pod` has no stack left for the source check, so its anti-spoof miss tail-calls
 `from_router` (slot 8), which admits the packet or drops it. An ordinary packet pays
