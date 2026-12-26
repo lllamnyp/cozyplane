@@ -31,13 +31,17 @@ import (
 )
 
 // The ports the datapath rewrites sources to (docs/internals.md). It takes one
-// with an insert into snat_rev; SNATSweeper gives it back.
+// with an insert into snat_rev or bridge_rev; SNATSweeper gives it back.
 
 // How many source ports a node has towards one destination, and how many flows it
 // holds: the constants of the same meaning in bpf/overlay.c.
 const (
 	MasqPorts       = 13616
+	BridgePorts     = 64000
+	BridgeNodePorts = 4096 // the last of BridgePorts, for the node's own connections
 	SNATSourceFlows = 65536
+
+	bridgePortBase = 1024
 )
 
 // Idle timeouts of the flows. They follow the kernel's conntrack: a connection
@@ -94,8 +98,8 @@ type SNATSweep struct {
 	Evicted int // flows ended early to make room for new ones
 	// Unsure counts the flows kept because the kernel gave no answer about them.
 	Unsure int
-	// Flows are those in the tables.
-	Flows int
+	// Masquerade and Bridge are the flows in each pair of tables.
+	Masquerade, Bridge int
 	// Legacy counts the flows still kept in ct_rev, where an older agent put them.
 	Legacy int
 	// Busiest names the destination closest to running out of ports: it has Taken
@@ -137,12 +141,15 @@ func NewSNATSweeper(m *Manager) (s *SNATSweeper, noConntrack, err error) {
 	return s, noConntrack, nil
 }
 
-// snatFlow is a flow of snat_rev, or of ct_rev when an older agent recorded it.
+// snatFlow is a flow of snat_rev or bridge_rev, or of ct_rev when an older agent
+// recorded it.
 type snatFlow struct {
 	k      overlayCtRevKey
 	v      overlaySnatRevVal
 	legacy bool
 }
+
+func (f *snatFlow) bridge() bool { return f.k.Net != 0 }
 
 // closed reports whether nothing more is expected of the connection.
 func (f *snatFlow) closed() bool {
@@ -155,27 +162,67 @@ func (f *snatFlow) established() bool {
 		f.v.Flags&(snatFlagFin|snatFlagFinReply|snatFlagRst) == 0
 }
 
+func (f *snatFlow) source() snatSource {
+	return snatSource{bridge: f.bridge(), ip: f.v.To.ClientIp}
+}
+
 func (f *snatFlow) destination() snatDestination {
-	return snatDestination{proto: f.k.Proto, remote: f.k.VpcIp, port: f.k.PodPort}
+	p := int(htons(f.k.GwPort)) - bridgePortBase
+	return snatDestination{
+		net: f.k.Net, proto: f.k.Proto, remote: f.k.VpcIp, port: f.k.PodPort,
+		node: f.bridge() && p >= BridgePorts-BridgeNodePorts,
+	}
+}
+
+// snatSource is a client whose packets are rewritten.
+type snatSource struct {
+	bridge bool // it talks to a VPC pod through the north-south bridge
+	ip     overlayAddr128
+}
+
+func (c snatSource) String() string {
+	if c.bridge {
+		return addr128ToIP(c.ip).String() + " to VPC pods"
+	}
+	return addr128ToIP(c.ip).String()
 }
 
 // snatDestination is an endpoint the rewritten packets go to. Each has the whole
 // port range to itself.
 type snatDestination struct {
+	net    uint32 // the pod's VPC for the north-south bridge, 0 for the masquerade
 	proto  uint8
 	remote overlayAddr128
 	port   uint16 // network order
+	node   bool   // the bridge's ports for the node's own connections
+}
+
+func (d snatDestination) limit() int {
+	switch {
+	case d.net == 0:
+		return MasqPorts
+	case d.node:
+		return BridgeNodePorts
+	}
+	return BridgePorts - BridgeNodePorts
 }
 
 func (d snatDestination) String() string {
+	s := "icmp " + addr128ToIP(d.remote).String()
 	to := net.JoinHostPort(addr128ToIP(d.remote).String(), fmt.Sprint(htons(d.port)))
 	switch d.proto {
 	case unix.IPPROTO_TCP:
-		return "tcp " + to
+		s = "tcp " + to
 	case unix.IPPROTO_UDP:
-		return "udp " + to
+		s = "udp " + to
 	}
-	return "icmp " + addr128ToIP(d.remote).String()
+	if d.net != 0 {
+		s += fmt.Sprintf(" in network %d", d.net)
+	}
+	if d.node {
+		s += " from the node"
+	}
+	return s
 }
 
 // snatShare is something that is running out: over and quiet are how many of the
@@ -218,11 +265,12 @@ func (s *snatShare) less() {
 type snatPass struct {
 	*SNATSweeper
 	now uint64
+	own map[overlayAddr128]bool
 	// How many flows each has. Plain numbers: with every flow to a destination of
 	// its own there are as many of these as flows.
 	destinations map[snatDestination]int32
-	sources      map[overlayAddr128]int32
-	table        int32
+	sources      map[snatSource]int32
+	tables       [2]int32 // the masquerade's and the bridge's
 	out          SNATSweep
 }
 
@@ -233,9 +281,13 @@ func (s *SNATSweeper) Sweep() (SNATSweep, error) {
 	if err != nil {
 		return SNATSweep{}, err
 	}
+	own, err := ownAddrs()
+	if err != nil {
+		return SNATSweep{}, err
+	}
 	p := &snatPass{
-		SNATSweeper: s, now: now,
-		destinations: map[snatDestination]int32{}, sources: map[overlayAddr128]int32{},
+		SNATSweeper: s, now: now, own: own,
+		destinations: map[snatDestination]int32{}, sources: map[snatSource]int32{},
 	}
 	made, over, err := s.use()
 	if err != nil {
@@ -250,11 +302,12 @@ func (s *SNATSweeper) Sweep() (SNATSweep, error) {
 	if err := p.settle(made, over); err != nil {
 		return p.out, err
 	}
-	p.out.Flows, p.out.Limit = int(p.table), MasqPorts
+	p.out.Masquerade, p.out.Bridge = int(p.tables[0]), int(p.tables[1])
+	p.out.Limit = MasqPorts
 	var busiest snatDestination
 	for d, n := range p.destinations {
-		if int(n) > p.out.Taken {
-			busiest, p.out.Taken = d, int(n)
+		if l := d.limit(); int(n)*p.out.Limit > p.out.Taken*l {
+			busiest, p.out.Taken, p.out.Limit = d, int(n), l
 		}
 	}
 	if p.out.Taken > 0 {
@@ -262,7 +315,7 @@ func (s *SNATSweeper) Sweep() (SNATSweep, error) {
 	}
 	for c, n := range p.sources {
 		if int(n) > p.out.SourceFlows {
-			p.out.Source, p.out.SourceFlows = addr128ToIP(c).String(), int(n)
+			p.out.Source, p.out.SourceFlows = c.String(), int(n)
 		}
 	}
 	return p.out, nil
@@ -294,18 +347,17 @@ func readMap[K, V any](m *ebpf.Map, fn func(*K, *V) bool) error {
 func (p *snatPass) each(fn func(f *snatFlow) bool) error {
 	var f snatFlow
 	more := true
-	if err := readMap(p.m.objs.SnatRev, func(k *overlayCtRevKey, v *overlaySnatRevVal) bool {
-		f.k, f.v = *k, *v
-		more = fn(&f)
-		return more
-	}); err != nil || !more {
-		return err
+	for _, m := range []*ebpf.Map{p.m.objs.SnatRev, p.m.objs.BridgeRev} {
+		if err := readMap(m, func(k *overlayCtRevKey, v *overlaySnatRevVal) bool {
+			f.k, f.v = *k, *v
+			more = fn(&f)
+			return more
+		}); err != nil || !more {
+			return err
+		}
 	}
 	f = snatFlow{legacy: true}
 	return readMap(p.m.objs.CtRev, func(k *overlayCtRevKey, v *overlayCtRevVal) bool {
-		if k.Net != 0 {
-			return true // the north-south bridge keeps its flows there
-		}
 		f.k, f.v.To = *k, *v
 		f.v.LastSeen, f.v.Flags = p.start, snatFlagReply|snatFlagStream
 		return fn(&f)
@@ -319,15 +371,22 @@ func (p *snatPass) idle(f *snatFlow) time.Duration {
 	return time.Duration(p.now - f.v.LastSeen)
 }
 
+// visible reports whether the flow passes through the kernel's stack, so that
+// conntrack would know it. The bridge also serves pods, whose packets eBPF may
+// hand over on its own.
+func (p *snatPass) visible(f *snatFlow) bool {
+	return p.conntrack && (!f.bridge() || p.own[f.v.To.ClientIp])
+}
+
 func (p *snatPass) timeout(f *snatFlow) time.Duration {
 	switch f.k.Proto {
 	case unix.IPPROTO_TCP:
 		switch {
 		case !f.established():
 			return snatTCPTransitory
-		case p.conntrack && f.legacy:
+		case p.visible(f) && f.legacy:
 			return snatLegacyGrace
-		case p.conntrack || f.legacy:
+		case p.visible(f) || f.legacy:
 			return snatTCPForgotten
 		}
 		return snatTCPEstablished
@@ -385,6 +444,13 @@ func (p *snatPass) expire() error {
 	return nil
 }
 
+func (f *snatFlow) table() int {
+	if f.bridge() {
+		return 1
+	}
+	return 0
+}
+
 // count adds n to all that a flow has a part of. An older agent's flow only takes
 // a port: it is in none of the tables that are counted.
 func (p *snatPass) count(f *snatFlow, n int32) {
@@ -393,8 +459,8 @@ func (p *snatPass) count(f *snatFlow, n int32) {
 		p.out.Legacy += int(n)
 		return
 	}
-	p.sources[f.v.To.ClientIp] += n
-	p.table += n
+	p.sources[f.source()] += n
+	p.tables[f.table()] += n
 }
 
 // makeRoom ends flows where ports, a table or a client's allowance run out: the
@@ -402,24 +468,32 @@ func (p *snatPass) count(f *snatFlow, n int32) {
 // in each group those of clients with a large part of the table before the rest.
 // Those the kernel tracks stay.
 func (p *snatPass) makeRoom() error {
-	destinations, sources := map[snatDestination]*snatShare{}, map[overlayAddr128]*snatShare{}
+	destinations, sources := map[snatDestination]*snatShare{}, map[snatSource]*snatShare{}
 	for d, n := range p.destinations {
-		if s := shareOf(n, MasqPorts); s != nil {
+		if s := shareOf(n, d.limit()); s != nil {
 			destinations[d] = s
 		}
 	}
 	for c, n := range p.sources {
-		if s := shareOf(n, SNATSourceFlows); s != nil {
+		if s := shareOf(n, SNATSourceFlows); s != nil && (!c.bridge || !p.own[c.ip]) {
 			sources[c] = s
 		}
 	}
-	table := shareOf(p.table, int(p.m.objs.SnatRev.MaxEntries()))
-	if len(destinations)+len(sources) == 0 && table == nil {
+	tables := [2]*snatShare{
+		shareOf(p.tables[0], int(p.m.objs.SnatRev.MaxEntries())),
+		shareOf(p.tables[1], int(p.m.objs.BridgeRev.MaxEntries())/8*7), // BRIDGE_POD_FLOWS
+	}
+	if len(destinations)+len(sources) == 0 && tables == [2]*snatShare{} {
 		return nil
 	}
+	// needed reports whether a flow has to go. One on the node's own ports is not
+	// ended for the sake of others.
 	needed := func(f *snatFlow) bool {
-		return destinations[f.destination()].pressed(f) ||
-			!f.legacy && (sources[f.v.To.ClientIp].pressed(f) || table.pressed(f))
+		d := f.destination()
+		if destinations[d].pressed(f) {
+			return true
+		}
+		return !f.legacy && !d.node && (sources[f.source()].pressed(f) || tables[f.table()].pressed(f))
 	}
 
 	type candidate struct {
@@ -447,7 +521,7 @@ func (p *snatPass) makeRoom() error {
 			least = snatUDP
 		}
 		if p.idle(f) > least {
-			c.big = p.sources[f.v.To.ClientIp] > SNATSourceFlows/8
+			c.big = p.sources[f.source()] > SNATSourceFlows/8
 			room = append(room, c)
 		}
 		return len(room) < snatRoomBatch
@@ -483,8 +557,8 @@ func (p *snatPass) makeRoom() error {
 		p.count(f, -1)
 		destinations[f.destination()].less()
 		if !f.legacy {
-			sources[f.v.To.ClientIp].less()
-			table.less()
+			sources[f.source()].less()
+			tables[f.table()].less()
 		}
 	}
 	return nil
@@ -505,8 +579,11 @@ func (p *snatPass) end(f *snatFlow, ask bool) (live bool, err error) {
 	}
 	o := &p.m.objs
 	rev, fwd := o.SnatRev, o.SnatFwd
-	if f.legacy {
+	switch {
+	case f.legacy:
 		rev, fwd = o.CtRev, o.CtFwd
+	case f.bridge():
+		rev, fwd = o.BridgeRev, o.BridgeFwd
 	}
 	touched := func() (bool, error) {
 		if f.legacy {
@@ -560,13 +637,14 @@ func (p *snatPass) end(f *snatFlow, ask bool) (live bool, err error) {
 
 // use reads the flow counts of snat_use: how many the datapath made for a client,
 // and how many of them are over by the agent's last word.
-func (s *SNATSweeper) use() (made, over map[overlayAddr128]uint32, err error) {
-	made, over = map[overlayAddr128]uint32{}, map[overlayAddr128]uint32{}
+func (s *SNATSweeper) use() (made, over map[snatSource]uint32, err error) {
+	made, over = map[snatSource]uint32{}, map[snatSource]uint32{}
 	err = readMap(s.m.objs.SnatUse, func(k *overlaySnatUseKey, n *uint32) bool {
+		c := snatSource{bridge: k.Bridge != 0, ip: k.Ip}
 		if k.Over != 0 {
-			over[k.Ip] = *n
+			over[c] = *n
 		} else {
-			made[k.Ip] = *n
+			made[c] = *n
 		}
 		return true
 	})
@@ -575,11 +653,19 @@ func (s *SNATSweeper) use() (made, over map[overlayAddr128]uint32, err error) {
 
 // settle writes down how many of the flows made by the start of the sweep are over
 // now. Those made while it ran may count twice until the next one.
-func (p *snatPass) settle(made, over map[overlayAddr128]uint32) error {
+func (p *snatPass) settle(made, over map[snatSource]uint32) error {
 	use := p.m.objs.SnatUse
 	for c, n := range made {
-		left := int(p.sources[c])
-		k := overlaySnatUseKey{Ip: c}
+		left := 0
+		if c.ip == (overlayAddr128{}) {
+			left = int(p.tables[1])
+		} else {
+			left = int(p.sources[c])
+		}
+		k := overlaySnatUseKey{Ip: c.ip}
+		if c.bridge {
+			k.Bridge = 1
+		}
 		kOver := k
 		kOver.Over = 1
 		if left == 0 {
@@ -612,7 +698,7 @@ func (s *SNATSweeper) track(f *snatFlow) (bool, error) {
 		return false, nil
 	}
 	v := &f.v.To
-	live, err := s.tracked(f.k.Proto, addr128ToIP(v.ClientIp), addr128ToIP(f.k.VpcIp), v.ClientPort, f.k.PodPort)
+	live, err := s.tracked(f.k.Proto, addr128ToIP(v.ClientIp), addr128ToIP(serverOf(&f.k, v)), v.ClientPort, f.k.PodPort)
 	if err != nil {
 		return false, fmt.Errorf("look a flow up in conntrack: %w", err)
 	}
@@ -620,9 +706,34 @@ func (s *SNATSweeper) track(f *snatFlow) (bool, error) {
 	return live, nil
 }
 
+// ownAddrs is the node's own addresses.
+func ownAddrs() (map[overlayAddr128]bool, error) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, fmt.Errorf("list the node's addresses: %w", err)
+	}
+	own := map[overlayAddr128]bool{}
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok {
+			if ip, err := addr128(n.IP); err == nil {
+				own[ip] = true
+			}
+		}
+	}
+	return own, nil
+}
+
+// serverOf is the address the client itself talks to.
+func serverOf(k *overlayCtRevKey, v *overlayCtRevVal) overlayAddr128 {
+	if k.Net == 0 {
+		return k.VpcIp // the masquerade: the roles are inverted
+	}
+	return v.FabricIp
+}
+
 func fwdKeyOf(k *overlayCtRevKey, v *overlayCtRevVal) overlayCtFwdKey {
 	return overlayCtFwdKey{
-		Proto: k.Proto, Net: k.Net, ClientIp: v.ClientIp, FabricIp: k.VpcIp,
+		Proto: k.Proto, Net: k.Net, ClientIp: v.ClientIp, FabricIp: serverOf(k, v),
 		ClientPort: v.ClientPort, PodPort: k.PodPort,
 	}
 }

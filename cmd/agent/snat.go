@@ -136,7 +136,7 @@ func writeSNATMetrics(b *strings.Builder, node string) {
 	for _, t := range []struct {
 		name  string
 		flows int
-	}{{"masquerade", s.sweep.Flows}, {"legacy", s.sweep.Legacy}} {
+	}{{"masquerade", s.sweep.Masquerade}, {"bridge", s.sweep.Bridge}, {"legacy", s.sweep.Legacy}} {
 		fmt.Fprintf(b, "cozyplane_snat_flows{node=%q,table=%q} %d\n", node, t.name, t.flows)
 	}
 	fmt.Fprintf(b, "# HELP cozyplane_snat_busiest_destination_ratio Share of its source ports taken by the destination closest to running out (this node).\n# TYPE cozyplane_snat_busiest_destination_ratio gauge\n")

@@ -363,10 +363,10 @@ type overlaySnatScratchVal struct {
 }
 
 type overlaySnatUseKey struct {
-	_    structs.HostLayout
-	Ip   overlayAddr128
-	Pad  uint32
-	Over uint32
+	_      structs.HostLayout
+	Ip     overlayAddr128
+	Bridge uint32
+	Over   uint32
 }
 
 type overlaySvcFwdKey struct {
@@ -452,6 +452,8 @@ type overlayVpcNat struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	overlayMapBridgeFwd             = "bridge_fwd"
+	overlayMapBridgeRev             = "bridge_rev"
 	overlayMapBridges               = "bridges"
 	overlayMapCtFwd                 = "ct_fwd"
 	overlayMapCtRev                 = "ct_rev"
@@ -606,6 +608,8 @@ type overlayProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type overlayMapSpecs struct {
+	BridgeFwd      *ebpf.MapSpec `ebpf:"bridge_fwd"`
+	BridgeRev      *ebpf.MapSpec `ebpf:"bridge_rev"`
 	Bridges        *ebpf.MapSpec `ebpf:"bridges"`
 	CtFwd          *ebpf.MapSpec `ebpf:"ct_fwd"`
 	CtRev          *ebpf.MapSpec `ebpf:"ct_rev"`
@@ -708,6 +712,8 @@ func (o *overlayObjects) Close() error {
 //
 // It can be passed to loadOverlayObjects or ebpf.CollectionSpec.LoadAndAssign.
 type overlayMaps struct {
+	BridgeFwd      *ebpf.Map `ebpf:"bridge_fwd"`
+	BridgeRev      *ebpf.Map `ebpf:"bridge_rev"`
 	Bridges        *ebpf.Map `ebpf:"bridges"`
 	CtFwd          *ebpf.Map `ebpf:"ct_fwd"`
 	CtRev          *ebpf.Map `ebpf:"ct_rev"`
@@ -786,6 +792,8 @@ type overlayMaps struct {
 
 func (m *overlayMaps) Close() error {
 	return _OverlayClose(
+		m.BridgeFwd,
+		m.BridgeRev,
 		m.Bridges,
 		m.CtFwd,
 		m.CtRev,
