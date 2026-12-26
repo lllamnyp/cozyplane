@@ -1078,6 +1078,11 @@ func (in *RouteTarget) DeepCopyInto(out *RouteTarget) {
 		*out = new(RouteBlackholeTarget)
 		**out = **in
 	}
+	if in.PortClaim != nil {
+		in, out := &in.PortClaim, &out.PortClaim
+		*out = new(LocalPortClaimRef)
+		**out = **in
+	}
 	return
 }
 
