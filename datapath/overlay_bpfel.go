@@ -344,6 +344,31 @@ type overlaySgRuleKey struct {
 	Pad      uint8
 }
 
+type overlaySnatRevVal struct {
+	_        structs.HostLayout
+	To       overlayCtRevVal
+	Flags    uint32
+	LastSeen uint64
+}
+
+type overlaySnatScratchVal struct {
+	_      structs.HostLayout
+	Rk     overlayCtRevKey
+	_      [4]byte
+	Nv     overlaySnatRevVal
+	Uk     overlaySnatUseKey
+	Failed uint64
+	Port   uint16
+	_      [6]byte
+}
+
+type overlaySnatUseKey struct {
+	_    structs.HostLayout
+	Ip   overlayAddr128
+	Pad  uint32
+	Over uint32
+}
+
 type overlaySvcFwdKey struct {
 	_      structs.HostLayout
 	Net    uint32
@@ -488,6 +513,11 @@ const (
 	overlayMapSgEgressCidr          = "sg_egress_cidr"
 	overlayMapSgMembers             = "sg_members"
 	overlayMapSgRules               = "sg_rules"
+	overlayMapSnatFwd               = "snat_fwd"
+	overlayMapSnatRev               = "snat_rev"
+	overlayMapSnatScratch           = "snat_scratch"
+	overlayMapSnatStats             = "snat_stats"
+	overlayMapSnatUse               = "snat_use"
 	overlayMapSvcFwd                = "svc_fwd"
 	overlayMapSvcRev                = "svc_rev"
 	overlayMapSvcVips               = "svc_vips"
@@ -505,6 +535,7 @@ const (
 	overlayProgCozyplaneHfIngress   = "cozyplane_hf_ingress"
 	overlayProgCozyplaneLbDsr       = "cozyplane_lb_dsr"
 	overlayProgCozyplaneLbIngress   = "cozyplane_lb_ingress"
+	overlayProgCozyplaneMasquerade  = "cozyplane_masquerade"
 	overlayProgCozyplaneNatReverse  = "cozyplane_nat_reverse"
 	overlayProgCozyplaneToOverlay   = "cozyplane_to_overlay"
 	overlayProgCozyplaneToPod       = "cozyplane_to_pod"
@@ -563,6 +594,7 @@ type overlayProgramSpecs struct {
 	CozyplaneHfIngress   *ebpf.ProgramSpec `ebpf:"cozyplane_hf_ingress"`
 	CozyplaneLbDsr       *ebpf.ProgramSpec `ebpf:"cozyplane_lb_dsr"`
 	CozyplaneLbIngress   *ebpf.ProgramSpec `ebpf:"cozyplane_lb_ingress"`
+	CozyplaneMasquerade  *ebpf.ProgramSpec `ebpf:"cozyplane_masquerade"`
 	CozyplaneNatReverse  *ebpf.ProgramSpec `ebpf:"cozyplane_nat_reverse"`
 	CozyplaneToOverlay   *ebpf.ProgramSpec `ebpf:"cozyplane_to_overlay"`
 	CozyplaneToPod       *ebpf.ProgramSpec `ebpf:"cozyplane_to_pod"`
@@ -635,6 +667,11 @@ type overlayMapSpecs struct {
 	SgEgressCidr   *ebpf.MapSpec `ebpf:"sg_egress_cidr"`
 	SgMembers      *ebpf.MapSpec `ebpf:"sg_members"`
 	SgRules        *ebpf.MapSpec `ebpf:"sg_rules"`
+	SnatFwd        *ebpf.MapSpec `ebpf:"snat_fwd"`
+	SnatRev        *ebpf.MapSpec `ebpf:"snat_rev"`
+	SnatScratch    *ebpf.MapSpec `ebpf:"snat_scratch"`
+	SnatStats      *ebpf.MapSpec `ebpf:"snat_stats"`
+	SnatUse        *ebpf.MapSpec `ebpf:"snat_use"`
 	SvcFwd         *ebpf.MapSpec `ebpf:"svc_fwd"`
 	SvcRev         *ebpf.MapSpec `ebpf:"svc_rev"`
 	SvcVips        *ebpf.MapSpec `ebpf:"svc_vips"`
@@ -732,6 +769,11 @@ type overlayMaps struct {
 	SgEgressCidr   *ebpf.Map `ebpf:"sg_egress_cidr"`
 	SgMembers      *ebpf.Map `ebpf:"sg_members"`
 	SgRules        *ebpf.Map `ebpf:"sg_rules"`
+	SnatFwd        *ebpf.Map `ebpf:"snat_fwd"`
+	SnatRev        *ebpf.Map `ebpf:"snat_rev"`
+	SnatScratch    *ebpf.Map `ebpf:"snat_scratch"`
+	SnatStats      *ebpf.Map `ebpf:"snat_stats"`
+	SnatUse        *ebpf.Map `ebpf:"snat_use"`
 	SvcFwd         *ebpf.Map `ebpf:"svc_fwd"`
 	SvcRev         *ebpf.Map `ebpf:"svc_rev"`
 	SvcVips        *ebpf.Map `ebpf:"svc_vips"`
@@ -805,6 +847,11 @@ func (m *overlayMaps) Close() error {
 		m.SgEgressCidr,
 		m.SgMembers,
 		m.SgRules,
+		m.SnatFwd,
+		m.SnatRev,
+		m.SnatScratch,
+		m.SnatStats,
+		m.SnatUse,
 		m.SvcFwd,
 		m.SvcRev,
 		m.SvcVips,
@@ -835,6 +882,7 @@ type overlayPrograms struct {
 	CozyplaneHfIngress   *ebpf.Program `ebpf:"cozyplane_hf_ingress"`
 	CozyplaneLbDsr       *ebpf.Program `ebpf:"cozyplane_lb_dsr"`
 	CozyplaneLbIngress   *ebpf.Program `ebpf:"cozyplane_lb_ingress"`
+	CozyplaneMasquerade  *ebpf.Program `ebpf:"cozyplane_masquerade"`
 	CozyplaneNatReverse  *ebpf.Program `ebpf:"cozyplane_nat_reverse"`
 	CozyplaneToOverlay   *ebpf.Program `ebpf:"cozyplane_to_overlay"`
 	CozyplaneToPod       *ebpf.Program `ebpf:"cozyplane_to_pod"`
@@ -853,6 +901,7 @@ func (p *overlayPrograms) Close() error {
 		p.CozyplaneHfIngress,
 		p.CozyplaneLbDsr,
 		p.CozyplaneLbIngress,
+		p.CozyplaneMasquerade,
 		p.CozyplaneNatReverse,
 		p.CozyplaneToOverlay,
 		p.CozyplaneToPod,

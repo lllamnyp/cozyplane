@@ -410,8 +410,8 @@ peer-to-peer NAT traversal (STUN-style hole punching) fails through it.
 
 ### 4.2 Connection state
 
-Two maps hold NAT connection state. `ct_fwd`/`ct_rev` remain for the cluster-egress
-masquerade and the fabric bridge.
+Two maps hold NAT connection state. The cluster-egress masquerade and the
+fabric bridge have maps of their own (internals.md, "Source ports").
 
 | map | type | key | value |
 |-----|------|-----|-------|

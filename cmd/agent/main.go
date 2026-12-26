@@ -352,6 +352,10 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 		log.Info("bpf cluster-egress masquerade enabled", "sources", clusterCIDR, "masqIP", masqIP.String(), "nodeIP", state.NodeIP, "nodeIPv6", nodeV6)
 	}
 
+	if err := runSNATSweeper(ctx, log, mgr); err != nil {
+		return fmt.Errorf("start the port sweeper: %w", err)
+	}
+
 	// VPC DNS steering (docs/services-in-vpc.md): publish the cluster DNS
 	// address(es) and the node-local resolver port; dns_steer in from_pod
 	// re-addresses VPC pods' queries to the responder. Zero config disables.
@@ -1864,6 +1868,9 @@ func serveMetrics(ctx context.Context, mgr *datapath.Manager, vpcs sdnv1alpha1in
 
 		// VPC egress: NAT gateways and route tables (docs/vpc-egress.md §8).
 		writeEgressMetrics(&b, nodeName)
+
+		// Ports the datapath rewrites sources to.
+		writeSNATMetrics(&b, nodeName)
 
 		// Security-group policy drops (#7), same per-VPC labeling.
 		if drops, err := mgr.SGDrops(); err == nil {

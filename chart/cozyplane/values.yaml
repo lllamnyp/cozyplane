@@ -85,9 +85,10 @@ agent:
       # to ~100MB+ before the Go heap. Request enough that the scheduler knows.
       memory: 192Mi
     limits:
-      # Sized for the same preallocated map footprint as the request above, with
-      # headroom for new maps — not for the Go heap.
-      memory: 512Mi
+      # Sized for the maps, not for the Go heap: the preallocated ones above and
+      # the snat_* ones, which grow with the flows. With those full
+      # the agent peaks at about 600Mi (TestSweepFullTables).
+      memory: 1Gi
 
 controller:
   replicas: 1
