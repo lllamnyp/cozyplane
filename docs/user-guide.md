@@ -442,7 +442,7 @@ metadata: {name: default, namespace: team-a}
 spec:
   routeTableRef: {name: main}
   destination: 0.0.0.0/0
-  target: {natGateway: {name: egress}}          # or {internet: {}} or {blackhole: {}}
+  target: {natGateway: {name: egress}}          # or {internet: {}}, {blackhole: {}}, {portClaim: {name: router}}
 ```
 
 - A pod picks a table with the annotation `sdn.cozystack.io/route-table: <name>`;
@@ -453,6 +453,11 @@ spec:
 - Longest prefix wins, over the VPC's own CIDR, its peers' CIDRs and the Routes:
   `192.0.2.0/24 → natGateway partner` in a table whose default is `internet` sends a
   FloatingIP workload to the partner as the `partner` NAT gateway's address.
+- `portClaim: {name: router}` sends the traffic to a VM of the VPC that routes, a VPN
+  gateway for example, and lets that VM forward the replies into the VPC. The VM
+  binds the claim with the `sdn.cozystack.io/port-claim` annotation. Pods in a
+  SecurityGroup need `cidr` rules for the remote range, as for any traffic across the
+  VPC's boundary ([vpc-egress.md](vpc-egress.md) §3.4).
 - Only the VPC's own namespace can create NAT gateways, tables and routes; a
   namespace that attaches pods through a `VPCBinding` can choose among the tables.
 

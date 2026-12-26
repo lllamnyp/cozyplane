@@ -152,8 +152,14 @@ func validateSpec(s *sdn.RouteSpec, p *field.Path) field.ErrorList {
 	if t.Blackhole != nil {
 		n++
 	}
+	if t.PortClaim != nil {
+		n++
+		if t.PortClaim.Name == "" {
+			errs = append(errs, field.Required(p.Child("target", "portClaim", "name"), "the PortClaim name is required"))
+		}
+	}
 	if n != 1 {
-		errs = append(errs, field.Invalid(p.Child("target"), n, "exactly one of natGateway, internet or blackhole must be set"))
+		errs = append(errs, field.Invalid(p.Child("target"), n, "exactly one of natGateway, internet, blackhole or portClaim must be set"))
 	}
 	return errs
 }

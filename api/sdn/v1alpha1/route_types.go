@@ -130,6 +130,12 @@ type RouteTarget struct {
 	// Blackhole drops the traffic.
 	// +optional
 	Blackhole *RouteBlackholeTarget `json:"blackhole,omitempty"`
+	// PortClaim hands the traffic, addresses unchanged, to the Port of the named
+	// PortClaim: a VM of the same VPC that routes, such as a VPN gateway or a
+	// firewall. That Port may in turn send packets into the VPC whose source lies
+	// in the route's destination; no other Port may (docs/vpc-egress.md §3.4).
+	// +optional
+	PortClaim *LocalPortClaimRef `json:"portClaim,omitempty"`
 }
 
 // RouteSpec declares one route: a destination and a target.

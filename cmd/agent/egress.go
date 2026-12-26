@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -91,10 +92,11 @@ func canonicalCIDR(c string) string {
 // each table gets its VPC's local CIDR, the peer CIDRs, and its Routes. At equal
 // prefix, local wins over a Route, and a Route over a peer route. A Route the
 // controller has not resolved yet is programmed as unresolved, so its traffic
-// never falls to a shorter route; a Conflict loser is not programmed.
+// never falls to a shorter route; a Conflict loser is not programmed. A Route to
+// a PortClaim stays unresolved until one of ports is the claim's.
 func planRoutes(tables []*sdnv1alpha1.RouteTable, routes []*sdnv1alpha1.Route,
 	vpcs map[vpcKey]*sdnv1alpha1.VPC, peerCIDRs map[uint32][]string,
-	natgwID map[vpcKey]uint32) []datapath.Route {
+	natgwID map[vpcKey]uint32, ports []*sdnv1alpha1.Port) []datapath.Route {
 	byTable := map[vpcKey][]*sdnv1alpha1.Route{}
 	for _, r := range routes {
 		k := vpcKey{r.Namespace, r.Spec.RouteTableRef.Name}
@@ -129,6 +131,10 @@ func planRoutes(tables []*sdnv1alpha1.RouteTable, routes []*sdnv1alpha1.Route,
 					e.Kind = datapath.RouteInternet
 				case tg.Blackhole != nil:
 					e.Kind = datapath.RouteBlackhole
+				case tg.PortClaim != nil:
+					if ip := claimPortIP(ports, r.Namespace, tg.PortClaim.Name, t.Spec.VPCRef.Name, cc); ip != "" {
+						e.Kind, e.Port = datapath.RoutePort, ip
+					}
 				}
 			}
 			entries[cc] = e
@@ -149,6 +155,101 @@ func planRoutes(tables []*sdnv1alpha1.RouteTable, routes []*sdnv1alpha1.Route,
 		}
 	}
 	return out
+}
+
+// claimPortIP returns the VPC address, of the family of CIDR dst, of the Port that
+// belongs to a PortClaim; "" when the claim has none in the VPC, which lives in the
+// claim's own namespace.
+func claimPortIP(ports []*sdnv1alpha1.Port, ns, claim, vpc, dst string) string {
+	p, err := netip.ParsePrefix(dst)
+	if err != nil {
+		return ""
+	}
+	for _, port := range ports {
+		if port.Labels[sdnv1alpha1.LabelClaimNamespace] != ns || port.Labels[sdnv1alpha1.LabelClaimName] != claim ||
+			port.Spec.VPCRef != (sdnv1alpha1.VPCRef{Namespace: ns, Name: vpc}) || !port.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if ip, err := netip.ParseAddr(port.Spec.IP); err == nil && ip.Is4() == p.Addr().Is4() {
+			return port.Spec.IP
+		}
+	}
+	return ""
+}
+
+// tablesFor returns the VPCs whose routes this node programs: those it hosts a Port
+// of, and for migrateFwdGrace those it no longer does. A node that lost a router to
+// a live migration needs its routes to pass on what other nodes still send here
+// (migrate_fwd). The grace period starts on the first call that finds the Ports
+// gone: the last one that saw them may be a whole sweep ago. leftAt is the caller's
+// memory between calls, zero for a VPC that is still hosted.
+func tablesFor(hosted map[vpcKey]bool, leftAt map[vpcKey]time.Time, now time.Time) map[vpcKey]bool {
+	for k := range hosted {
+		leftAt[k] = time.Time{}
+	}
+	out := map[vpcKey]bool{}
+	for k, at := range leftAt {
+		if !hosted[k] && at.IsZero() {
+			at = now
+			leftAt[k] = at
+		}
+		if !hosted[k] && now.Sub(at) > migrateFwdGrace {
+			delete(leftAt, k)
+			continue
+		}
+		out[k] = true
+	}
+	return out
+}
+
+// planForwardSources derives fwd_src from the compiled routes (docs/vpc-egress.md
+// §3.4): a Port may forward from a prefix when some route of its VPC, in any of
+// the VPC's tables, sends a destination covering the prefix to that Port. netOf
+// maps a table id to its VPC's net. The datapath reads the longest prefix only, so
+// each one lists the Ports of the shorter ones too. A prefix with more Ports than
+// fit keeps the lowest addresses and is reported.
+func planForwardSources(routes []datapath.Route, netOf map[uint32]uint32) (want map[datapath.ForwardSource][]string, over []datapath.ForwardSource) {
+	type target struct {
+		dst  netip.Prefix
+		port netip.Addr
+	}
+	byNet := map[uint32][]target{}
+	for _, r := range routes {
+		if r.Kind != datapath.RoutePort {
+			continue
+		}
+		dst, err1 := netip.ParsePrefix(r.CIDR)
+		port, err2 := netip.ParseAddr(r.Port)
+		if net := netOf[r.Table]; net != 0 && err1 == nil && err2 == nil {
+			byNet[net] = append(byNet[net], target{dst, port})
+		}
+	}
+	want = map[datapath.ForwardSource][]string{}
+	for net, targets := range byNet {
+		for _, t := range targets {
+			src := datapath.ForwardSource{Net: net, CIDR: t.dst.String()}
+			if _, done := want[src]; done {
+				continue
+			}
+			var ips []netip.Addr
+			for _, o := range targets {
+				if o.dst.Bits() <= t.dst.Bits() && o.dst.Contains(t.dst.Addr()) && !slices.Contains(ips, o.port) {
+					ips = append(ips, o.port)
+				}
+			}
+			slices.SortFunc(ips, netip.Addr.Compare)
+			if len(ips) > datapath.ForwardPorts {
+				ips = ips[:datapath.ForwardPorts]
+				over = append(over, src)
+			}
+			list := make([]string, len(ips))
+			for i, ip := range ips {
+				list[i] = ip.String()
+			}
+			want[src] = list
+		}
+	}
+	return want, over
 }
 
 // portTableOf returns the route table id of a Port: the table its pod named,
@@ -403,6 +504,8 @@ type egressWatcher struct {
 	more        map[uint32]bool
 	idleSince   map[types.UID]time.Time
 	active      map[uint32]int
+	// leftAt is tablesFor's memory between calls. Only resync uses it.
+	leftAt map[vpcKey]time.Time
 }
 
 // watchEgress starts the VPC egress watcher (docs/vpc-egress.md §6).
@@ -417,6 +520,7 @@ func watchEgress(ctx context.Context, sdn sdninformers.SharedInformerFactory, lo
 		pressure:    map[uint32]uint64{},
 		more:        map[uint32]bool{},
 		idleSince:   map[types.UID]time.Time{},
+		leftAt:      map[vpcKey]time.Time{},
 		pending:     map[types.UID]time.Time{},
 		pendingName: map[types.UID]string{},
 		blockIdle:   map[datapath.NATBlock]time.Time{},
@@ -536,14 +640,29 @@ func (w *egressWatcher) resync(ctx context.Context) {
 			portTables[datapath.PortTable{Net: uint32(vpc.Status.VNI), IP: p.Spec.IP}] = t
 		}
 	}
+	routed := tablesFor(hosted, w.leftAt, time.Now())
 	var hostedTables []*sdnv1alpha1.RouteTable
 	for _, t := range tables {
-		if hosted[vpcKey{t.Namespace, t.Spec.VPCRef.Name}] {
+		if routed[vpcKey{t.Namespace, t.Spec.VPCRef.Name}] {
 			hostedTables = append(hostedTables, t)
 		}
 	}
-	if err := w.mgr.SyncRoutes(planRoutes(hostedTables, routes, vpcs, peerCIDRs, natgwID)); err != nil {
+	planned := planRoutes(hostedTables, routes, vpcs, peerCIDRs, natgwID, ports)
+	if err := w.mgr.SyncRoutes(planned); err != nil {
 		w.log.Error("sync vpc_routes", "err", err)
+	}
+	netOf := map[uint32]uint32{}
+	for _, t := range hostedTables {
+		if vpc := vpcs[vpcKey{t.Namespace, t.Spec.VPCRef.Name}]; vpc != nil && t.Status.ID > 0 {
+			netOf[uint32(t.Status.ID)] = uint32(vpc.Status.VNI)
+		}
+	}
+	sources, over := planForwardSources(planned, netOf)
+	for _, s := range over {
+		w.log.Warn("too many Ports forward from one prefix; the rest are refused", "vni", s.Net, "cidr", s.CIDR, "max", datapath.ForwardPorts)
+	}
+	if err := w.mgr.SyncForwardSources(sources); err != nil {
+		w.log.Error("sync fwd_src", "err", err)
 	}
 	if err := w.mgr.SyncPortTables(portTables); err != nil {
 		w.log.Error("sync port_rt", "err", err)
