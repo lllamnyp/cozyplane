@@ -2271,8 +2271,14 @@ static __always_inline int deliver_resolved(struct __sk_buff *skb, struct endpoi
 	return bpf_redirect_neigh(ep->ifindex, &nh, sizeof(nh), 0);
 }
 
-// arp_gateway answers a pod's ARP request for 169.254.1.1 with GATEWAY_MAC.
-static __always_inline int arp_gateway(struct __sk_buff *skb)
+// arp_answer answers two ARP requests, and leaves the rest alone:
+//   - a pod asking for its gateway, 169.254.1.1, with GATEWAY_MAC;
+//   - at the uplink's egress, this node asking for an external address the platform
+//     serves, with the uplink's own MAC (docs/floating-ha.md §4.5). Nobody else
+//     answers the node that attracts it. The kernel keeps the answer as an
+//     ordinary neighbour that expires, so none outlives this program. Other hosts
+//     are never answered, and an announcer's gratuitous request goes out.
+static __always_inline int arp_answer(struct __sk_buff *skb)
 {
 	void *data = (void *)(long)skb->data;
 	void *data_end = (void *)(long)skb->data_end;
@@ -2284,17 +2290,33 @@ static __always_inline int arp_gateway(struct __sk_buff *skb)
 	    a->htype != bpf_htons(1) || a->ptype != bpf_htons(ETH_P_IP) ||
 	    a->hlen != 6 || a->plen != 4)
 		return TC_ACT_OK;
-	if (a->tip != bpf_htonl(LINK_LOCAL_GW) || a->sip == 0)
+	__be32 sip = a->sip, tip = a->tip;
+	if (!sip || sip == tip)
+		return TC_ACT_OK; // a duplicate-address probe, or gratuitous
+	// The frame's source is GATEWAY_MAC in both answers: with equal MACs
+	// uplink_hairpin, run from the host firewall at ingress, would drop it.
+	__u8 gw[6] = GATEWAY_MAC, mac[6] = GATEWAY_MAC;
+	__u64 flags = 0;
+	if (skb->ifindex == cfg(CFG_UPLINK_IFINDEX)) {
+		if (skb->ingress_ifindex)
+			return TC_ACT_OK; // another host's request, bridged through
+		struct addr128 d;
+		v4_to_128(&d, tip);
+		if (!float_of(d) && !bpf_map_lookup_elem(&nat_addrs, &d))
+			return TC_ACT_OK;
+		__builtin_memcpy(mac, a->sha, 6);
+		flags = BPF_F_INGRESS;
+	} else if (tip != bpf_htonl(LINK_LOCAL_GW)) {
 		return TC_ACT_OK;
-	__u8 gw[6] = GATEWAY_MAC;
+	}
 	__builtin_memcpy(eth->h_dest, a->sha, 6);
 	__builtin_memcpy(eth->h_source, gw, 6);
 	__builtin_memcpy(a->tha, a->sha, 6);
-	__builtin_memcpy(a->sha, gw, 6);
+	__builtin_memcpy(a->sha, mac, 6);
 	a->op = bpf_htons(ARPOP_REPLY);
-	a->tip = a->sip;
-	a->sip = bpf_htonl(LINK_LOCAL_GW);
-	return bpf_redirect(skb->ifindex, 0);
+	a->tip = sip;
+	a->sip = tip;
+	return bpf_redirect(skb->ifindex, flags);
 }
 
 // encap sets the Geneve tunnel key and redirects to the Geneve device. tunnel_id
@@ -4417,6 +4439,35 @@ miss:
 	return TC_ACT_OK;
 }
 
+// uplink_hairpin turns a frame this node addressed to itself back into the
+// uplink's ingress, where from_uplink delivers it like one from the wire
+// (docs/floating-ha.md §4.5). The wire would lose it: no switch returns a frame
+// to its sender. Two kinds reach the uplink's egress, both with equal MACs:
+//   - to an external address the platform serves, resolved by arp_answer;
+//   - to the node's own address, from bpf_redirect_neigh: the FIB answers with
+//     the loopback, whose MACs are zero. A floating pod answering a client on its
+//     own node sends these.
+// GATEWAY_MAC as the destination tells from_uplink the frame is the node's own,
+// whatever the uplink's MAC is now. Runs last, after the host firewall. TC_ACT_OK
+// when the frame is for somebody else, or this is not the uplink's egress.
+static __always_inline int uplink_hairpin(struct __sk_buff *skb)
+{
+	if (skb->ifindex != cfg(CFG_UPLINK_IFINDEX))
+		return TC_ACT_OK;
+	void *data = (void *)(long)skb->data, *end = (void *)(long)skb->data_end;
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > end || __builtin_memcmp(eth->h_dest, eth->h_source, sizeof(eth->h_dest)))
+		return TC_ACT_OK;
+	// It came in by the uplink already: from_uplink found no live target and
+	// the kernel is forwarding it back. Once more would loop until the TTL ends.
+	if (skb->ingress_ifindex == skb->ifindex)
+		return TC_ACT_SHOT;
+	__u8 gw[6] = GATEWAY_MAC;
+	if (bpf_skb_store_bytes(skb, 0, gw, sizeof(gw), 0) < 0)
+		return TC_ACT_SHOT;
+	return bpf_redirect(skb->ifindex, BPF_F_INGRESS);
+}
+
 // cozyplane_hf_ingress: the host firewall (docs/host-firewall.md), lb_prog
 // slot 2 — tail-called (only under CFG_HF_ENABLED) from every fall-through
 // that hands a packet to this node's host stack: from_uplink / lb_ingress
@@ -4426,8 +4477,7 @@ miss:
 // traffic, which only feeds the UDP reply-pin). A tail call means a fresh
 // 512-byte stack and its own verifier budget — the policy from_pod's
 // 496-byte frame could never host inline.
-SEC("tc")
-int cozyplane_hf_ingress(struct __sk_buff *skb)
+static __always_inline int hf_verdict(struct __sk_buff *skb)
 {
 	struct pkt p;
 	if (parse_ip(skb, &p) < 0)
@@ -4530,6 +4580,13 @@ int cozyplane_hf_ingress(struct __sk_buff *skb)
 		bpf_map_update_elem(&hf_ct, &ck, &one, BPF_ANY);
 	}
 	return TC_ACT_OK;
+}
+
+SEC("tc")
+int cozyplane_hf_ingress(struct __sk_buff *skb)
+{
+	int r = hf_verdict(skb);
+	return r == TC_ACT_OK ? uplink_hairpin(skb) : r;
 }
 
 // cozyplane_hf_egress: the host firewall's egress half for node -> REMOTE POD
@@ -5580,7 +5637,7 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 
 	struct pkt p;
 	if (parse_ip(skb, &p) < 0)
-		return arp_gateway(skb);
+		return arp_answer(skb);
 
 	__u32 ifindex = skb->ifindex;
 	__u32 srcnet = 0, is_gw = 0;
@@ -5597,7 +5654,7 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 	if (ifindex == cfg(CFG_UPLINK_IFINDEX)) {
 		int m = p.is_v6 ? masq_snat6(skb, &p) : masq_snat(skb, &p);
 		if (m != MASQ_MISS)
-			return m;
+			return uplink_hairpin(skb);
 	}
 
 	// A v6 VPC pod's reply to fe80::1 is the return half of the v6 fabric bridge:
@@ -5946,7 +6003,7 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 	// pins its reply inside hf_ingress. A tail call costs from_pod no stack.
 	if (HF_ARMED())
 		bpf_tail_call(skb, &lb_prog, 2);
-	return TC_ACT_OK;
+	return uplink_hairpin(skb);
 }
 
 // cozyplane_to_pod: destination-side hook (pod ingress). Every delivery path
@@ -6360,8 +6417,15 @@ int cozyplane_from_uplink(struct __sk_buff *skb)
 	// A frame addressed to another host's MAC is not ours. An L2 fabric that
 	// floods (an OCI VLAN does) hands every node the frames for an address
 	// another node attracts; handling them would deliver one copy per node.
-	if (skb->pkt_type == PACKET_OTHERHOST)
-		return TC_ACT_OK;
+	// GATEWAY_MAC marks the node's own frame, turned back by uplink_hairpin.
+	if (skb->pkt_type == PACKET_OTHERHOST) {
+		void *data = (void *)(long)skb->data, *end = (void *)(long)skb->data_end;
+		struct ethhdr *eth = data;
+		__u8 gw[6] = GATEWAY_MAC;
+		if ((void *)(eth + 1) > end || __builtin_memcmp(eth->h_dest, gw, sizeof(gw)))
+			return TC_ACT_OK;
+		bpf_skb_change_type(skb, PACKET_HOST);
+	}
 
 	struct iphdr *ip;
 	if (parse_ipv4(skb, &ip) < 0) {
