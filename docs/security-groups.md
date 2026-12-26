@@ -474,7 +474,7 @@ North-south to a VPC pod arrives at `to_pod` as traffic to a **fabric IP**
 (`bridge_forward`, the `/32`/redirect path) or a **floating IP**
 (`floating_forward`) — both currently return *before* the SG check, which is why
 north-south is open today. Enforcement moves *into* those functions (v4 and v6),
-right after the client address is known and **before** the `ct_fwd` gateway-port
+right after the client address is known and **before** the `bridge_fwd` gateway-port
 allocation (so a denied packet leaks no connection state):
 
 1. For the bridge path: gate only if `skb->mark & NS_MARK` (pod-originated);

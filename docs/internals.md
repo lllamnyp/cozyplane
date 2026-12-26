@@ -88,8 +88,8 @@ maps and one program.
 | `peers` | hash | {src net id, dst net id} → 1 | agent (VPCPeerings) |
 | `gateways` | hash | net id → {gateway .1 IP, node IP (0=local)} | agent (gateway Ports) |
 | `bridges` | hash | fabric IP → {net id, VPC IP} | plugin (per VPC pod) |
-| `ct_fwd` / `ct_rev` | LRU hash | the bridge's L4 NAT connection table | datapath (in-band) |
-| `snat_fwd` / `snat_rev` | hash | flows holding a source port of this node ([Source ports](#source-ports)) | datapath takes, agent frees |
+| `ct_fwd` / `ct_rev` | LRU hash | flows an older agent recorded; drained into the maps below, never added to | agent, datapath delete |
+| `snat_fwd` / `snat_rev`, `bridge_fwd` / `bridge_rev` | hash | flows of the masquerade and of the north-south bridge that hold a source port of this node ([Source ports](#source-ports)) | datapath takes, agent frees |
 | `snat_use` | hash | client address → flows made, flows over | datapath counts, agent settles |
 | `svc_vips` | hash | {net, VIP, proto, port} → backend set + flags | agent (ServiceVIPs) |
 | `vpc_counters` | PERCPU hash | net id → {tx,rx bytes/packets} | datapath (in-band) |
@@ -139,7 +139,7 @@ mutually-peered tenant can't wear another peer's *net*. (docs/security-groups.md
 has the trust model and its intra-VPC RPF caveat.)
 
 **North-south** (`from.cidr`): grouping closes a pod's north-south too — the
-`bridge_forward`/`floating_forward` DNAT points enforce SG before the `ct_fwd`
+`bridge_forward`/`floating_forward` DNAT points enforce SG before the `bridge_fwd`
 alloc, `from: {cidr: 0.0.0.0/0}` reopening it through `sg_cidr`. A cidr rule
 matches pods of the VPC by their VPC address too.
 Kubelet stays exempt by *path*: pod-originated north-south is eBPF-redirected
@@ -363,8 +363,8 @@ default overlay), while its interface carries the **VPC** (tenant) IP. The fabri
 IP is a node-side handle, never configured inside the pod.
 
 The translation is **eBPF NAT** — no iptables, no fwmark, no policy routing.
-The datapath keeps its own small connection table (`ct_fwd`/`ct_rev`, LRU
-hashes) in place of kernel conntrack, and does the rewrites (checksum-correct)
+The datapath keeps its own small connection table (`bridge_fwd`/`bridge_rev`,
+see [Source ports](#source-ports)) in place of kernel conntrack, and does the rewrites (checksum-correct)
 in the two universal hooks:
 
 - **node/Service/pod → VPC pod:** `to_pod` looks up the packet's destination in
@@ -374,13 +374,13 @@ in the two universal hooks:
   is unique per `{net, vpcIP, pod_port}`. The pod sees only the gateway and never
   learns the node/fabric/client address.
 - **VPC pod → reply:** the pod replies to `169.254.1.1`; `from_pod` looks the
-  `gw_port` back up in `ct_rev`, restores `vpcIP → fabricIP` on the source and
+  `gw_port` back up in `bridge_rev`, restores `vpcIP → fabricIP` on the source and
   `169.254.1.1 → client` on the destination, and delivers the reply on the
   default network (`deliver_net0`).
 
 TCP, UDP, and **ICMP echo** (ping). ICMP has no L4 ports, so the echo
 **identifier** plays the part of the port: a request masquerades its id to a
-unique `gw_id` (via the same `ct_rev` allocation as `gw_port`) and the reply
+unique `gw_id` (via the same `bridge_rev` allocation as `gw_port`) and the reply
 restores it. Two checksum wrinkles distinguish ICMP from TCP/UDP: an address
 rewrite fixes only the **IP** checksum (ICMP's checksum, unlike TCP/UDP's, does
 not cover the IP header), and the id rewrite fixes only the **ICMP** checksum.
@@ -725,7 +725,7 @@ later phases.
 East-west v6 works on a v4 cluster; **north-south v6 needs a dual-stack cluster**,
 because a pod's reachable fabric IP comes from the node pod CIDR, and only a
 dual-stack cluster gives nodes a v6 pod CIDR. With that, the design is the exact
-parallel of the v4 fabric bridge (`bridges` map, `ct_fwd`/`ct_rev` conntrack — all
+parallel of the v4 fabric bridge (`bridges` map, `bridge_fwd`/`bridge_rev` conntrack — all
 already `addr128`-keyed and reusable across families), with three v6-specific
 points:
 
@@ -954,8 +954,10 @@ A flow whose source the datapath rewrites holds a port of this node: `snat_rev` 
 `{proto, port, net, destination}` to the original source, and `snat_fwd` finds the
 port from the other side. The insert into `snat_rev` that wins owns the port, and the
 insert into `snat_fwd` that wins decides which port a flow has when its first packets
-come on two CPUs. Every destination address and port has the whole range to itself,
-13616 ports for the masquerade.
+come on two CPUs. Every destination address and port has the whole range to itself:
+13616 ports for the masquerade, 64000 for the north-south bridge. The bridge keeps its
+flows in tables of its own, `bridge_rev` and `bridge_fwd`, so neither can fill the
+other's.
 
 The datapath only takes ports; the agent gives them back. Each packet stamps its flow,
 and every 30 seconds the agent looks for flows past their idle timeout. The timeouts
@@ -972,15 +974,20 @@ are those of the kernel's conntrack:
 Before it frees a port the agent asks the kernel's conntrack, which sees the same
 connection by its original addresses. A connection the kernel still tracks keeps its
 port however long it has been quiet. Conntrack's silence counts only once it has known
-some flow of this node; until then the timeouts decide alone.
+some flow of this node, and in the bridge only for the node's own connections: a pod's
+packets may be handed over in eBPF, past the kernel's stack. Elsewhere the timeouts
+decide alone.
 
 Three things are shared, and each has a limit:
 
 | what | limit | drop reason |
 |------|-------|-------------|
-| ports towards one destination | 13616 | `exhausted` |
-| flows of one client address | 65536 | `source_limit` |
-| flows in a table | 524288 | `table_full` |
+| ports towards one destination | 13616 masquerade; 59904 bridge, and 4096 more for the node | `exhausted` |
+| flows of one client address | 65536 in each pair of tables | `source_limit` |
+| flows in a table | 524288 masquerade, 262144 bridge | `table_full` |
+
+The node's own connections through the bridge, for example kubelet probes, have ports
+and the last eighth of the table to themselves and are not limited per source.
 
 From 80% of a limit the agent ends flows early, down to 70%: connections closed by
 both sides or reset, then those that were never answered, both after 10 s, then UDP
@@ -1002,10 +1009,11 @@ practice always up to 95% of the ports taken.
 and without freeing them, and the pinned maps outlive the agent. A flow found there
 moves to the new maps with its port when its client next sends, and new flows stay off
 the ports still listed there. The timeouts of the rest count from the agent's start.
-A TCP flow that conntrack does not know goes after 120 s. Without conntrack it goes
-after 7440 s: a connection with the default keepalive has sent something by then. If more than 95% of the ports towards its destination are
+A TCP flow that conntrack would know and does not goes after 120 s. One it may not
+know, in the bridge, goes after 7440 s: a connection with the default keepalive has
+sent something by then. If more than 95% of the ports towards its destination are
 taken, it can go after 15 minutes. A downgrade loses the flows in the new maps, so
-open connections through the masquerade reset once.
+open connections through the masquerade and the bridge reset once.
 
 ### Map-ABI upgrades — pinned-map reconcile & local-state rebuild
 
@@ -1076,7 +1084,7 @@ rebooted to clear bpffs ([#7](../../issues/7)). The agent now handles it:
   witness is gone, checked per entry against the kernel at decision time — and
   because the CNI writes the alias *before* the map entries, a concurrently
   ADDed pod can never be falsely pruned.
-- `ct_fwd`/`ct_rev` across an ABI break are recreated empty: established
+- `snat_fwd`/`snat_rev` and `bridge_fwd`/`bridge_rev` across an ABI break are recreated empty: established
   bridge/floating flows reset once, like a conntrack flush. Acceptable.
 
 Net effect: **an upgrade across a map-ABI change is a rolling DaemonSet update** —
@@ -1256,7 +1264,7 @@ The footprint is dominated by a handful of maps:
 |-----|---------|---------------|
 | `ct_fwd`, `ct_rev` | 262,144 each | yes (LRU) |
 | `snat_fwd`, `snat_rev` | 524,288 each | no |
-| `snat_use` | 262,144 | no |
+| `bridge_fwd`, `bridge_rev`, `snat_use` | 262,144 each | no |
 | `svc_fwd`, `svc_rev` | 262,144 each | yes (LRU) |
 | `np_ct` | 131,072 | yes (LRU) |
 | `float_ct` | 65,536 | yes (LRU) |
@@ -1298,9 +1306,11 @@ do not have to infer it. If the agent is being OOM-killed, look there first.
 - The agent's memory **limit** must be sized for the map footprint, not for the
   Go heap. `256Mi` was marginal for years-worth of maps and finally broke when ~8MB
   of new ones landed.
-- A map without preallocation counts at its full size too: `snat_*` are small until
-  something opens many flows, and running out of memory then stops the sweep that
-  would free them. `TestSweepFullTables` measures that case. The limit is `1Gi`.
+- A map without preallocation counts at its full size too: `snat_*` and `bridge_*`
+  are small until something opens many flows, and running out of memory then stops
+  the sweep that would free them. `TestSweepFullTables` measures that case: about
+  550 MiB with every table full, about 700 at the peak of a sweep. The limit is
+  `1Gi`.
 
 ## 7. Known limitations / divergence from the design
 
@@ -1310,7 +1320,7 @@ rough, as built:
 
 - Overlapping VPC CIDRs are supported (net-scoped delivery, above); only
   *peering* overlapping VPCs is refused.
-- The north-south bridge is eBPF NAT (its own `ct_fwd`/`ct_rev` table): TCP, UDP,
+- The north-south bridge is eBPF NAT (its own `bridge_fwd`/`bridge_rev` table): TCP, UDP,
   ICMP echo (ping), and — for IPv4 — **ICMP errors** (dest-unreachable incl.
   frag-needed, time-exceeded, parameter-problem), for both fabric IPs and
   floating IPs. An error's *embedded* IP+L4 header is rewritten through the same

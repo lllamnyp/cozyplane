@@ -99,7 +99,7 @@ func newMasqBed(t *testing.T) *masqBed {
 func (b *masqBed) mustSweep(expired, flows, legacy int) SNATSweep {
 	b.t.Helper()
 	res := b.sweepOnly()
-	if n := res.Flows; res.Expired != expired || n != flows || res.Legacy != legacy {
+	if n := res.Masquerade + res.Bridge; res.Expired != expired || n != flows || res.Legacy != legacy {
 		b.t.Fatalf("sweep: expired %d, flows %d, legacy %d; want %d, %d, %d",
 			res.Expired, n, res.Legacy, expired, flows, legacy)
 	}
@@ -554,6 +554,179 @@ func TestMasqueradeMakesRoom(t *testing.T) {
 	}
 }
 
+const (
+	bridgeVPC    = "10.10.0.5"
+	bridgeFabric = "10.244.0.77"
+	bridgeGW     = "169.254.1.1"
+)
+
+// bridgePod adds a VPC pod that the node reaches at a fabric address.
+func (b *masqBed) bridgePod() hairpinPod {
+	b.t.Helper()
+	p := b.hairpinBed.pod(bridgeVPC, hairpinNet, 0)
+	host, err := netlink.LinkByIndex(p.idx)
+	b.must("pod link", err)
+	var mac net.HardwareAddr
+	b.in(p.ns, func() {
+		l, err := netlink.LinkByName(host.Attrs().Name + "p")
+		b.must("pod link", err)
+		mac = l.Attrs().HardwareAddr
+	})
+	f, _ := addr128Str(bridgeFabric)
+	v, _ := addr128Str(bridgeVPC)
+	b.must("bridges", b.mgr.objs.Bridges.Put(&f, &overlayBridgeEp{Net: hairpinNet, VpcIp: v}))
+	dst, _ := netlink.ParseIPNet(bridgeFabric + "/32")
+	b.must("fabric route", netlink.RouteAdd(&netlink.Route{LinkIndex: p.idx, Dst: dst, Src: net.ParseIP(hairpinNode)}))
+	b.must("fabric neighbour", addFabricNeigh(bridgeFabric, host.Attrs().Name, mac))
+	return p
+}
+
+func TestBridgeUDPPortLifetime(t *testing.T) {
+	b := newMasqBed(t)
+	p := b.bridgePod()
+	pod := b.socket(p.ns, unix.SOCK_DGRAM, bridgeVPC, masqPort)
+	node := b.socket(b.node, unix.SOCK_DGRAM, hairpinNode, 40000)
+	b.send(node, sockaddr(bridgeFabric, masqPort))
+	ip, port := b.recv(pod)
+	if ip != bridgeGW {
+		t.Fatalf("the pod saw %q, want the gateway %s", ip, bridgeGW)
+	}
+	b.send(pod, sockaddr(bridgeGW, port))
+	if ip, p := b.recv(node); ip != bridgeFabric || p != masqPort {
+		t.Fatalf("the node got an answer from %q port %d, want %s port %d", ip, p, bridgeFabric, masqPort)
+	}
+	b.late = 25 * time.Second
+	b.mustSweep(0, 1, 0)
+	b.late = 35 * time.Second
+	b.mustSweep(1, 0, 0)
+}
+
+// bridgeFlow opens a connection from the node to the VPC pod.
+func (b *masqBed) bridgeFlow() (pod, node, port int) {
+	b.t.Helper()
+	p := b.bridgePod()
+	l := b.socket(p.ns, unix.SOCK_STREAM, bridgeVPC, masqPort)
+	b.must("listen", unix.Listen(l, 1))
+	node = b.socket(b.node, unix.SOCK_STREAM, hairpinNode, 40000)
+	b.must("timeout", unix.SetsockoptTimeval(node, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &unix.Timeval{Sec: 3}))
+	b.must("connect", unix.Connect(node, sockaddr(bridgeFabric, masqPort)))
+	pod, from, err := unix.Accept(l)
+	b.must("accept", err)
+	b.t.Cleanup(func() { _ = unix.Close(pod) })
+	b.must("timeout", unix.SetsockoptTimeval(pod, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 2}))
+	return pod, node, from.(*unix.SockaddrInet4).Port
+}
+
+// The connection is as quiet as the default keepalive lets it be, and the kernel
+// says nothing about it, as it may not for a pod's.
+func TestBridgeUpgradeKeepsQuietConnection(t *testing.T) {
+	b := newMasqBed(t)
+	pod, node, port := b.bridgeFlow()
+	o := &b.mgr.objs
+	self, _ := addr128Str(hairpinNode)
+	fab, _ := addr128Str(bridgeFabric)
+	dst, _ := addr128Str(bridgeVPC)
+	k := overlayCtRevKey{Proto: unix.IPPROTO_TCP, GwPort: htons(uint16(port)), Net: hairpinNet, VpcIp: dst, PodPort: htons(masqPort)}
+	v := overlayCtRevVal{FabricIp: fab, ClientIp: self, ClientPort: htons(40000)}
+	fk := fwdKeyOf(&k, &v)
+	b.must("bridge_rev", o.BridgeRev.Delete(&k))
+	b.must("bridge_fwd", o.BridgeFwd.Delete(&fk))
+	b.must("ct_rev", o.CtRev.Put(&k, &v))
+	b.must("ct_fwd", o.CtFwd.Put(&fk, k.GwPort))
+	b.late = 2 * time.Hour
+	b.mustSweep(0, 0, 1)
+	b.say(node, pod)
+	b.say(pod, node)
+	b.late = 48 * time.Hour
+	b.mustSweep(0, 1, 0)
+	b.say(pod, node)
+	b.say(node, pod)
+}
+
+func TestBridgePortsAcrossUpgrade(t *testing.T) {
+	b := newMasqBed(t)
+	pod, node, port := b.bridgeFlow()
+
+	// Quiet for two days, unknown to the kernel as a pod's connection may be.
+	b.late = 48 * time.Hour
+	b.mustSweep(0, 1, 0)
+	b.say(pod, node)
+	b.say(node, pod)
+	b.late = 0
+
+	// The same connection as an older agent recorded it, and every other port
+	// taken: half by the node's own connections, half by another pod's.
+	o := &b.mgr.objs
+	self, _ := addr128Str(hairpinNode)
+	other, _ := addr128Str("10.244.0.99")
+	fab, _ := addr128Str(bridgeFabric)
+	dst, _ := addr128Str(bridgeVPC)
+	left := map[overlayAddr128]int{}
+	fill := func(gw uint16, client overlayAddr128, clientPort uint16) {
+		k := overlayCtRevKey{Proto: unix.IPPROTO_TCP, GwPort: htons(gw), Net: hairpinNet, VpcIp: dst, PodPort: htons(masqPort)}
+		v := overlayCtRevVal{FabricIp: fab, ClientIp: client, ClientPort: htons(clientPort)}
+		fk := fwdKeyOf(&k, &v)
+		b.must("ct_rev", o.CtRev.Put(&k, &v))
+		b.must("ct_fwd", o.CtFwd.Put(&fk, k.GwPort))
+		left[client]++
+	}
+	rk := overlayCtRevKey{Proto: unix.IPPROTO_TCP, GwPort: htons(uint16(port)), Net: hairpinNet, VpcIp: dst, PodPort: htons(masqPort)}
+	fk := overlayCtFwdKey{Proto: unix.IPPROTO_TCP, Net: hairpinNet, ClientIp: self, FabricIp: fab, ClientPort: htons(40000), PodPort: htons(masqPort)}
+	b.must("bridge_rev", o.BridgeRev.Delete(&rk))
+	b.must("bridge_fwd", o.BridgeFwd.Delete(&fk))
+	fill(uint16(port), self, 40000)
+	left[self] = 0
+	for i := 0; i < BridgePorts; i++ {
+		clientPort := i + 1
+		if clientPort == 40000 {
+			clientPort = 65001
+		}
+		switch gw := 1024 + i; {
+		case gw == port:
+		case i%2 == 0:
+			fill(uint16(gw), self, uint16(clientPort))
+		default:
+			fill(uint16(gw), other, uint16(clientPort))
+		}
+	}
+	b.say(pod, node) // the reply path first; the node's ACK moves the flow
+	b.say(node, pod)
+	var got uint16
+	b.must("the flow is in bridge_fwd", o.BridgeFwd.Lookup(&fk, &got))
+	if htons(got) != uint16(port) {
+		t.Fatalf("the flow moved from port %d to %d", port, htons(got))
+	}
+	drain := func(n, keep int) {
+		t.Helper()
+		expired := 0
+		for i := 0; i <= n/snatSweepBatch; i++ {
+			expired += b.sweepOnly().Expired
+		}
+		if expired != n {
+			t.Fatalf("%d flows expired, want %d", expired, n)
+		}
+		b.mustSweep(0, 1, keep)
+	}
+
+	b.live["6 40000"] = true
+	b.sweep.conntrack = true
+	b.late = 100 * time.Second
+	res := b.sweepOnly()
+	if res.Expired != 0 || res.Taken != res.Limit {
+		t.Fatalf("%d flows expired, %d of %d ports taken; want none, all", res.Expired, res.Taken, res.Limit)
+	}
+	// The kernel would know the node's own connections. About the pod's it may
+	// know nothing, and they may only be quiet.
+	b.late = 125 * time.Second
+	drain(left[self], left[other])
+	b.late = 2 * time.Hour
+	b.mustSweep(0, 1, left[other])
+	b.late = snatTCPForgotten + time.Minute
+	drain(left[other], 0)
+	b.say(pod, node)
+	b.say(node, pod)
+}
+
 // put writes many entries at once.
 func put[K, V any](b *masqBed, m *ebpf.Map, keys []K, values []V) {
 	b.t.Helper()
@@ -565,9 +738,76 @@ func put[K, V any](b *masqBed, m *ebpf.Map, keys []K, values []V) {
 	}
 }
 
-func (b *masqBed) use(ip string) overlaySnatUseKey {
-	a, _ := addr128Str(ip)
-	return overlaySnatUseKey{Ip: a}
+func (b *masqBed) use(ip string, bridge bool) overlaySnatUseKey {
+	k := overlaySnatUseKey{}
+	if ip != "" {
+		k.Ip, _ = addr128(net.ParseIP(ip))
+	}
+	if bridge {
+		k.Bridge = 1
+	}
+	return k
+}
+
+func TestBridgeKeepsRoomForTheNode(t *testing.T) {
+	b := newMasqBed(t)
+	p := b.bridgePod()
+	vpc := b.socket(p.ns, unix.SOCK_DGRAM, bridgeVPC, masqPort)
+	node := b.socket(b.node, unix.SOCK_DGRAM, hairpinNode, 40000)
+	pod := b.socket(b.pod.ns, unix.SOCK_DGRAM, masqPod, 40000)
+	ask := func(fd int) int {
+		t.Helper()
+		b.send(fd, sockaddr(bridgeFabric, masqPort))
+		_, port := b.recv(vpc)
+		return port
+	}
+	const firstOfNode = 1024 + BridgePorts - BridgeNodePorts
+	if port := ask(pod); port == 0 || port >= firstOfNode {
+		t.Fatalf("a pod got port %d, want one below %d", port, firstOfNode)
+	}
+	if port := ask(node); port < firstOfNode {
+		t.Fatalf("the node got port %d, want one from %d", port, firstOfNode)
+	}
+	b.late = time.Minute
+	b.mustSweep(2, 0, 0)
+	b.late = 0
+
+	// Pods have taken all they can: first the ports, then the table.
+	other, _ := addr128Str("10.244.0.99")
+	fab, _ := addr128Str(bridgeFabric)
+	dst, _ := addr128Str(bridgeVPC)
+	now, err := monotonicNow()
+	b.must("clock", err)
+	keys := make([]overlayCtRevKey, BridgePorts-BridgeNodePorts)
+	values := make([]overlaySnatRevVal, len(keys))
+	for i := range keys {
+		keys[i] = overlayCtRevKey{Proto: unix.IPPROTO_UDP, GwPort: htons(uint16(1024 + i)), Net: hairpinNet, VpcIp: dst, PodPort: htons(masqPort)}
+		values[i] = overlaySnatRevVal{LastSeen: now, Flags: snatFlagReply, To: overlayCtRevVal{FabricIp: fab, ClientIp: other, ClientPort: htons(uint16(i))}}
+	}
+	put(b, b.mgr.objs.BridgeRev, keys, values)
+	if port := ask(pod); port != 0 {
+		t.Fatalf("a pod got port %d with none left for pods", port)
+	}
+	if n := b.drops("exhausted"); n != 1 {
+		t.Fatalf("exhausted counter is %d, want 1", n)
+	}
+	if port := ask(node); port < firstOfNode {
+		t.Fatalf("the node got port %d, want one from %d", port, firstOfNode)
+	}
+	b.late = time.Minute
+	b.sweepOnly()
+	b.late = 0
+	total := b.use("", true)
+	b.must("snat_use", b.mgr.objs.SnatUse.Put(&total, b.mgr.objs.BridgeRev.MaxEntries()/8*7))
+	if port := ask(pod); port != 0 {
+		t.Fatalf("a pod got port %d with the table full of pods' flows", port)
+	}
+	if n := b.drops("table_full"); n != 1 {
+		t.Fatalf("table_full counter is %d, want 1", n)
+	}
+	if port := ask(node); port < firstOfNode {
+		t.Fatalf("the node got port %d, want one from %d", port, firstOfNode)
+	}
 }
 
 func TestMasqueradeSourceLimit(t *testing.T) {
@@ -575,7 +815,7 @@ func TestMasqueradeSourceLimit(t *testing.T) {
 	b.pod6()
 	pod := b.socket(b.pod.ns, unix.SOCK_DGRAM, masqPod, 40000)
 	remote := b.socket(b.remote, unix.SOCK_DGRAM, hairpinRouter, masqPort)
-	k := b.use(masqPod)
+	k := b.use(masqPod, false)
 	over := k
 	over.Over = 1
 	set := func(made, ended uint32) {
@@ -693,7 +933,7 @@ func TestMasqueradeFullTable(t *testing.T) {
 	began = time.Now()
 	res := b.sweepOnly()
 	// Each of the clients with many is at its own limit too, so a few more go.
-	kept := res.Flows
+	kept := res.Masquerade
 	if want := all / 100 * free; kept > want || kept < want-all/100 || res.Evicted != all-kept {
 		t.Fatalf("%d flows evicted, %d left; want about %d left", res.Evicted, kept, want)
 	}
@@ -901,13 +1141,13 @@ func cgroupMemory(file string) string {
 	return strings.TrimSpace(string(n))
 }
 
-// The tables are full and each flow has a destination of its own: the most there
+// Every table is full and each flow has a destination of its own: the most there
 // is to remember for a sweep. The maps are charged to the agent as well, so this is
 // also what its memory limit has to hold (docs/internals.md, 6a).
 func TestSweepFullTables(t *testing.T) {
 	b := newMasqBed(t)
 	o := &b.mgr.objs
-	fill := func(rev, fwd *ebpf.Map) {
+	fill := func(rev, fwd *ebpf.Map, vni uint32) {
 		at, err := monotonicNow()
 		b.must("clock", err)
 		const batch = 8192
@@ -918,7 +1158,7 @@ func TestSweepFullTables(t *testing.T) {
 				n := from + i
 				remote, _ := addr128(net.IPv4(203, byte(n>>16), byte(n>>8), byte(n)))
 				client, _ := addr128(net.IPv4(10, 244, 0, byte(n>>16)+10))
-				keys[i] = overlayCtRevKey{Proto: unix.IPPROTO_UDP, GwPort: htons(20000), VpcIp: remote, PodPort: htons(443)}
+				keys[i] = overlayCtRevKey{Proto: unix.IPPROTO_UDP, GwPort: htons(20000), Net: vni, VpcIp: remote, PodPort: htons(443)}
 				values[i] = overlaySnatRevVal{LastSeen: at - uint64(20*time.Second), To: overlayCtRevVal{FabricIp: remote, ClientIp: client, ClientPort: uint16(n)}}
 				index[i], ports[i] = fwdKeyOf(&keys[i], &values[i].To), keys[i].GwPort
 			}
@@ -926,7 +1166,8 @@ func TestSweepFullTables(t *testing.T) {
 			put(b, fwd, index, ports)
 		}
 	}
-	fill(o.SnatRev, o.SnatFwd)
+	fill(o.SnatRev, o.SnatFwd, 0)
+	fill(o.BridgeRev, o.BridgeFwd, hairpinNet)
 	memory := func(when string) {
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
@@ -938,9 +1179,9 @@ func TestSweepFullTables(t *testing.T) {
 		b.late = time.Duration(i) * time.Minute
 		began := time.Now()
 		res := b.sweepOnly()
-		t.Logf("sweep: %d expired, %d evicted, %d left in %v", res.Expired, res.Evicted, res.Flows, time.Since(began))
+		t.Logf("sweep: %d expired, %d evicted, %d and %d left in %v", res.Expired, res.Evicted, res.Masquerade, res.Bridge, time.Since(began))
 		if res.Expired+res.Evicted == 0 {
-			t.Fatal("no flow was ended with the tables full")
+			t.Fatal("no flow was ended with every table full")
 		}
 		memory("swept")
 	}

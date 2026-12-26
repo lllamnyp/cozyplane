@@ -86,8 +86,8 @@ agent:
       memory: 192Mi
     limits:
       # Sized for the maps, not for the Go heap: the preallocated ones above and
-      # the snat_* ones, which grow with the flows. With those full
-      # the agent peaks at about 600Mi (TestSweepFullTables).
+      # the snat_* and bridge_* ones, which grow with the flows. With those full
+      # the agent peaks at about 700Mi (TestSweepFullTables).
       memory: 1Gi
 
 controller:
