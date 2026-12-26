@@ -89,6 +89,8 @@ maps and one program.
 | `gateways` | hash | net id → {gateway .1 IP, node IP (0=local)} | agent (gateway Ports) |
 | `bridges` | hash | fabric IP → {net id, VPC IP} | plugin (per VPC pod) |
 | `ct_fwd` / `ct_rev` | LRU hash | the bridge's L4 NAT connection table | datapath (in-band) |
+| `snat_fwd` / `snat_rev` | hash | flows holding a source port of this node ([Source ports](#source-ports)) | datapath takes, agent frees |
+| `snat_use` | hash | client address → flows made, flows over | datapath counts, agent settles |
 | `svc_vips` | hash | {net, VIP, proto, port} → backend set + flags | agent (ServiceVIPs) |
 | `vpc_counters` | PERCPU hash | net id → {tx,rx bytes/packets} | datapath (in-band) |
 | `sg_members` | hash | {net, VPC IP} → up to 16 group ids | agent (Ports' `status.groups`) |
@@ -866,12 +868,12 @@ path. `--masquerade` selects the implementation ([#10](../../issues/10)):
 - **`bpf` (default)** — SNAT in the eBPF datapath, no netfilter. `from_pod` at
   the **uplink egress** (already attached there) rewrites a packet whose source
   is in the `masq_srcs` LPM (the pod CIDRs) and whose destination is not
-  internal: source → the node IP (`params[CFG_NODE_IP]`), source port → a
-  masquerade port from the same `ct_fwd`/`ct_rev` machinery as the north-south
-  bridge, reused with `net=0` and inverted roles (`vpc_ip`:=remote address,
-  `fabric_ip`/`client_ip`:=pod address) so the map ABI is unchanged. Masquerade
-  ports come from **16384–32767** — disjoint from the host's ephemeral range
-  (32768+), so a reverse lookup can never capture the node's own connections.
+  internal: source → the node IP (`params[CFG_MASQ_IP]`), source port → a
+  masquerade port held in `snat_fwd`/`snat_rev` (see [Source ports](#source-ports)).
+  The rewrite is a program of its own, tail-called from `from_pod`. Masquerade
+  ports come from **16384–29999** — disjoint from the host's ephemeral range
+  (32768+), so a reverse lookup can never capture the node's own connections, and
+  from the NodePort range (30000+).
   `from_uplink` at the **uplink ingress** un-SNATs matching replies *before*
   netfilter ever sees them, then hands off to the kernel: its conntrack saw the
   original pod-sourced flow leave through FORWARD, so the un-SNAT'd reply
@@ -945,6 +947,65 @@ must keep `rp_filter=0` on both `all` and `cozyplane0`** (the kernel applies the
 larger of the two) for node-to-remote-pod traffic. cozyplane writes no `rp_filter` in either mode.
 An nftables kube-proxy is not detected, and kube-proxy must be running before the
 agent starts.
+
+### Source ports
+
+A flow whose source the datapath rewrites holds a port of this node: `snat_rev` maps
+`{proto, port, net, destination}` to the original source, and `snat_fwd` finds the
+port from the other side. The insert into `snat_rev` that wins owns the port, and the
+insert into `snat_fwd` that wins decides which port a flow has when its first packets
+come on two CPUs. Every destination address and port has the whole range to itself,
+13616 ports for the masquerade.
+
+The datapath only takes ports; the agent gives them back. Each packet stamps its flow,
+and every 30 seconds the agent looks for flows past their idle timeout. The timeouts
+are those of the kernel's conntrack:
+
+| flow | timeout |
+|------|---------|
+| TCP, established | 5 days, or 7440 s once conntrack has forgotten it |
+| TCP, opening, or after a FIN or RST | 120 s |
+| UDP, one question and its answer | 30 s |
+| UDP, more than that | 120 s |
+| ICMP echo | 60 s |
+
+Before it frees a port the agent asks the kernel's conntrack, which sees the same
+connection by its original addresses. A connection the kernel still tracks keeps its
+port however long it has been quiet. Conntrack's silence counts only once it has known
+some flow of this node; until then the timeouts decide alone.
+
+Three things are shared, and each has a limit:
+
+| what | limit | drop reason |
+|------|-------|-------------|
+| ports towards one destination | 13616 | `exhausted` |
+| flows of one client address | 65536 | `source_limit` |
+| flows in a table | 524288 | `table_full` |
+
+From 80% of a limit the agent ends flows early, down to 70%: connections closed by
+both sides or reset, then those that were never answered, both after 10 s, then UDP
+flows quiet for 30 s. Within each group the clients with the most flows go first.
+Established TCP connections are touched only from 95%, down to 90%, and only those
+that have been quiet for 7440 s. What conntrack tracks stays.
+`cozyplane_snat_evictions_total` counts them.
+
+A flow that hits a limit is dropped and counted in `cozyplane_snat_drops_total` by
+reason: a pod address must not leave the node. The agent then sweeps out of turn, but
+spends no more than a tenth of its time on it. `cozyplane_snat_busiest_destination_ratio`
+and `cozyplane_snat_busiest_source_ratio` show how close the busiest ones are to their
+limits, and from 80% the agent names them in its log.
+
+Ports are drawn at random, up to 256 times for a new flow. That finds a free one in
+practice always up to 95% of the ports taken.
+
+**Upgrade.** Older agents kept these flows in `ct_fwd`/`ct_rev`, without a timestamp
+and without freeing them, and the pinned maps outlive the agent. A flow found there
+moves to the new maps with its port when its client next sends, and new flows stay off
+the ports still listed there. The timeouts of the rest count from the agent's start.
+A TCP flow that conntrack does not know goes after 120 s. Without conntrack it goes
+after 7440 s: a connection with the default keepalive has sent something by then. If more than 95% of the ports towards its destination are
+taken, it can go after 15 minutes. A downgrade loses the flows in the new maps, so
+open connections through the masquerade reset once.
 
 ### Map-ABI upgrades — pinned-map reconcile & local-state rebuild
 
@@ -1194,6 +1255,8 @@ The footprint is dominated by a handful of maps:
 | map | entries | preallocated? |
 |-----|---------|---------------|
 | `ct_fwd`, `ct_rev` | 262,144 each | yes (LRU) |
+| `snat_fwd`, `snat_rev` | 524,288 each | no |
+| `snat_use` | 262,144 | no |
 | `svc_fwd`, `svc_rev` | 262,144 each | yes (LRU) |
 | `np_ct` | 131,072 | yes (LRU) |
 | `float_ct` | 65,536 | yes (LRU) |
@@ -1233,8 +1296,11 @@ do not have to infer it. If the agent is being OOM-killed, look there first.
   nothing on demand.)
 - Treat a PERCPU value-size increase as a per-core multiplication.
 - The agent's memory **limit** must be sized for the map footprint, not for the
-  Go heap. It is `512Mi`; `256Mi` was marginal for years-worth of maps and finally
-  broke when ~8MB of new ones landed.
+  Go heap. `256Mi` was marginal for years-worth of maps and finally broke when ~8MB
+  of new ones landed.
+- A map without preallocation counts at its full size too: `snat_*` are small until
+  something opens many flows, and running out of memory then stops the sweep that
+  would free them. `TestSweepFullTables` measures that case. The limit is `1Gi`.
 
 ## 7. Known limitations / divergence from the design
 

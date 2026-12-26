@@ -57,6 +57,7 @@ type hairpinBed struct {
 	t      *testing.T
 	mgr    *Manager
 	node   netns.NsHandle
+	wire   netns.NsHandle
 	uplink int
 	pods   int
 	// The program that turns frames back.
@@ -145,7 +146,7 @@ func newHairpinBed(t *testing.T) *hairpinBed {
 
 	// The thread changes namespaces, so it is not handed back to the runtime.
 	runtime.LockOSThread()
-	wire := b.newNS()
+	b.wire = b.newNS()
 	b.node = b.newNS()
 	sysctl := func(f, v string) {
 		// /proc/sys/net follows the namespace of the calling thread.
@@ -155,7 +156,7 @@ func newHairpinBed(t *testing.T) *hairpinBed {
 	sysctl("conf/all/rp_filter", "0")
 	sysctl("conf/default/rp_filter", "0")
 
-	up, _ := b.veth("up0", wire)
+	up, _ := b.veth("up0", b.wire)
 	// Neighbour entries age in seconds, not in half a minute.
 	sysctl("neigh/up0/base_reachable_time_ms", "1000")
 	sysctl("neigh/up0/delay_first_probe_time", "1")
@@ -174,6 +175,7 @@ func newHairpinBed(t *testing.T) *hairpinBed {
 	for slot, prog := range map[uint32]*ebpf.Program{
 		0: m.objs.CozyplaneLbIngress, 2: m.objs.CozyplaneHfIngress, 3: m.objs.CozyplaneHfEgress,
 		4: m.objs.CozyplaneVpcEgress, 5: m.objs.CozyplaneFromPod, 6: m.objs.CozyplaneNatReverse,
+		10: m.objs.CozyplaneMasquerade,
 	} {
 		b.must("tail call", m.objs.LbProg.Put(slot, uint32(prog.FD())))
 	}

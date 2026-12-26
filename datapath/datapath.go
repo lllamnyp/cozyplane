@@ -138,6 +138,8 @@ func (m *Manager) Load(vni uint32) error {
 		// (docs/vpc-egress.md §3.4).
 		8: m.objs.CozyplaneFromRouter,
 		9: m.objs.CozyplaneToRouter,
+		// Slot 10 is the cluster-egress masquerade (from_pod at the uplink).
+		10: m.objs.CozyplaneMasquerade,
 	} {
 		if err := m.objs.LbProg.Put(slot, uint32(prog.FD())); err != nil {
 			return fmt.Errorf("populate vpc egress tail-call slot %d: %w", slot, err)
