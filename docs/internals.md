@@ -482,7 +482,11 @@ through the split-horizon resolver, and load-balanced entirely in `from_pod`
   5-tuple hash **pinned per flow** in `svc_fwd` (LRU) — a backend-set change
   never moves an established connection — and the reverse entry lands in
   `svc_rev`, both on the client's node, where both directions of the flow are
-  guaranteed to pass. Two hash subtleties, both found live: the mix must
+  guaranteed to pass. Nothing removes either entry when a connection closes,
+  so a TCP SYN writes the reverse entry again and keeps the pinned backend only
+  while the Service still has it: a client port used a second time must not
+  inherit a dead backend or reply path. UDP has no opening packet and keeps
+  both entries until the LRU evicts them. Two hash subtleties, both found live: the mix must
   **avalanche** (a plain XOR left `% n` constant because the kernel strides
   ephemeral ports), and the reduction must be **multiply-shift**
   (`hash * n >> 32`), not modulo — Talos hands out single-parity ports in a

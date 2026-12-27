@@ -4322,6 +4322,43 @@ static __always_inline __u32 svc_hash(const struct pkt *p, __u16 sport, __u16 dp
 	return h ^ (h >> 16);
 }
 
+// svc_opens: a bare SYN. The flow tables below are LRU and nothing removes an
+// entry when its connection closes, so a client that reuses a source port finds
+// what the previous connection left: a backend the Service may no longer have, a
+// reply identity since taken by another frontend, an arrival link that may be
+// gone. A SYN therefore records the reply path again, and keeps the pinned backend
+// only while it is in the row (pin_in_row). UDP has no such packet and keeps its
+// entries. IPv4 options were refused on the way here.
+static __always_inline int svc_opens(struct __sk_buff *skb, const struct pkt *p)
+{
+	__u32 l4 = p->is_v6 ? ETH_HLEN + 40 : ETH_HLEN + 20;
+	return tcp_opens(tcp_flags(skb, p->proto, l4));
+}
+
+// pin_in_row: the pinned backend is one the row still offers. A SYN may come with
+// the ports of an open connection, a retransmission is one, so it moves nothing whose
+// backend can still serve. Under ClientIP affinity a new connection follows the
+// client's current backend instead. All slots are compared without a branch, which
+// keeps this to one path for the verifier; the unused ones are zero, never a pin.
+static __always_inline int pin_in_row(const struct svc_val *sv, const struct svc_fwd_val *pin)
+{
+	const __u32 *want = (const __u32 *)&pin->backend;
+	__u32 w0 = want[0], w1 = want[1], w2 = want[2], w3 = want[3], port = pin->tport;
+	__u64 miss = 1;
+
+	if (sv->flags & SVC_F_AFFINITY)
+		return 0;
+	for (int i = 0; i < SVC_MAX_BACKENDS; i++) {
+		// 4-byte aligned: the rows start at 8 and each is 20 bytes.
+		const __u32 *ip = (const __u32 *)&sv->be[i].ip;
+		__u64 d = (ip[0] ^ w0) | (ip[1] ^ w1) | (ip[2] ^ w2) | (ip[3] ^ w3) | (sv->be[i].port ^ port);
+		d = (d + 0xffffffffULL) >> 32; // 0 for an equal slot, 1 otherwise
+		asm volatile("" : "+r"(d));
+		miss &= d;
+	}
+	return !miss;
+}
+
 // svc_forward: DNAT an admitted vip:vport packet to backend:tport. On a hit
 // p->dst is updated so the caller's delivery continues toward the backend;
 // a hairpin (backend == client) additionally SNATs the source to the
@@ -4354,6 +4391,9 @@ static __always_inline int svc_forward(struct __sk_buff *skb, struct pkt *p, __u
 	struct svc_fwd_key fk = { .net = srcnet, .proto = p->proto, .cport = sport,
 				  .client = p->src, .vip = p->dst, .vport = dport };
 	struct svc_fwd_val *pin = bpf_map_lookup_elem(&svc_fwd, &fk);
+	int record = !pin || svc_opens(skb, p);
+	if (pin && record && !pin_in_row(sv, pin))
+		pin = NULL;
 	if (pin) {
 		backend = pin->backend;
 		tport = pin->tport;
@@ -4385,6 +4425,8 @@ static __always_inline int svc_forward(struct __sk_buff *skb, struct pkt *p, __u
 		hairpin = addr128_eq(&backend, &p->src) ? 1 : 0;
 		struct svc_fwd_val fv = { .backend = backend, .tport = tport, .hairpin = hairpin };
 		bpf_map_update_elem(&svc_fwd, &fk, &fv, BPF_ANY);
+	}
+	if (record) {
 		struct svc_rev_key rk = { .net = srcnet, .proto = p->proto, .cport = sport,
 					  .backend = backend, .client = p->src, .tport = tport };
 		struct svc_rev_val rv = { .vip = p->dst, .vport = dport };
@@ -4780,6 +4822,9 @@ int cozyplane_lb_ingress(struct __sk_buff *skb)
 	__u16 tport;
 	asm volatile("" ::: "memory");
 	struct svc_fwd_val *pin = bpf_map_lookup_elem(&svc_fwd, &s->fk);
+	int record = !pin || svc_opens(skb, &p);
+	if (pin && record && !pin_in_row(sv, pin))
+		pin = NULL;
 	if (pin) {
 		s->backend = pin->backend;
 		tport = pin->tport;
@@ -4859,7 +4904,7 @@ int cozyplane_lb_ingress(struct __sk_buff *skb)
 				bpf_map_delete_elem(&svc_fwd, &s->fk);
 			return TC_ACT_SHOT; // a row backend with no home is misprogrammed
 		}
-		if (via && !pin) {
+		if (via && record) {
 			s->rk.net = 0;
 			s->rk.proto = p.proto;
 			s->rk.pad = 0;
@@ -4889,7 +4934,7 @@ int cozyplane_lb_ingress(struct __sk_buff *skb)
 		return encap_lb(skb, *node_ip, &s->rv.vip, s->rv.vport, via);
 	}
 
-	if (!pin) {
+	if (record) {
 		s->rk.net = 0;
 		s->rk.proto = p.proto;
 		s->rk.pad = 0;
@@ -5192,7 +5237,7 @@ static __always_inline int lb_reply_exit(struct __sk_buff *skb)
 // The ingress node already DNAT'd to the backend and preserved the client;
 // this node — where the backend lives and where the reply will exit — pins
 // the frontend identity from the option (svc_rev, lb=1, lookup-first so
-// steady-state packets don't rewrite the LRU), takes the bridges hop for a
+// only a SYN rewrites the LRU), takes the bridges hop for a
 // VPC-pod backend (its VPC's ingress switch and SecurityGroups checked here,
 // where the pod is local), and delivers.
 SEC("tc")
@@ -5268,7 +5313,7 @@ int cozyplane_lb_dsr(struct __sk_buff *skb)
 	}
 	asm volatile("" ::: "memory");
 	struct svc_rev_val *cur = bpf_map_lookup_elem(&svc_rev, &s->rk);
-	if (!cur || cur->lb != lb) {
+	if (!cur || cur->lb != lb || svc_opens(skb, &p)) {
 		s->rv.vip = lopt.vip;
 		s->rv.vport = lopt.vport;
 		s->rv.lb = lb;
@@ -6255,6 +6300,9 @@ int cozyplane_endpoint(struct __sk_buff *skb)
 	struct svc_fwd_key fk = { .net = net, .proto = p.proto, .cport = sport,
 				  .client = p.src, .vip = p.dst, .vport = dport };
 	struct svc_fwd_val *pin = bpf_map_lookup_elem(&svc_fwd, &fk);
+	int record = !pin || svc_opens(skb, &p);
+	if (pin && record && !pin_in_row(sv, pin))
+		pin = NULL;
 	if (pin) {
 		backend = pin->backend;
 		tport = pin->tport;
@@ -6273,6 +6321,8 @@ int cozyplane_endpoint(struct __sk_buff *skb)
 		tport = sv->be[idx].port;
 		struct svc_fwd_val fv = { .backend = backend, .tport = tport };
 		bpf_map_update_elem(&svc_fwd, &fk, &fv, BPF_ANY);
+	}
+	if (record) {
 		struct svc_rev_key rk = { .net = net, .proto = p.proto, .pad = SVC_REV_ENDPOINT, .cport = sport,
 					  .backend = backend, .client = fab, .tport = tport };
 		struct svc_rev_val rv = { .vip = p.dst, .vport = dport };
