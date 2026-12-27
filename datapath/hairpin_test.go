@@ -61,7 +61,8 @@ type hairpinBed struct {
 	uplink int
 	pods   int
 	// The program that turns frames back.
-	uplinkEgress link.Link
+	uplinkEgress  link.Link
+	uplinkIngress link.Link
 }
 
 func (b *hairpinBed) must(what string, err error) {
@@ -172,15 +173,11 @@ func newHairpinBed(t *testing.T) *hairpinBed {
 	b.must("masquerade sources", m.SyncMasqSources([]string{"10.244.0.0/16"}))
 	b.must("own addresses", m.SyncHFSelf([]net.IP{net.ParseIP(hairpinNode)}))
 	b.must("network", m.SetNetwork(hairpinNet, "10.10.0.0/24", hairpinNet))
-	for slot, prog := range map[uint32]*ebpf.Program{
-		0: m.objs.CozyplaneLbIngress, 2: m.objs.CozyplaneHfIngress, 3: m.objs.CozyplaneHfEgress,
-		4: m.objs.CozyplaneVpcEgress, 5: m.objs.CozyplaneFromPod, 6: m.objs.CozyplaneNatReverse,
-		10: m.objs.CozyplaneMasquerade,
-	} {
+	for slot, prog := range m.objs.tailCalls() {
 		b.must("tail call", m.objs.LbProg.Put(slot, uint32(prog.FD())))
 	}
 	b.uplinkEgress = b.attach(b.uplink, m.objs.CozyplaneFromPod, ebpf.AttachTCXEgress)
-	b.attach(b.uplink, m.objs.CozyplaneFromUplink, ebpf.AttachTCXIngress)
+	b.uplinkIngress = b.attach(b.uplink, m.objs.CozyplaneFromUplink, ebpf.AttachTCXIngress)
 	return b
 }
 

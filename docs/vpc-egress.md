@@ -619,7 +619,7 @@ the block lookup of §4.4 and the ICMP-error translation of §4.5. `from_uplink`
 passes a frame addressed to another host's MAC (`PACKET_OTHERHOST`) to the kernel
 untouched: an underlay that floods frames, such as an OCI VLAN, would otherwise
 deliver one reply per node that received it. The tail-call slots
-are 4 and 5 of `lb_prog`, which is not pinned.
+are 4 and 5 of `lb_prog`.
 
 ## 6. Who does what
 

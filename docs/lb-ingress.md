@@ -308,7 +308,7 @@ underlay must grant:
    flows, SG gating verified; overlapping-CIDR two-tenant exposure in e2e.
 
    **Implemented** — `lb_ingress` went family-agnostic and became a **tail
-   call** out of `from_uplink` (`lb_prog`, slot repopulated on every agent
+   call** out of `from_uplink` (`lb_prog`, a new table for every agent
    load): its own program, fresh 512-byte stack, own 1M-insn budget — the
    structural end of the combined-stack fights (`from_pod` is 496 bytes and
    `to_pod` 432; neither can host a BPF-to-BPF callee, and the SG gate alone
