@@ -89,6 +89,11 @@ func (m *Manager) Load(vni uint32) error {
 		return fmt.Errorf("load bpf objects: %w", err)
 	}
 
+	// Before the pins below: the CNI plugin attaches what it finds there.
+	if err := m.objs.setTailCalls(tailCallDir()); err != nil {
+		return fmt.Errorf("set tail calls: %w", err)
+	}
+
 	// Swap these pins atomically (pin-aside, rename over) rather than
 	// remove-then-pin. The CNI plugin opens them on every ADD, and the gap in
 	// between is not theoretical: on dev4 an agent rollout put ~250 pods through
@@ -103,47 +108,6 @@ func (m *Manager) Load(vni uint32) error {
 
 	if err := m.objs.Params.Put(cfgVNI, vni); err != nil {
 		return fmt.Errorf("set vni: %w", err)
-	}
-
-	// Populate the LB tail-call slots (docs/lb-ingress.md): from_uplink tail
-	// calls into cozyplane_lb_ingress and from_overlay into cozyplane_lb_dsr
-	// (etp: Cluster's receiving half) — each its own program, fresh stack,
-	// own verification budget. Re-done on every load.
-	if err := m.objs.LbProg.Put(uint32(0), uint32(m.objs.CozyplaneLbIngress.FD())); err != nil {
-		return fmt.Errorf("populate lb tail-call slot 0: %w", err)
-	}
-	if err := m.objs.LbProg.Put(uint32(1), uint32(m.objs.CozyplaneLbDsr.FD())); err != nil {
-		return fmt.Errorf("populate lb tail-call slot 1: %w", err)
-	}
-	// Slot 2 is the host firewall (docs/host-firewall.md) — always populated;
-	// the call sites are armed by CFG_HF_ENABLED.
-	if err := m.objs.LbProg.Put(uint32(2), uint32(m.objs.CozyplaneHfIngress.FD())); err != nil {
-		return fmt.Errorf("populate hf tail-call slot 2: %w", err)
-	}
-	if err := m.objs.LbProg.Put(uint32(3), uint32(m.objs.CozyplaneHfEgress.FD())); err != nil {
-		return fmt.Errorf("populate hf tail-call slot 3: %w", err)
-	}
-	// Slots 4-6 are VPC egress (docs/vpc-egress.md §5.2): from_pod tail-calls
-	// vpc_egress for the route decision, which hands undecided packets back to
-	// from_pod; from_uplink and from_overlay tail-call nat_reverse for packets
-	// to a NAT gateway address. from_pod drops what it cannot route, so these
-	// are filled before any veth is attached to the new program.
-	for slot, prog := range map[uint32]*ebpf.Program{
-		4: m.objs.CozyplaneVpcEgress,
-		5: m.objs.CozyplaneFromPod,
-		6: m.objs.CozyplaneNatReverse,
-		// Slot 7 is the VPCEndpoint program (docs/vpc-endpoints.md).
-		7: m.objs.CozyplaneEndpoint,
-		// Slot 8 judges a Port's packets from an address not its own
-		// (docs/vpc-egress.md §3.4).
-		8: m.objs.CozyplaneFromRouter,
-		9: m.objs.CozyplaneToRouter,
-		// Slot 10 is the cluster-egress masquerade (from_pod at the uplink).
-		10: m.objs.CozyplaneMasquerade,
-	} {
-		if err := m.objs.LbProg.Put(slot, uint32(prog.FD())); err != nil {
-			return fmt.Errorf("populate vpc egress tail-call slot %d: %w", slot, err)
-		}
 	}
 
 	return nil

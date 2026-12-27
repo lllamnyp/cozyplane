@@ -147,6 +147,16 @@ func main() {
 	}
 }
 
+// pruneTailCalls drops the tail-call tables of earlier agents. A leftover only
+// takes memory, so a failure does not stop the agent.
+func pruneTailCalls(log *slog.Logger) {
+	if n, err := datapath.PruneTailCalls(); err != nil {
+		log.Warn("prune old tail-call tables", "err", err)
+	} else if n > 0 {
+		log.Info("pruned old tail-call tables", "tables", n)
+	}
+}
+
 func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort uint16, clusterCIDR, internalCIDRs, masqMode string, vpcDNS bool, clusterDNSIPs, metricsAddr string, metricsSecure bool, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -158,6 +168,9 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	if err := datapath.EnsureBPFFS(); err != nil {
 		return fmt.Errorf("ensure bpffs: %w", err)
 	}
+
+	// What an agent that did not get as far as the prune below left behind.
+	pruneTailCalls(log)
 
 	mgr := datapath.New()
 	if err := mgr.Load(vni); err != nil {
@@ -241,6 +254,10 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	if len(stats.Skipped) > 0 && len(mgr.RecreatedPins()) > 0 {
 		log.Warn("veths without a rebuild record lost their datapath state; restart their pods", "veths", stats.Skipped)
 	}
+
+	// Not at once: a CNI ADD may have opened the previous program before Load
+	// replaced its pin, and attach it only now.
+	time.AfterFunc(time.Minute, func() { pruneTailCalls(log) })
 
 	cfg, err := rest.InClusterConfig()
 	if err != nil {

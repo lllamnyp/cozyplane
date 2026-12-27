@@ -4680,9 +4680,9 @@ struct {
 // A tail-callee gets a FRESH 512-byte stack and its own 1M-insn verification
 // budget — the structural end of the combined-stack fights (from_pod is 496
 // bytes, from_uplink 352; any BPF-to-BPF callee of theirs re-fights the
-// limit). The agent re-populates slot 0 on every load; an unpopulated slot
-// makes the tail call fall through to TC_ACT_OK (LB delivery off, nothing
-// else affected).
+// limit). Each load fills its own table and pins it by map ID, not by name
+// (datapath/tailcalls.go), so the slots outlive the agent and two loads never
+// share them. An unpopulated slot makes the tail call fall through.
 struct {
 	__uint(type, BPF_MAP_TYPE_PROG_ARRAY);
 	__uint(max_entries, 11); // 0: lb_ingress (from_uplink), 1: lb_dsr

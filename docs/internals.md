@@ -1063,6 +1063,17 @@ rebooted to clear bpffs ([#7](../../issues/7)). The agent now handles it:
   detach for the same reason, rather than only unlinking the pin.
   See [bringup-field-notes.md](bringup-field-notes.md) §9.
 
+- **Each load has its own tail-call table.** The kernel empties a program array
+  once no process and no pin holds it, even while attached programs still call
+  through it. Unpinned, `lb_prog` was empty from the agent's exit until every hook
+  had the programs of the next one, and packets that needed a tail call, such as
+  the masquerade of pod egress, were dropped. It is pinned under
+  `PinRoot/tailcalls/<map ID>`, before anything is attached. It is not pinned by
+  name, because the programs of two releases would then share one table for a
+  while, and a slot or the maps behind it may differ between them. A minute after
+  its start, and before its load, the agent unpins the tables that no attached
+  program uses. The first update from a release without this still has the gap.
+
 - **The program pins are swapped, not re-made.** `cozyplane_from_pod` /
   `cozyplane_to_pod` are pinned **pin-aside-then-rename**, so the path is never
   absent. The CNI plugin opens them on every ADD, and a remove-then-pin gap is
