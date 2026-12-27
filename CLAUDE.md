@@ -35,7 +35,7 @@ change is — resolve that first, in writing.
    away under an iptables kube-proxy, because ClusterIP replies must traverse the
    client node's conntrack to reverse the service DNAT); the cluster-egress
    masquerade defaults to **`--masquerade=bpf`** (eBPF SNAT at the uplink hooks,
-   ct-tracked in the bridge's tables, masquerade ports 16384–29999, disjoint
+   tracked in `snat_fwd`/`snat_rev`, masquerade ports 16384–29999, disjoint
    from host-ephemeral and NodePort ranges), with `iptables` as the legacy mode.
    Net rule: **cozyplane touches netfilter only if the cluster's kube-proxy
    does** — don't add new netfilter rules; new NAT/forwarding behaviour goes in

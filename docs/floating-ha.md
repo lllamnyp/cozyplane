@@ -136,6 +136,45 @@ Since route tables ([vpc-egress.md](vpc-egress.md) §3.2) the rewrite runs in
 That is DSR: the attractor carries only the (small) request half of each flow, while
 the (large) response half leaves from the hosting nodes.
 
+### 4.5 A client on the cluster's own nodes
+
+Everything above assumes the packet arrives from the wire. A client inside the
+cluster breaks that in two places:
+
+- **The attracting node dials the address itself.** Its kernel asks the wire who has
+  the address; the only one who would answer is the node that is asking, and an
+  announcer replies to requests that arrive, not to ones that leave. No packet is
+  ever sent.
+- **The pod answers its own node.** The reply to a client on the hosting node (a
+  masqueraded pod, a host process) is addressed to the node itself.
+  `bpf_redirect_neigh` puts it on the uplink with zero MACs and the switch drops it.
+
+So a connection worked or not depending on which nodes the client, the pod and the
+attractor happened to be. Two halves close it:
+
+- `arp_answer`, at the uplink's egress, answers the node's own ARP request for a
+  floating or NAT gateway address with the uplink's MAC. It is not the responder
+  §5 removed: no other host is answered, and an announcer's gratuitous ARP goes
+  out untouched. The kernel keeps the answer as an ordinary neighbour that
+  expires. That matters on a rollback: the older program does not turn the frame
+  back, so a permanent entry would cut the address off from the node.
+  Only an address the node talks to takes an entry, within the kernel's limit
+  (`net.ipv4.neigh.default.gc_thresh3`, 1024 by default).
+- `uplink_hairpin`, at the uplink's egress, sees a frame whose two MACs are equal,
+  which only a frame to the node itself has, and redirects it to the uplink's
+  *ingress*. `from_uplink` then handles it exactly like one from the wire: same
+  SecurityGroup gate, same overlay arm, same NAT reversal. It runs after the host
+  firewall's egress policy. A frame that already came in by the uplink is dropped
+  instead: its address has no live target.
+
+An address outside the node's subnet (a routed pool, BGP) is never asked for: the
+router sends the packet back. The second half still applies to it.
+
+Not covered: a Kubernetes LoadBalancer address dialled by a VM on the attracting
+node (pods and host processes have it translated in the socket), IPv6 floating
+addresses dialled from the attracting node, and addresses on a floating uplink
+other than the default one, whose egress runs no program of ours.
+
 ## 5. Attraction was an election — and then it wasn't
 
 Built (2026-07-13), then **deleted** (2026-07-14). It is recorded because the

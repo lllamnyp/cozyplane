@@ -197,6 +197,147 @@ docker exec egcap sh -c ': > /tmp/cap.txt'
 check_ok "pf reaches the target through the partner route" retry 20 get pf
 check_ok "toward the partner prefix pf's source is the NAT gateway $NATIP" retry 5 seen "$NATIP"
 
+phase "a route to a PortClaim: a router in the VPC"
+# rt is the router: the remote site is a network namespace behind it, on addresses
+# the VPC does not own. Its Port must hand over what the route sends it, and is the
+# only one allowed to send from those addresses.
+SITE=192.0.2.10
+routerpod() { # routerpod <node>
+  $K apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rt
+  namespace: $NS
+  annotations: {sdn.cozystack.io/port-claim: router, sdn.cozystack.io/route-table: remote}
+spec:
+  nodeName: $1
+  terminationGracePeriodSeconds: 0
+  containers:
+  - name: c
+    image: nicolaka/netshoot
+    securityContext: {privileged: true}
+    command: [sh, -c]
+    args:
+    - |
+      ip netns add site
+      ip link add s0 type veth peer name s1
+      ip link set s1 netns site
+      ip addr add 192.0.2.1/24 dev s0
+      ip link set s0 up
+      ip -n site addr add $SITE/24 dev s1
+      ip -n site link set lo up
+      ip -n site link set s1 up
+      ip -n site route add default via 192.0.2.1
+      echo 1 > /proc/sys/net/ipv4/ip_forward
+      mkdir -p /w && echo site > /w/index.html && dd if=/dev/zero of=/w/big bs=1M count=5 2>/dev/null
+      cd /w && exec ip netns exec site python3 -m http.server 80
+EOF
+  $K -n $NS wait --for=condition=Ready pod/rt --timeout=180s >/dev/null
+}
+member() { # member <name> <node>: a pod on the table that has the route
+  $K apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: $1, namespace: $NS, annotations: {sdn.cozystack.io/vpc: v, sdn.cozystack.io/route-table: remote}}
+spec:
+  nodeName: $2
+  containers:
+  - name: c
+    image: nicolaka/netshoot
+    securityContext: {privileged: true}
+    command: [sh, -c, "mkdir -p /w && echo $1 > /w/index.html && cd /w && (socat -u UDP-RECV:9999 OPEN:/tmp/udp,creat,append &) && exec python3 -m http.server 8080"]
+EOF
+}
+$K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: PortClaim
+metadata: {name: router, namespace: $NS}
+spec: {vpcRef: {name: v}}
+---
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: RouteTable
+metadata: {name: remote, namespace: $NS}
+spec: {vpcRef: {name: v}}
+---
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: Route
+metadata: {name: site, namespace: $NS}
+spec: {routeTableRef: {name: remote}, destination: 192.0.2.0/24, target: {portClaim: {name: router}}}
+EOF
+member m1 "$W"; member m2 "$W2"
+$K -n $NS wait --for=condition=Ready pod/m1 pod/m2 --timeout=180s >/dev/null
+m() { $K -n $NS exec "$1" -- curl -s -m4 "http://$SITE/${2:-}"; }
+msite() { m "$1" | grep -q '^site$'; }
+fromsite() { $K -n $NS exec rt -- ip netns exec site curl -s -m4 "http://$1:8080/" | grep -q "^$2$"; }
+vpcip() { $K get ports -o jsonpath="{range .items[*]}{.spec.podName}{' '}{.spec.ip}{'\n'}{end}" | awk -v p="$1" '$1==p{print $2}'; }
+state() { [ "$($K -n $NS get route site -o jsonpath='{.status.state}')" = "$1" ]; }
+M1=$(vpcip m1); M2=$(vpcip m2)
+check_ok "a route to a claim nobody has bound is Unresolved" retry 15 state Unresolved
+check_fail "and its traffic is dropped" msite m1
+routerpod "$W"
+RIP=$(vpcip rt)
+check_ok "the route is Active once the router has bound its claim" retry 15 state Active
+check_ok "m1 (the router's node) reaches the site" retry 15 msite m1
+check_ok "m2 (another node) reaches the site" retry 15 msite m2
+check_ok "the site reaches m1 and sees its own address through" retry 5 fromsite "$M1" m1
+check_ok "the site reaches m2 on another node" retry 5 fromsite "$M2" m2
+$K -n $NS logs rt | grep -q "^$M2 " && pass "the site saw m2's own address $M2" || fail "the site did not see $M2: $($K -n $NS logs rt | tail -3)"
+[ "$(m m2 big | wc -c | tr -d ' ')" = 5242880 ] && pass "5 MiB from the site to another node" || fail "the 5 MiB download from the site broke"
+MTU=$($K -n $NS exec m2 -- cat /sys/class/net/eth0/mtu)
+check_ok "a full-size packet ($MTU) crosses nodes unfragmented" $K -n $NS exec m2 -- ping -c2 -W2 -M do -s $((MTU - 28)) "$RIP"
+# With s0/s1 at 1500 and the pod MTU below it, this also crosses the route itself.
+check_ok "and through the route" $K -n $NS exec m2 -- ping -c2 -W2 -M do -s $((MTU - 28)) "$SITE"
+
+# The source check. A datagram needs no answer, so the receiver tells what got in.
+got() { $K -n $NS exec "$1" -- grep -q "$2" /tmp/udp; }
+send() { $K -n $NS exec "$1" -- sh -c "ip addr add $2/32 dev lo 2>/dev/null; echo $4 | socat -u - UDP-SENDTO:$3:9999,bind=$2"; }
+$K -n $NS exec rt -- sh -c "echo from-site | ip netns exec site socat -u - UDP-SENDTO:$M2:9999" >/dev/null 2>&1
+check_ok "a datagram from the site arrives" retry 5 got m2 from-site
+send m1 192.0.2.77 "$M2" spoof-other >/dev/null 2>&1
+send rt 198.51.100.77 "$M2" spoof-unrouted >/dev/null 2>&1
+send rt "$M1" "$M2" spoof-neighbour >/dev/null 2>&1
+# Sent last and the same way, so once it arrives the ones above have had their chance.
+send rt 192.0.2.88 "$M2" routed >/dev/null 2>&1
+check_ok "the router can send from an address routed to it" retry 5 got m2 routed
+check_fail "a pod that is not the router cannot send from the site's address" got m2 spoof-other
+check_fail "the router cannot send from an address not routed to it" got m2 spoof-unrouted
+check_fail "the router cannot send from a neighbour's address" got m2 spoof-neighbour
+$K -n $NS exec rt -- ip addr del "$M1/32" dev lo >/dev/null 2>&1
+
+# SecurityGroups see the site as traffic from outside the VPC.
+sg() { # sg <ingress rules> <egress rules>
+  $K apply -f - >/dev/null <<EOF
+apiVersion: sdn.cozystack.io/v1alpha1
+kind: SecurityGroup
+metadata: {name: gated, namespace: $NS}
+spec: {vpcRef: {name: v}, ingress: [$1], egress: [$2]}
+EOF
+}
+sg "" ""
+$K -n $NS annotate pod m2 sdn.cozystack.io/security-groups=gated >/dev/null
+check_ok "a grouped pod without rules is closed to the site" retry 10 bash -c "! $K -n $NS exec rt -- ip netns exec site curl -s -m3 http://$M2:8080/"
+check_fail "and cannot reach it" msite m2
+sg '{from: {cidr: 192.0.2.0/24}, ports: [{protocol: TCP, port: 8080}]}' '{to: {cidr: 192.0.2.0/24}, ports: [{protocol: TCP, port: 80}]}'
+check_ok "a from:{cidr} rule admits the site" retry 10 fromsite "$M2" m2
+check_ok "a to:{cidr} rule lets the pod reach it" retry 10 msite m2
+$K -n $NS annotate pod m2 sdn.cozystack.io/security-groups- >/dev/null
+
+# The claim keeps the address, so the route survives the router.
+$K -n $NS delete pod rt --wait=true >/dev/null
+check_fail "without the router its route drops" msite m1
+routerpod "$W2"
+[ "$(vpcip rt)" = "$RIP" ] && pass "the router came back on another node as $RIP" || fail "the router's address changed: $RIP -> $(vpcip rt)"
+check_ok "m1 reaches the site again" retry 15 msite m1
+check_ok "m2 reaches the site again" retry 15 msite m2
+check_ok "the site reaches m1 again" retry 5 fromsite "$M1" m1
+
+$K -n $NS delete route site >/dev/null
+check_ok "deleting the route takes the grant away" retry 10 bash -c "! $K -n $NS exec rt -- ip netns exec site curl -s -m3 http://$M1:8080/"
+$K -n $NS exec rt -- sh -c "echo after-delete | ip netns exec site socat -u - UDP-SENDTO:$M1:9999" >/dev/null 2>&1
+sleep 1
+check_fail "the router's datagrams from the site no longer arrive" got m1 after-delete
+
 phase "VPCGateway transition"
 $K apply -f - >/dev/null <<EOF
 apiVersion: sdn.cozystack.io/v1alpha1

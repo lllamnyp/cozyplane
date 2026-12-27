@@ -38,6 +38,12 @@ func TestValidateRoute(t *testing.T) {
 		{"no target", sdn.RouteSpec{RouteTableRef: sdn.LocalRouteTableRef{Name: "main"}, Destination: "0.0.0.0/0"}, false},
 		{"two targets", sdn.RouteSpec{RouteTableRef: sdn.LocalRouteTableRef{Name: "main"}, Destination: "0.0.0.0/0",
 			Target: sdn.RouteTarget{NATGateway: nat.NATGateway, Internet: &sdn.RouteInternetTarget{}}}, false},
+		{"valid route to a PortClaim", sdn.RouteSpec{RouteTableRef: sdn.LocalRouteTableRef{Name: "main"}, Destination: "192.0.2.0/24",
+			Target: sdn.RouteTarget{PortClaim: &sdn.LocalPortClaimRef{Name: "router"}}}, true},
+		{"unnamed PortClaim", sdn.RouteSpec{RouteTableRef: sdn.LocalRouteTableRef{Name: "main"}, Destination: "192.0.2.0/24",
+			Target: sdn.RouteTarget{PortClaim: &sdn.LocalPortClaimRef{}}}, false},
+		{"a PortClaim and a NAT gateway", sdn.RouteSpec{RouteTableRef: sdn.LocalRouteTableRef{Name: "main"}, Destination: "192.0.2.0/24",
+			Target: sdn.RouteTarget{NATGateway: nat.NATGateway, PortClaim: &sdn.LocalPortClaimRef{Name: "router"}}}, false},
 		{"no table", sdn.RouteSpec{Destination: "0.0.0.0/0", Target: nat}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

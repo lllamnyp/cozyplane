@@ -84,10 +84,24 @@ type overlayExtEgress struct {
 	Mask    uint32
 }
 
+type overlayFloatCtKey struct {
+	_     structs.HostLayout
+	Pod   overlayAddr128
+	Peer  overlayAddr128
+	Net   uint32
+	Pport uint16
+	Rport uint16
+}
+
 type overlayFloatNet struct {
 	_    structs.HostLayout
 	Base uint32
 	Mask uint32
+}
+
+type overlayFwdPorts struct {
+	_  structs.HostLayout
+	Ip [8]overlayAddr128
 }
 
 type overlayGwEntry struct {
@@ -330,6 +344,31 @@ type overlaySgRuleKey struct {
 	Pad      uint8
 }
 
+type overlaySnatRevVal struct {
+	_        structs.HostLayout
+	To       overlayCtRevVal
+	Flags    uint32
+	LastSeen uint64
+}
+
+type overlaySnatScratchVal struct {
+	_      structs.HostLayout
+	Rk     overlayCtRevKey
+	_      [4]byte
+	Nv     overlaySnatRevVal
+	Uk     overlaySnatUseKey
+	Failed uint64
+	Port   uint16
+	_      [6]byte
+}
+
+type overlaySnatUseKey struct {
+	_      structs.HostLayout
+	Ip     overlayAddr128
+	Bridge uint32
+	Over   uint32
+}
+
 type overlaySvcFwdKey struct {
 	_      structs.HostLayout
 	Net    uint32
@@ -413,6 +452,8 @@ type overlayVpcNat struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	overlayMapBridgeFwd             = "bridge_fwd"
+	overlayMapBridgeRev             = "bridge_rev"
 	overlayMapBridges               = "bridges"
 	overlayMapCtFwd                 = "ct_fwd"
 	overlayMapCtRev                 = "ct_rev"
@@ -420,10 +461,14 @@ const (
 	overlayMapDnsIps                = "dns_ips"
 	overlayMapExtLinks              = "ext_links"
 	overlayMapFabricOf              = "fabric_of"
+	overlayMapFloatCt               = "float_ct"
+	overlayMapFloatCtScratch        = "float_ct_scratch"
 	overlayMapFloatNet              = "float_net"
+	overlayMapFloatSgScratch        = "float_sg_scratch"
 	overlayMapFloatUplinkMac        = "float_uplink_mac"
 	overlayMapFloating              = "floating"
 	overlayMapFloatingEgress        = "floating_egress"
+	overlayMapFwdSrc                = "fwd_src"
 	overlayMapGateways              = "gateways"
 	overlayMapHfAllow               = "hf_allow"
 	overlayMapHfCt                  = "hf_ct"
@@ -463,12 +508,18 @@ const (
 	overlayMapPorts                 = "ports"
 	overlayMapRemotes               = "remotes"
 	overlayMapRouteDrops            = "route_drops"
+	overlayMapRtPort                = "rt_port"
 	overlayMapSgCidr                = "sg_cidr"
 	overlayMapSgDrops               = "sg_drops"
 	overlayMapSgEgress              = "sg_egress"
 	overlayMapSgEgressCidr          = "sg_egress_cidr"
 	overlayMapSgMembers             = "sg_members"
 	overlayMapSgRules               = "sg_rules"
+	overlayMapSnatFwd               = "snat_fwd"
+	overlayMapSnatRev               = "snat_rev"
+	overlayMapSnatScratch           = "snat_scratch"
+	overlayMapSnatStats             = "snat_stats"
+	overlayMapSnatUse               = "snat_use"
 	overlayMapSvcFwd                = "svc_fwd"
 	overlayMapSvcRev                = "svc_rev"
 	overlayMapSvcVips               = "svc_vips"
@@ -480,14 +531,17 @@ const (
 	overlayProgCozyplaneEndpoint    = "cozyplane_endpoint"
 	overlayProgCozyplaneFromOverlay = "cozyplane_from_overlay"
 	overlayProgCozyplaneFromPod     = "cozyplane_from_pod"
+	overlayProgCozyplaneFromRouter  = "cozyplane_from_router"
 	overlayProgCozyplaneFromUplink  = "cozyplane_from_uplink"
 	overlayProgCozyplaneHfEgress    = "cozyplane_hf_egress"
 	overlayProgCozyplaneHfIngress   = "cozyplane_hf_ingress"
 	overlayProgCozyplaneLbDsr       = "cozyplane_lb_dsr"
 	overlayProgCozyplaneLbIngress   = "cozyplane_lb_ingress"
+	overlayProgCozyplaneMasquerade  = "cozyplane_masquerade"
 	overlayProgCozyplaneNatReverse  = "cozyplane_nat_reverse"
 	overlayProgCozyplaneToOverlay   = "cozyplane_to_overlay"
 	overlayProgCozyplaneToPod       = "cozyplane_to_pod"
+	overlayProgCozyplaneToRouter    = "cozyplane_to_router"
 	overlayProgCozyplaneVpcEgress   = "cozyplane_vpc_egress"
 )
 
@@ -536,14 +590,17 @@ type overlayProgramSpecs struct {
 	CozyplaneEndpoint    *ebpf.ProgramSpec `ebpf:"cozyplane_endpoint"`
 	CozyplaneFromOverlay *ebpf.ProgramSpec `ebpf:"cozyplane_from_overlay"`
 	CozyplaneFromPod     *ebpf.ProgramSpec `ebpf:"cozyplane_from_pod"`
+	CozyplaneFromRouter  *ebpf.ProgramSpec `ebpf:"cozyplane_from_router"`
 	CozyplaneFromUplink  *ebpf.ProgramSpec `ebpf:"cozyplane_from_uplink"`
 	CozyplaneHfEgress    *ebpf.ProgramSpec `ebpf:"cozyplane_hf_egress"`
 	CozyplaneHfIngress   *ebpf.ProgramSpec `ebpf:"cozyplane_hf_ingress"`
 	CozyplaneLbDsr       *ebpf.ProgramSpec `ebpf:"cozyplane_lb_dsr"`
 	CozyplaneLbIngress   *ebpf.ProgramSpec `ebpf:"cozyplane_lb_ingress"`
+	CozyplaneMasquerade  *ebpf.ProgramSpec `ebpf:"cozyplane_masquerade"`
 	CozyplaneNatReverse  *ebpf.ProgramSpec `ebpf:"cozyplane_nat_reverse"`
 	CozyplaneToOverlay   *ebpf.ProgramSpec `ebpf:"cozyplane_to_overlay"`
 	CozyplaneToPod       *ebpf.ProgramSpec `ebpf:"cozyplane_to_pod"`
+	CozyplaneToRouter    *ebpf.ProgramSpec `ebpf:"cozyplane_to_router"`
 	CozyplaneVpcEgress   *ebpf.ProgramSpec `ebpf:"cozyplane_vpc_egress"`
 }
 
@@ -551,6 +608,8 @@ type overlayProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type overlayMapSpecs struct {
+	BridgeFwd      *ebpf.MapSpec `ebpf:"bridge_fwd"`
+	BridgeRev      *ebpf.MapSpec `ebpf:"bridge_rev"`
 	Bridges        *ebpf.MapSpec `ebpf:"bridges"`
 	CtFwd          *ebpf.MapSpec `ebpf:"ct_fwd"`
 	CtRev          *ebpf.MapSpec `ebpf:"ct_rev"`
@@ -558,10 +617,14 @@ type overlayMapSpecs struct {
 	DnsIps         *ebpf.MapSpec `ebpf:"dns_ips"`
 	ExtLinks       *ebpf.MapSpec `ebpf:"ext_links"`
 	FabricOf       *ebpf.MapSpec `ebpf:"fabric_of"`
+	FloatCt        *ebpf.MapSpec `ebpf:"float_ct"`
+	FloatCtScratch *ebpf.MapSpec `ebpf:"float_ct_scratch"`
 	FloatNet       *ebpf.MapSpec `ebpf:"float_net"`
+	FloatSgScratch *ebpf.MapSpec `ebpf:"float_sg_scratch"`
 	FloatUplinkMac *ebpf.MapSpec `ebpf:"float_uplink_mac"`
 	Floating       *ebpf.MapSpec `ebpf:"floating"`
 	FloatingEgress *ebpf.MapSpec `ebpf:"floating_egress"`
+	FwdSrc         *ebpf.MapSpec `ebpf:"fwd_src"`
 	Gateways       *ebpf.MapSpec `ebpf:"gateways"`
 	HfAllow        *ebpf.MapSpec `ebpf:"hf_allow"`
 	HfCt           *ebpf.MapSpec `ebpf:"hf_ct"`
@@ -601,12 +664,18 @@ type overlayMapSpecs struct {
 	Ports          *ebpf.MapSpec `ebpf:"ports"`
 	Remotes        *ebpf.MapSpec `ebpf:"remotes"`
 	RouteDrops     *ebpf.MapSpec `ebpf:"route_drops"`
+	RtPort         *ebpf.MapSpec `ebpf:"rt_port"`
 	SgCidr         *ebpf.MapSpec `ebpf:"sg_cidr"`
 	SgDrops        *ebpf.MapSpec `ebpf:"sg_drops"`
 	SgEgress       *ebpf.MapSpec `ebpf:"sg_egress"`
 	SgEgressCidr   *ebpf.MapSpec `ebpf:"sg_egress_cidr"`
 	SgMembers      *ebpf.MapSpec `ebpf:"sg_members"`
 	SgRules        *ebpf.MapSpec `ebpf:"sg_rules"`
+	SnatFwd        *ebpf.MapSpec `ebpf:"snat_fwd"`
+	SnatRev        *ebpf.MapSpec `ebpf:"snat_rev"`
+	SnatScratch    *ebpf.MapSpec `ebpf:"snat_scratch"`
+	SnatStats      *ebpf.MapSpec `ebpf:"snat_stats"`
+	SnatUse        *ebpf.MapSpec `ebpf:"snat_use"`
 	SvcFwd         *ebpf.MapSpec `ebpf:"svc_fwd"`
 	SvcRev         *ebpf.MapSpec `ebpf:"svc_rev"`
 	SvcVips        *ebpf.MapSpec `ebpf:"svc_vips"`
@@ -643,6 +712,8 @@ func (o *overlayObjects) Close() error {
 //
 // It can be passed to loadOverlayObjects or ebpf.CollectionSpec.LoadAndAssign.
 type overlayMaps struct {
+	BridgeFwd      *ebpf.Map `ebpf:"bridge_fwd"`
+	BridgeRev      *ebpf.Map `ebpf:"bridge_rev"`
 	Bridges        *ebpf.Map `ebpf:"bridges"`
 	CtFwd          *ebpf.Map `ebpf:"ct_fwd"`
 	CtRev          *ebpf.Map `ebpf:"ct_rev"`
@@ -650,10 +721,14 @@ type overlayMaps struct {
 	DnsIps         *ebpf.Map `ebpf:"dns_ips"`
 	ExtLinks       *ebpf.Map `ebpf:"ext_links"`
 	FabricOf       *ebpf.Map `ebpf:"fabric_of"`
+	FloatCt        *ebpf.Map `ebpf:"float_ct"`
+	FloatCtScratch *ebpf.Map `ebpf:"float_ct_scratch"`
 	FloatNet       *ebpf.Map `ebpf:"float_net"`
+	FloatSgScratch *ebpf.Map `ebpf:"float_sg_scratch"`
 	FloatUplinkMac *ebpf.Map `ebpf:"float_uplink_mac"`
 	Floating       *ebpf.Map `ebpf:"floating"`
 	FloatingEgress *ebpf.Map `ebpf:"floating_egress"`
+	FwdSrc         *ebpf.Map `ebpf:"fwd_src"`
 	Gateways       *ebpf.Map `ebpf:"gateways"`
 	HfAllow        *ebpf.Map `ebpf:"hf_allow"`
 	HfCt           *ebpf.Map `ebpf:"hf_ct"`
@@ -693,12 +768,18 @@ type overlayMaps struct {
 	Ports          *ebpf.Map `ebpf:"ports"`
 	Remotes        *ebpf.Map `ebpf:"remotes"`
 	RouteDrops     *ebpf.Map `ebpf:"route_drops"`
+	RtPort         *ebpf.Map `ebpf:"rt_port"`
 	SgCidr         *ebpf.Map `ebpf:"sg_cidr"`
 	SgDrops        *ebpf.Map `ebpf:"sg_drops"`
 	SgEgress       *ebpf.Map `ebpf:"sg_egress"`
 	SgEgressCidr   *ebpf.Map `ebpf:"sg_egress_cidr"`
 	SgMembers      *ebpf.Map `ebpf:"sg_members"`
 	SgRules        *ebpf.Map `ebpf:"sg_rules"`
+	SnatFwd        *ebpf.Map `ebpf:"snat_fwd"`
+	SnatRev        *ebpf.Map `ebpf:"snat_rev"`
+	SnatScratch    *ebpf.Map `ebpf:"snat_scratch"`
+	SnatStats      *ebpf.Map `ebpf:"snat_stats"`
+	SnatUse        *ebpf.Map `ebpf:"snat_use"`
 	SvcFwd         *ebpf.Map `ebpf:"svc_fwd"`
 	SvcRev         *ebpf.Map `ebpf:"svc_rev"`
 	SvcVips        *ebpf.Map `ebpf:"svc_vips"`
@@ -711,6 +792,8 @@ type overlayMaps struct {
 
 func (m *overlayMaps) Close() error {
 	return _OverlayClose(
+		m.BridgeFwd,
+		m.BridgeRev,
 		m.Bridges,
 		m.CtFwd,
 		m.CtRev,
@@ -718,10 +801,14 @@ func (m *overlayMaps) Close() error {
 		m.DnsIps,
 		m.ExtLinks,
 		m.FabricOf,
+		m.FloatCt,
+		m.FloatCtScratch,
 		m.FloatNet,
+		m.FloatSgScratch,
 		m.FloatUplinkMac,
 		m.Floating,
 		m.FloatingEgress,
+		m.FwdSrc,
 		m.Gateways,
 		m.HfAllow,
 		m.HfCt,
@@ -761,12 +848,18 @@ func (m *overlayMaps) Close() error {
 		m.Ports,
 		m.Remotes,
 		m.RouteDrops,
+		m.RtPort,
 		m.SgCidr,
 		m.SgDrops,
 		m.SgEgress,
 		m.SgEgressCidr,
 		m.SgMembers,
 		m.SgRules,
+		m.SnatFwd,
+		m.SnatRev,
+		m.SnatScratch,
+		m.SnatStats,
+		m.SnatUse,
 		m.SvcFwd,
 		m.SvcRev,
 		m.SvcVips,
@@ -791,14 +884,17 @@ type overlayPrograms struct {
 	CozyplaneEndpoint    *ebpf.Program `ebpf:"cozyplane_endpoint"`
 	CozyplaneFromOverlay *ebpf.Program `ebpf:"cozyplane_from_overlay"`
 	CozyplaneFromPod     *ebpf.Program `ebpf:"cozyplane_from_pod"`
+	CozyplaneFromRouter  *ebpf.Program `ebpf:"cozyplane_from_router"`
 	CozyplaneFromUplink  *ebpf.Program `ebpf:"cozyplane_from_uplink"`
 	CozyplaneHfEgress    *ebpf.Program `ebpf:"cozyplane_hf_egress"`
 	CozyplaneHfIngress   *ebpf.Program `ebpf:"cozyplane_hf_ingress"`
 	CozyplaneLbDsr       *ebpf.Program `ebpf:"cozyplane_lb_dsr"`
 	CozyplaneLbIngress   *ebpf.Program `ebpf:"cozyplane_lb_ingress"`
+	CozyplaneMasquerade  *ebpf.Program `ebpf:"cozyplane_masquerade"`
 	CozyplaneNatReverse  *ebpf.Program `ebpf:"cozyplane_nat_reverse"`
 	CozyplaneToOverlay   *ebpf.Program `ebpf:"cozyplane_to_overlay"`
 	CozyplaneToPod       *ebpf.Program `ebpf:"cozyplane_to_pod"`
+	CozyplaneToRouter    *ebpf.Program `ebpf:"cozyplane_to_router"`
 	CozyplaneVpcEgress   *ebpf.Program `ebpf:"cozyplane_vpc_egress"`
 }
 
@@ -807,14 +903,17 @@ func (p *overlayPrograms) Close() error {
 		p.CozyplaneEndpoint,
 		p.CozyplaneFromOverlay,
 		p.CozyplaneFromPod,
+		p.CozyplaneFromRouter,
 		p.CozyplaneFromUplink,
 		p.CozyplaneHfEgress,
 		p.CozyplaneHfIngress,
 		p.CozyplaneLbDsr,
 		p.CozyplaneLbIngress,
+		p.CozyplaneMasquerade,
 		p.CozyplaneNatReverse,
 		p.CozyplaneToOverlay,
 		p.CozyplaneToPod,
+		p.CozyplaneToRouter,
 		p.CozyplaneVpcEgress,
 	)
 }

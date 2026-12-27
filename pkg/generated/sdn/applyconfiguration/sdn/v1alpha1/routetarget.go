@@ -35,6 +35,11 @@ type RouteTargetApplyConfiguration struct {
 	Internet *sdnv1alpha1.RouteInternetTarget `json:"internet,omitempty"`
 	// Blackhole drops the traffic.
 	Blackhole *sdnv1alpha1.RouteBlackholeTarget `json:"blackhole,omitempty"`
+	// PortClaim hands the traffic, addresses unchanged, to the Port of the named
+	// PortClaim: a VM of the same VPC that routes, such as a VPN gateway or a
+	// firewall. That Port may in turn send packets into the VPC whose source lies
+	// in the route's destination; no other Port may (docs/vpc-egress.md §3.4).
+	PortClaim *LocalPortClaimRefApplyConfiguration `json:"portClaim,omitempty"`
 }
 
 // RouteTargetApplyConfiguration constructs a declarative configuration of the RouteTarget type for use with
@@ -64,5 +69,13 @@ func (b *RouteTargetApplyConfiguration) WithInternet(value sdnv1alpha1.RouteInte
 // If called multiple times, the Blackhole field is set to the value of the last call.
 func (b *RouteTargetApplyConfiguration) WithBlackhole(value sdnv1alpha1.RouteBlackholeTarget) *RouteTargetApplyConfiguration {
 	b.Blackhole = &value
+	return b
+}
+
+// WithPortClaim sets the PortClaim field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the PortClaim field is set to the value of the last call.
+func (b *RouteTargetApplyConfiguration) WithPortClaim(value *LocalPortClaimRefApplyConfiguration) *RouteTargetApplyConfiguration {
+	b.PortClaim = value
 	return b
 }

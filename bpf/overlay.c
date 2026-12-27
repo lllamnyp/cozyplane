@@ -157,6 +157,9 @@ struct cozy_mac {
 #define SG_OK          0x200000  // bit 21: from_overlay already enforced security groups (TLV)
 #define NS_MARK        0x400000  // bit 22: pod-originated north-south (subject to SG); host-
                                  // originated (kubelet) reaches the bridge unmarked and exempt
+#define RT_HOP         0x800000  // bit 23: vpc_egress routed this packet to the Port it is delivered to
+#define RT_FWD         0x1000000 // bit 24: forwarded by a Port a route names as target, from_router admitted
+                                 // its source (docs/vpc-egress.md §3.4)
 #define TUN_F_GATEWAY  (1 << 23) // top bit of the Geneve VNI; real VNIs are < 2^23
 
 // Security-group identity TLV (docs/security-groups.md). The source node stamps
@@ -190,6 +193,14 @@ struct sg_geneve_opt_v1 {
 // kernel forwards it to the local pod. VPC frames are redirected by
 // from_overlay before the kernel routes them, so the MAC is immaterial there.
 #define OVERLAY_DMAC { 0x02, 0xcf, 0xcf, 0xcf, 0xcf, 0xcf }
+// A VPC frame does carry two marks there, for packets of a route to a Port
+// (docs/vpc-egress.md §5.2). They cost no bytes, unlike a Geneve option, so a
+// full-size packet still fits the underlay. Only this datapath writes them: every
+// encapsulation overwrites the MAC the pod sent.
+//   02:cf:ce:<route table id>  deliver to the Port that table routes the packet to
+//   02:cf:cd:00:00:00          forwarded by such a Port, its source is admitted
+#define RT_DMAC_HOP 0xce
+#define RT_DMAC_FWD 0xcd
 // GATEWAY_MAC is the MAC of every host veth; it must match GatewayMAC in api/sdn/v1alpha1.
 #define GATEWAY_MAC { 0x02, 0x43, 0x5a, 0x50, 0x4c, 0x4e }
 // Source MAC of host-routed overlay frames: geneve_rx drops a frame sourced from its own (shared) MAC.
@@ -482,7 +493,7 @@ struct nat_shard_key {
 };
 
 // nat_owner: {NAT address, port shard} -> the Geneve endpoint of the node whose
-// ct_rev holds those flows. The demux that keeps egress distributed.
+// snat_rev holds those flows. The demux that keeps egress distributed.
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__type(key, struct nat_shard_key);
@@ -512,6 +523,7 @@ struct {
 #define RT_INTERNET   4
 #define RT_BLACKHOLE  5
 #define RT_UNRESOLVED 6
+#define RT_PORT       7
 
 struct rt_val {
 	__u8 kind;
@@ -541,6 +553,35 @@ struct {
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } vpc_routes SEC(".maps");
+
+// rt_port: {table id, prefix} -> the VPC address of the Port the route points at,
+// for the RT_PORT entries of vpc_routes. A map of its own because vpc_routes is
+// pinned and its value has no room for an address.
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__type(key, struct lpm_key);
+	__type(value, struct addr128);
+	__uint(max_entries, 16384);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} rt_port SEC(".maps");
+
+// fwd_src: {net, prefix} -> the Ports that may send packets from an address in
+// the prefix, i.e. the targets of the VPC's routes that cover it (§3.4). A zero
+// address ends a short list.
+#define FWD_PORTS 8
+struct fwd_ports {
+	struct addr128 ip[FWD_PORTS];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__type(key, struct lpm_key);
+	__type(value, struct fwd_ports);
+	__uint(max_entries, 16384);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} fwd_src SEC(".maps");
 
 #define NAT_BASE_PORT  1024 // ports 1024..65535 are cut into blocks (§4.3)
 #define NATGW_BLOCKS   8    // active blocks a node may hold per NAT gateway
@@ -701,6 +742,7 @@ struct {
 #define RTD_UNRESOLVED     1
 #define RTD_NO_FLOATING_IP 2
 #define RTD_NO_ROUTE       3
+#define RTD_NO_PORT        4
 
 struct route_drop_key {
 	__u32 net;
@@ -807,6 +849,115 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } ct_rev SEC(".maps");
 
+// snat_rev holds the flows whose source this node rewrites, and owns their ports;
+// snat_fwd is its index for the direction that is rewritten. Keys are those of
+// ct_rev and ct_fwd. Plain hash maps, as nat_fwd/nat_rev: nothing is evicted, and
+// the agent's sweep frees the ports of finished flows (docs/internals.md).
+//
+// These are the flows of the cluster-egress masquerade: net 0 with the roles
+// inverted, vpc_ip in snat_rev and fabric_ip in snat_fwd are the remote, the rest
+// is the pod. The north-south bridge has tables of its own, bridge_rev and
+// bridge_fwd, so that neither can fill the other's.
+#define SNAT_F_REPLY     1  // the reply direction has been seen
+#define SNAT_F_FIN       2  // the client has sent a TCP FIN
+#define SNAT_F_STREAM    4  // the client sent again after a reply
+#define SNAT_F_FIN_REPLY 8  // the server has sent a TCP FIN
+#define SNAT_F_RST       16 // either has sent a TCP RST
+
+struct snat_rev_val {
+	struct ct_rev_val to; // first: flow_owner returns it
+	__u32 flags;
+	__u64 last_seen; // bpf_ktime_get_ns
+};
+
+#define SNAT_FLOWS        524288
+#define BRIDGE_FLOWS      262144
+#define SNAT_SOURCE_FLOWS 65536 // of one client address, in either pair of tables
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, struct ct_fwd_key);
+	__type(value, __u16);
+	__uint(max_entries, SNAT_FLOWS);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} snat_fwd SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, struct ct_rev_key);
+	__type(value, struct snat_rev_val);
+	__uint(max_entries, SNAT_FLOWS);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} snat_rev SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, struct ct_fwd_key);
+	__type(value, __u16);
+	__uint(max_entries, BRIDGE_FLOWS);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} bridge_fwd SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, struct ct_rev_key);
+	__type(value, struct snat_rev_val);
+	__uint(max_entries, BRIDGE_FLOWS);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} bridge_rev SEC(".maps");
+
+// snat_use counts flows by client address, and all of a table under address 0.
+// The datapath adds up the ones it made, the agent writes how many are over: with
+// one writer each, neither loses the other's update. The difference is in use.
+struct snat_use_key {
+	struct addr128 ip;
+	__u32 bridge;
+	__u32 over;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, struct snat_use_key);
+	__type(value, __u32);
+	__uint(max_entries, 262144);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} snat_use SEC(".maps");
+
+// snat_stats counters.
+#define SNATS_EXHAUSTED    0 // no free port towards the destination: dropped
+#define SNATS_TABLE_FULL   1 // no room for another flow: dropped
+#define SNATS_SOURCE_LIMIT 2 // the client has too many flows: dropped
+#define SNATS_MAX          3
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__type(key, __u32);
+	__type(value, __u64);
+	__uint(max_entries, SNATS_MAX);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} snat_stats SEC(".maps");
+
+// snat_scratch keeps flow_port off its callers' stack (see np_scratch_val).
+struct snat_scratch_val {
+	struct ct_rev_key rk;
+	struct snat_rev_val nv;
+	struct snat_use_key uk;
+	__u64 failed; // when this CPU last found no port with all its attempts
+	__u16 port;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__type(key, __u32);
+	__type(value, struct snat_scratch_val);
+	__uint(max_entries, 1);
+} snat_scratch SEC(".maps");
+
 #define CFG_GENEVE_IFINDEX 0
 #define CFG_VNI            1
 #define CFG_UPLINK_IFINDEX 2
@@ -855,6 +1006,11 @@ struct {
 // allocated port never collides with a kube-proxy NodePort.
 #define MASQ_PORT_BASE 16384
 #define MASQ_PORT_SPAN 13616
+
+// The north-south bridge's gateway ports. Its source is the link-local gateway,
+// so they need no carve-out.
+#define BRIDGE_PORT_BASE 1024
+#define BRIDGE_PORT_SPAN 64000
 
 // floating_reverse returns this when the packet is not a floating-IP reply, so
 // the caller falls through to the normal egress path.
@@ -1319,6 +1475,46 @@ struct {
 	__uint(max_entries, 131072);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } np_ct SEC(".maps");
+
+// float_ct: the UDP reply-pin of a floating IP (docs/security-groups.md). A
+// grouped pod's own UDP query leaves from its public address, and the answer
+// comes to a port no ingress rule names; TCP needs no pin, being SYN-gated.
+// Keyed by the VPC address, not the public one: a public address can move to
+// another pod, and a pin must not move with it. The value is when the pod last
+// sent (ktime ns); a pin older than FLOAT_UDP_TIMEOUT_NS admits nothing.
+#define FLOAT_UDP_TIMEOUT_NS (180ULL * 1000000000ULL)
+
+struct float_ct_key {
+	struct addr128 pod;
+	struct addr128 peer;
+	__u32 net;
+	__u16 pport; // the pod's port, network order
+	__u16 rport; // the peer's port
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__type(key, struct float_ct_key);
+	__type(value, __u64);
+	__uint(max_entries, 65536);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} float_ct SEC(".maps");
+
+// The key is built here, not on the stack: to_pod and from_pod are close to the
+// 512-byte limit.
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__type(key, __u32);
+	__type(value, struct float_ct_key);
+	__uint(max_entries, 1);
+} float_ct_scratch SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__type(key, __u32);
+	__type(value, struct sg_cidr_key);
+	__uint(max_entries, 1);
+} float_sg_scratch SEC(".maps");
 
 // np_cidr: ipBlock rules, both directions (increment 2). LPM on the queried
 // address (the SOURCE for an ingress rule, the DESTINATION for egress) with
@@ -1802,7 +1998,7 @@ static __attribute__((noinline)) int sg_egress_admit(struct sg_query *q)
 // ACK clear): the reply direction of an admitted flow carries ACK and passes
 // without a connection table, giving AWS-stateful-shaped semantics for TCP with
 // no conntrack. UDP is always gated (stateless — intra-VPC UDP between grouped
-// pods needs symmetric rules). Other protocols are never gated in v1. l4off is
+// pods needs symmetric rules); a floating IP adds a reply-pin (float_ct). Other protocols are never gated in v1. l4off is
 // the L4 header offset (34 for v4, 54 for v6, no IP options — as l4_ports).
 // Returns 1 to gate (with *dport, network order, set), 0 to skip.
 static __always_inline int sg_l4(struct __sk_buff *skb, __u8 proto, __u32 l4off, __u16 *dport)
@@ -2271,8 +2467,14 @@ static __always_inline int deliver_resolved(struct __sk_buff *skb, struct endpoi
 	return bpf_redirect_neigh(ep->ifindex, &nh, sizeof(nh), 0);
 }
 
-// arp_gateway answers a pod's ARP request for 169.254.1.1 with GATEWAY_MAC.
-static __always_inline int arp_gateway(struct __sk_buff *skb)
+// arp_answer answers two ARP requests, and leaves the rest alone:
+//   - a pod asking for its gateway, 169.254.1.1, with GATEWAY_MAC;
+//   - at the uplink's egress, this node asking for an external address the platform
+//     serves, with the uplink's own MAC (docs/floating-ha.md §4.5). Nobody else
+//     answers the node that attracts it. The kernel keeps the answer as an
+//     ordinary neighbour that expires, so none outlives this program. Other hosts
+//     are never answered, and an announcer's gratuitous request goes out.
+static __always_inline int arp_answer(struct __sk_buff *skb)
 {
 	void *data = (void *)(long)skb->data;
 	void *data_end = (void *)(long)skb->data_end;
@@ -2284,17 +2486,33 @@ static __always_inline int arp_gateway(struct __sk_buff *skb)
 	    a->htype != bpf_htons(1) || a->ptype != bpf_htons(ETH_P_IP) ||
 	    a->hlen != 6 || a->plen != 4)
 		return TC_ACT_OK;
-	if (a->tip != bpf_htonl(LINK_LOCAL_GW) || a->sip == 0)
+	__be32 sip = a->sip, tip = a->tip;
+	if (!sip || sip == tip)
+		return TC_ACT_OK; // a duplicate-address probe, or gratuitous
+	// The frame's source is GATEWAY_MAC in both answers: with equal MACs
+	// uplink_hairpin, run from the host firewall at ingress, would drop it.
+	__u8 gw[6] = GATEWAY_MAC, mac[6] = GATEWAY_MAC;
+	__u64 flags = 0;
+	if (skb->ifindex == cfg(CFG_UPLINK_IFINDEX)) {
+		if (skb->ingress_ifindex)
+			return TC_ACT_OK; // another host's request, bridged through
+		struct addr128 d;
+		v4_to_128(&d, tip);
+		if (!float_of(d) && !bpf_map_lookup_elem(&nat_addrs, &d))
+			return TC_ACT_OK;
+		__builtin_memcpy(mac, a->sha, 6);
+		flags = BPF_F_INGRESS;
+	} else if (tip != bpf_htonl(LINK_LOCAL_GW)) {
 		return TC_ACT_OK;
-	__u8 gw[6] = GATEWAY_MAC;
+	}
 	__builtin_memcpy(eth->h_dest, a->sha, 6);
 	__builtin_memcpy(eth->h_source, gw, 6);
 	__builtin_memcpy(a->tha, a->sha, 6);
-	__builtin_memcpy(a->sha, gw, 6);
+	__builtin_memcpy(a->sha, mac, 6);
 	a->op = bpf_htons(ARPOP_REPLY);
-	a->tip = a->sip;
-	a->sip = bpf_htonl(LINK_LOCAL_GW);
-	return bpf_redirect(skb->ifindex, 0);
+	a->tip = sip;
+	a->sip = tip;
+	return bpf_redirect(skb->ifindex, flags);
 }
 
 // encap sets the Geneve tunnel key and redirects to the Geneve device. tunnel_id
@@ -2408,7 +2626,7 @@ static __always_inline void nat_icmp_id(struct __sk_buff *skb, __u16 old, __u16 
 }
 
 // ---- IPv6 fabric-bridge NAT primitives -----------------------------------
-// The v6 fabric bridge reuses the bridges/ct_fwd/ct_rev maps (all addr128-keyed)
+// The v6 fabric bridge reuses the bridges/bridge_fwd/bridge_rev maps (all addr128-keyed)
 // and mirrors the v4 bridge; only the header rewrites differ, because IPv6 has no
 // L3 checksum and folds the address into every L4 pseudo-header (ICMPv6 included).
 
@@ -2703,46 +2921,330 @@ static __always_inline void emb6_rewrite(struct __sk_buff *skb, struct emb6 *e,
 	}
 }
 
-// alloc_gw_port picks a free masquerade port for a new north-south connection:
-// the reverse-lookup key {proto, gw_port, net, vpc_ip, pod_port} must be unique,
-// so probe (bounded) with BPF_NOEXIST — the insert that wins owns the port.
-static __always_inline __u16 alloc_gw_port_in(__u8 proto, __u32 net, struct addr128 vpc_ip, __u16 pod_port,
-					      struct addr128 fabric_ip, struct addr128 client_ip, __u16 client_port,
-					      __u32 port_base, __u32 port_span)
+// Ports are drawn at random. That many draws find a free one until almost all are
+// taken; a CPU that has just failed tries less, so that a flood of packets towards
+// an exhausted destination stays cheap.
+#define SNAT_ATTEMPTS       256
+#define SNAT_ATTEMPTS_AGAIN 32
+#define SNAT_FAILED_NS      1000000
+
+// The top of the bridge's port range is for the node's own connections, kubelet
+// probes first of all: pods can not take it. The node uses the rest once that is
+// taken. Likewise pods can not fill the last eighth of the bridge's table.
+#define BRIDGE_NODE_PORTS 4096
+#define BRIDGE_POD_FLOWS  (BRIDGE_FLOWS / 8 * 7)
+#define SNAT_NODE         0x100 // with the TCP flags: the node itself is the client
+
+#define TCP_F_FIN 0x01
+#define TCP_F_SYN 0x02
+#define TCP_F_RST 0x04
+#define TCP_F_ACK 0x10
+
+// tcp_flags reads a TCP segment's flags; 0 for any other protocol.
+static __always_inline __u8 tcp_flags(struct __sk_buff *skb, __u8 proto, __u32 l4off)
 {
-	__u32 base = bpf_get_prandom_u32();
-	struct ct_rev_val rv = {
-		.fabric_ip = fabric_ip,
-		.client_ip = client_ip,
-		.client_port = client_port,
-	};
-#pragma unroll
-	for (int i = 0; i < 16; i++) {
-		__u16 p = bpf_htons(port_base + ((base + i) % port_span));
-		struct ct_rev_key rk = {
-			.proto = proto,
-			.gw_port = p,
-			.net = net,
-			.vpc_ip = vpc_ip,
-			.pod_port = pod_port,
-		};
-		if (bpf_map_update_elem(&ct_rev, &rk, &rv, BPF_NOEXIST) == 0)
-			return p;
-	}
-	return 0;
+	__u8 f = 0;
+	if (proto != IPPROTO_TCP || bpf_skb_load_bytes(skb, l4off + 13, &f, 1) < 0)
+		return 0;
+	return f;
 }
 
-static __always_inline __u16 alloc_gw_port(__u8 proto, __u32 net, struct addr128 vpc_ip, __u16 pod_port,
-					   struct addr128 fabric_ip, struct addr128 client_ip, __u16 client_port)
+static __always_inline int tcp_opens(__u8 tcp)
 {
-	return alloc_gw_port_in(proto, net, vpc_ip, pod_port, fabric_ip, client_ip, client_port, 1024, 64000);
+	return (tcp & (TCP_F_SYN | TCP_F_ACK)) == TCP_F_SYN;
+}
+
+static __always_inline void snat_stat(__u32 counter)
+{
+	__u64 *v = bpf_map_lookup_elem(&snat_stats, &counter);
+	if (v)
+		__sync_fetch_and_add(v, 1);
+}
+
+// flow_touch records a packet of the flow. The agent's sweep picks the idle
+// timeout by these flags.
+static __always_inline void flow_touch(struct snat_rev_val *rv, __u8 tcp, int reply)
+{
+	__u32 f = rv->flags;
+	rv->last_seen = bpf_ktime_get_ns();
+	if (tcp & TCP_F_RST)
+		f |= SNAT_F_RST;
+	else if (tcp & TCP_F_FIN)
+		f |= reply ? SNAT_F_FIN_REPLY : SNAT_F_FIN;
+	else if (!reply && tcp_opens(tcp))
+		f = 0; // a new connection on the same ports
+	if (reply)
+		f |= SNAT_F_REPLY;
+	else if (f & SNAT_F_REPLY)
+		f |= SNAT_F_STREAM;
+	if (f != rv->flags)
+		rv->flags = f;
+}
+
+static __always_inline int snat_in_use(struct snat_scratch_val *s)
+{
+	s->uk.over = 0;
+	__u32 *made = bpf_map_lookup_elem(&snat_use, &s->uk);
+	__u32 n = made ? *made : 0;
+	s->uk.over = 1;
+	__u32 *over = bpf_map_lookup_elem(&snat_use, &s->uk);
+	return (int)(n - (over ? *over : 0));
+}
+
+static __always_inline void snat_made(struct snat_scratch_val *s)
+{
+	s->uk.over = 0;
+	__u32 *made = bpf_map_lookup_elem(&snat_use, &s->uk);
+	if (!made) {
+		__u32 none = 0;
+		bpf_map_update_elem(&snat_use, &s->uk, &none, BPF_NOEXIST);
+		made = bpf_map_lookup_elem(&snat_use, &s->uk);
+	}
+	if (made)
+		__sync_fetch_and_add(made, 1);
+}
+
+// flow_made counts a flow that has just been recorded.
+static __always_inline void flow_made(struct snat_scratch_val *s, struct ct_fwd_key *fk, __u32 bridge)
+{
+	s->uk.ip = fk->client_ip;
+	s->uk.bridge = bridge;
+	snat_made(s);
+	if (bridge) {
+		__builtin_memset(&s->uk.ip, 0, sizeof(s->uk.ip));
+		snat_made(s);
+	}
+}
+
+static __always_inline int flow_is(struct ct_rev_val *to, struct ct_fwd_key *fk, const struct addr128 *src)
+{
+	return to->client_port == fk->client_port && addr128_eq(&to->client_ip, &fk->client_ip) &&
+	       addr128_eq(&to->fabric_ip, src);
+}
+
+// flow_find looks a flow up by its forward direction and leaves its port in s->rk.
+// The index counts only while the port still belongs to this flow.
+static __always_inline struct snat_rev_val *flow_find(void *fwd, void *rev, struct snat_scratch_val *s,
+						      struct ct_fwd_key *fk, const struct addr128 *src)
+{
+	__u16 *have = bpf_map_lookup_elem(fwd, fk);
+	if (!have)
+		return NULL;
+	s->rk.gw_port = *have;
+	asm volatile("" ::: "memory");
+	struct snat_rev_val *rv = bpf_map_lookup_elem(rev, &s->rk);
+	return rv && flow_is(&rv->to, fk, src) ? rv : NULL;
+}
+
+// flow_adopt moves a flow an older agent recorded in ct_rev and ct_fwd, port and
+// all, and returns the port; 0 when there is none. Several CPUs may be at it: the
+// new index is in place before the old one goes, and whoever comes late finds the
+// flow already moved.
+static __always_inline __u16 flow_adopt(void *fwd, void *rev, struct snat_scratch_val *s, struct ct_fwd_key *fk,
+					const struct addr128 *src, __u8 tcp, __u32 bridge)
+{
+	__u16 *have = bpf_map_lookup_elem(&ct_fwd, fk);
+	if (!have)
+		return 0;
+	s->rk.gw_port = *have;
+	s->port = *have;
+	asm volatile("" ::: "memory");
+	struct ct_rev_val *old = bpf_map_lookup_elem(&ct_rev, &s->rk);
+	int made = 0;
+	if (old && flow_is(old, fk, src)) {
+		__u32 flags = s->nv.flags;
+		if (!tcp_opens(tcp))
+			s->nv.flags |= SNAT_F_REPLY; // unknown, so assume it is established
+		long err = bpf_map_update_elem(rev, &s->rk, &s->nv, BPF_NOEXIST);
+		s->nv.flags = flags;
+		if (err && err != -17) // EEXIST
+			return s->port; // no room: it stays where it is
+		made = !err;
+	}
+	if (!made) {
+		struct snat_rev_val *rv = bpf_map_lookup_elem(rev, &s->rk);
+		if (!rv || !flow_is(&rv->to, fk, src)) {
+			bpf_map_delete_elem(&ct_fwd, fk); // the port is someone else's
+			return 0;
+		}
+		flow_touch(rv, tcp, 0);
+	}
+	if (bpf_map_update_elem(fwd, fk, &s->port, BPF_ANY) != 0) {
+		if (made)
+			bpf_map_delete_elem(rev, &s->rk);
+		return s->port;
+	}
+	if (made)
+		flow_made(s, fk, bridge);
+	bpf_map_delete_elem(&ct_rev, &s->rk);
+	bpf_map_delete_elem(&ct_fwd, fk);
+	return s->port;
+}
+
+// flow_port returns the port a flow's source is rewritten to (network order),
+// allocating one for a new flow, or 0 after counting why it could not. fk is the
+// flow as it arrives, dst the address the rewritten packet goes to, src what a
+// reply is turned back into. The insert into rev that wins owns the port, and the
+// insert into fwd that wins decides which port two CPUs with the first packets of
+// one flow both use.
+static __always_inline int flow_port(void *fwd, void *rev, struct ct_fwd_key *fk, const struct addr128 *dst,
+				     const struct addr128 *src, __u32 tcp, __u32 bridge)
+{
+	__u32 zero = 0;
+	struct snat_scratch_val *s = bpf_map_lookup_elem(&snat_scratch, &zero);
+	if (!s || !fk || !dst || !src)
+		return 0;
+	s->rk.proto = fk->proto;
+	s->rk.pad = 0;
+	s->rk.net = fk->net;
+	s->rk.vpc_ip = *dst;
+	s->rk.pod_port = fk->pod_port;
+	s->rk.pad2 = 0;
+
+	struct snat_rev_val *rv = flow_find(fwd, rev, s, fk, src);
+	if (rv) {
+		flow_touch(rv, tcp, 0);
+		return s->rk.gw_port;
+	}
+
+	__u64 now = bpf_ktime_get_ns();
+	s->nv.to.fabric_ip = *src;
+	s->nv.to.client_ip = fk->client_ip;
+	s->nv.to.client_port = fk->client_port;
+	s->nv.to.pad = 0;
+	s->nv.flags = (tcp & TCP_F_RST) ? SNAT_F_RST : (tcp & TCP_F_FIN) ? SNAT_F_FIN : 0;
+	s->nv.last_seen = now;
+
+	__u16 port = flow_adopt(fwd, rev, s, fk, src, tcp, bridge);
+	if (port)
+		return port;
+	// Another CPU may have moved or made it since the first look.
+	rv = flow_find(fwd, rev, s, fk, src);
+	if (rv) {
+		flow_touch(rv, tcp, 0);
+		return s->rk.gw_port;
+	}
+
+	int node = bridge && (tcp & SNAT_NODE);
+	s->uk.bridge = bridge;
+	if (!node) {
+		s->uk.ip = fk->client_ip;
+		if (snat_in_use(s) >= SNAT_SOURCE_FLOWS) {
+			snat_stat(SNATS_SOURCE_LIMIT);
+			return 0;
+		}
+		if (bridge) {
+			__builtin_memset(&s->uk.ip, 0, sizeof(s->uk.ip));
+			if (snat_in_use(s) >= BRIDGE_POD_FLOWS) {
+				snat_stat(SNATS_TABLE_FULL);
+				return 0;
+			}
+		}
+	}
+
+	__u32 base = bridge ? BRIDGE_PORT_BASE : MASQ_PORT_BASE;
+	__u32 span = bridge ? BRIDGE_PORT_SPAN - BRIDGE_NODE_PORTS : MASQ_PORT_SPAN;
+	int attempts = now - s->failed < SNAT_FAILED_NS ? SNAT_ATTEMPTS_AGAIN : SNAT_ATTEMPTS;
+	int full = 0;
+	s->port = 0;
+	for (int i = 0; i < SNAT_ATTEMPTS; i++) {
+		if (i >= attempts)
+			break;
+		__u32 r = bpf_get_prandom_u32();
+		if (node && i < attempts / 2)
+			r = BRIDGE_PORT_BASE + BRIDGE_PORT_SPAN - BRIDGE_NODE_PORTS + r % BRIDGE_NODE_PORTS;
+		else
+			r = base + r % span;
+		s->rk.gw_port = bpf_htons(r);
+		asm volatile("" ::: "memory");
+		if (bpf_map_lookup_elem(&ct_rev, &s->rk))
+			continue; // an older flow may still be using it
+		long err = bpf_map_update_elem(rev, &s->rk, &s->nv, BPF_NOEXIST);
+		if (!err) {
+			s->port = s->rk.gw_port;
+			break;
+		}
+		if (err != -17) { // EEXIST
+			full = 1;
+			break;
+		}
+	}
+	if (!s->port) {
+		if (attempts == SNAT_ATTEMPTS)
+			s->failed = now;
+		snat_stat(full ? SNATS_TABLE_FULL : SNATS_EXHAUSTED);
+		return 0;
+	}
+	asm volatile("" ::: "memory");
+	long err = bpf_map_update_elem(fwd, fk, &s->port, BPF_NOEXIST);
+	if (err == -17) {
+		rv = flow_find(fwd, rev, s, fk, src);
+		if (rv) {
+			port = s->rk.gw_port;
+			flow_touch(rv, tcp, 0);
+			s->rk.gw_port = s->port;
+			asm volatile("" ::: "memory");
+			bpf_map_delete_elem(rev, &s->rk);
+			return port;
+		}
+		s->rk.gw_port = s->port;
+		asm volatile("" ::: "memory");
+		err = bpf_map_update_elem(fwd, fk, &s->port, BPF_ANY); // it was left over
+	}
+	if (err) {
+		bpf_map_delete_elem(rev, &s->rk);
+		snat_stat(SNATS_TABLE_FULL);
+		return 0;
+	}
+	flow_made(s, fk, bridge);
+	return s->port;
+}
+
+static __attribute__((noinline)) int masq_flow_port(struct ct_fwd_key *fk, const struct addr128 *dst,
+						    const struct addr128 *src, __u32 tcp)
+{
+	return flow_port(&snat_fwd, &snat_rev, fk, dst, src, tcp, 0);
+}
+
+static __attribute__((noinline)) int bridge_flow_port(struct ct_fwd_key *fk, const struct addr128 *dst,
+						      const struct addr128 *src, __u32 tcp)
+{
+	return flow_port(&bridge_fwd, &bridge_rev, fk, dst, src, tcp, 1);
+}
+
+// from_node marks a bridged packet the node itself has sent.
+static __always_inline __u32 from_node(struct __sk_buff *skb)
+{
+	return skb->ingress_ifindex ? 0 : SNAT_NODE;
+}
+
+// bridge_flow_port_of returns the port a bridged flow already has, for an ICMP
+// error about it.
+static __always_inline __u16 *bridge_flow_port_of(struct ct_fwd_key *fk)
+{
+	__u16 *port = bpf_map_lookup_elem(&bridge_fwd, fk);
+	return port ? port : bpf_map_lookup_elem(&ct_fwd, fk);
+}
+
+// flow_owner finds whose flow a rewritten port is. tcp carries the segment's
+// flags; an ICMP error passes touch 0, it is not a packet of the flow.
+static __always_inline struct ct_rev_val *flow_owner(void *rev, struct ct_rev_key *rk, __u8 tcp, int touch)
+{
+	struct snat_rev_val *rv = bpf_map_lookup_elem(rev, rk);
+	if (rv) {
+		if (touch)
+			flow_touch(rv, tcp, 1);
+		return &rv->to;
+	}
+	// A flow an older agent recorded, until its client sends again.
+	return bpf_map_lookup_elem(&ct_rev, rk);
 }
 
 // bridge_forward_icmp_err translates a network-emitted ICMP error (typically
 // frag-needed — the PMTU signal) toward the pod. The error is addressed to the
 // fabric IP because the pod's un-NAT'd reply carried it as source; its embedded
 // packet is that reply, fabric:pod_port -> client:client_port. Look the flow up
-// in ct_fwd (the same key its forward direction uses), then translate outer and
+// in bridge_fwd (the same key its forward direction uses), then translate outer and
 // embedded through the same NAT: the pod must see the embedded packet exactly
 // as it sent it (vpc:pod_port -> gw:gw_port) or its stack won't match a socket.
 // Errors about ICMP-echo flows are not translated (no PMTU value for pings).
@@ -2768,7 +3270,7 @@ static __always_inline int bridge_forward_icmp_err(struct __sk_buff *skb, struct
 		.client_port = e.dport,
 		.pod_port = e.sport,
 	};
-	__u16 *gw_port = bpf_map_lookup_elem(&ct_fwd, &fk);
+	__u16 *gw_port = bridge_flow_port_of(&fk);
 	if (!gw_port)
 		return TC_ACT_SHOT; // no such bridged flow
 
@@ -2806,16 +3308,9 @@ static __always_inline int bridge_forward_icmp(struct __sk_buff *skb, struct iph
 		.fabric_ip = fabric128,
 		.client_port = id,
 	};
-	__u16 gw_id;
-	__u16 *have = bpf_map_lookup_elem(&ct_fwd, &fk);
-	if (have) {
-		gw_id = *have;
-	} else {
-		gw_id = alloc_gw_port(IPPROTO_ICMP, net, vpc_ip, 0, fabric128, client128, id);
-		if (!gw_id)
-			return TC_ACT_SHOT;
-		bpf_map_update_elem(&ct_fwd, &fk, &gw_id, BPF_ANY);
-	}
+	__u16 gw_id = bridge_flow_port(&fk, &vpc_ip, &fabric128, from_node(skb));
+	if (!gw_id)
+		return TC_ACT_SHOT;
 
 	nat_addr(skb, IPPROTO_ICMP, IP_DADDR_OFF, fabric, v4_of_128(&vpc_ip));
 	nat_addr(skb, IPPROTO_ICMP, IP_SADDR_OFF, client, bpf_htonl(LINK_LOCAL_GW));
@@ -2847,7 +3342,7 @@ static __always_inline int bridge_forward(struct __sk_buff *skb, struct iphdr *i
 	// pod/external north-south, reopened by a from.cidr rule. Only NS_MARK'd
 	// (eBPF-redirected, pod-originated) traffic is gated; host-originated
 	// kubelet probes reach here via the kernel /32 route unmarked and stay
-	// exempt (invariant #7). Checked before the ct_fwd allocation so a denied
+	// exempt (invariant #7). Checked before the port allocation so a denied
 	// packet leaves no connection state.
 	if ((skb->mark & NS_MARK) && !ns_sg_admit(net, vpc_ip, client128, proto, pport)) {
 		count_sg_drop(net);
@@ -2862,16 +3357,9 @@ static __always_inline int bridge_forward(struct __sk_buff *skb, struct iphdr *i
 		.client_port = cport,
 		.pod_port = pport,
 	};
-	__u16 gw_port;
-	__u16 *have = bpf_map_lookup_elem(&ct_fwd, &fk);
-	if (have) {
-		gw_port = *have;
-	} else {
-		gw_port = alloc_gw_port(proto, net, vpc_ip, pport, fabric128, client128, cport);
-		if (!gw_port)
-			return TC_ACT_SHOT;
-		bpf_map_update_elem(&ct_fwd, &fk, &gw_port, BPF_ANY);
-	}
+	__u16 gw_port = bridge_flow_port(&fk, &vpc_ip, &fabric128, tcp_flags(skb, proto, L4_SPORT_OFF) | from_node(skb));
+	if (!gw_port)
+		return TC_ACT_SHOT;
 
 	nat_addr(skb, proto, IP_DADDR_OFF, fabric, v4_of_128(&vpc_ip));
 	nat_addr(skb, proto, IP_SADDR_OFF, client, bpf_htonl(LINK_LOCAL_GW));
@@ -2914,7 +3402,7 @@ static __always_inline int deliver_net0(struct __sk_buff *skb, struct addr128 ds
 // unreachable, time-exceeded — what makes UDP probes fail fast and traceroute
 // terminate) out to the client. The pod addressed it to the gateway because
 // the offending packet's masqueraded source was gw:gw_port; that packet is
-// embedded, so ct_rev keyed on the embedded (gw_port, vpc, pod_port) recovers
+// embedded, so bridge_rev keyed on the embedded (gw_port, vpc, pod_port) recovers
 // the client, and outer + embedded are translated back: the client's stack
 // must see its own original packet (client:client_port -> fabric:pod_port)
 // inside the error to match it to a socket. Errors about echo flows pass for
@@ -2939,7 +3427,7 @@ static __always_inline int bridge_reverse_icmp_err(struct __sk_buff *skb, struct
 		.vpc_ip = vpc128,
 		.pod_port = e.dport,
 	};
-	struct ct_rev_val *rv = bpf_map_lookup_elem(&ct_rev, &rk);
+	struct ct_rev_val *rv = flow_owner(&bridge_rev, &rk, 0, 0);
 	if (!rv)
 		return TC_ACT_OK;
 
@@ -2969,7 +3457,7 @@ static __always_inline int bridge_reverse_icmp(struct __sk_buff *skb, struct iph
 		.net = net,
 		.vpc_ip = vpc128,
 	};
-	struct ct_rev_val *rv = bpf_map_lookup_elem(&ct_rev, &rk);
+	struct ct_rev_val *rv = flow_owner(&bridge_rev, &rk, 0, 1);
 	if (!rv)
 		return TC_ACT_OK;
 
@@ -3001,7 +3489,7 @@ static __always_inline int bridge_reverse(struct __sk_buff *skb, struct iphdr *i
 		.vpc_ip = vpc128,
 		.pod_port = pport,
 	};
-	struct ct_rev_val *rv = bpf_map_lookup_elem(&ct_rev, &rk);
+	struct ct_rev_val *rv = flow_owner(&bridge_rev, &rk, tcp_flags(skb, proto, L4_SPORT_OFF), 1);
 	if (!rv)
 		return TC_ACT_OK; // no state: the kernel has no route for the gateway, drops it
 
@@ -3035,7 +3523,7 @@ static __always_inline int bridge_forward6_icmp_err(struct __sk_buff *skb, struc
 		.client_port = e.dport,
 		.pod_port = e.sport,
 	};
-	__u16 *gw_port = bpf_map_lookup_elem(&ct_fwd, &fk);
+	__u16 *gw_port = bridge_flow_port_of(&fk);
 	if (!gw_port)
 		return TC_ACT_SHOT;
 
@@ -3067,7 +3555,7 @@ static __always_inline int bridge_reverse6_icmp_err(struct __sk_buff *skb, struc
 		.vpc_ip = e.daddr,
 		.pod_port = e.dport,
 	};
-	struct ct_rev_val *rv = bpf_map_lookup_elem(&ct_rev, &rk);
+	struct ct_rev_val *rv = flow_owner(&bridge_rev, &rk, 0, 0);
 	if (!rv)
 		return TC_ACT_OK;
 
@@ -3080,7 +3568,7 @@ static __always_inline int bridge_reverse6_icmp_err(struct __sk_buff *skb, struc
 // bridge_forward6 is the v6 fabric bridge forward half, done in to_pod when a
 // packet's destination is a v6 fabric IP: DNAT fabric->VPC and masquerade the
 // client to fe80::1:gw_port, mirroring bridge_forward. The client/fabric/vpc
-// addresses are already 128-bit in `p`, and ct_fwd/ct_rev are addr128-keyed, so
+// addresses are already 128-bit in `p`, and bridge_fwd/bridge_rev are addr128-keyed, so
 // the connection table is shared with v4. TCP/UDP/ICMPv6-echo; other ICMPv6 is
 // dropped (NDP never reaches here — it is link-scoped and short-circuited).
 static __always_inline int bridge_forward6(struct __sk_buff *skb, struct pkt *p, __u32 net, struct addr128 vpc_ip)
@@ -3104,16 +3592,9 @@ static __always_inline int bridge_forward6(struct __sk_buff *skb, struct pkt *p,
 			.fabric_ip = p->dst,
 			.client_port = id,
 		};
-		__u16 gw_id;
-		__u16 *have = bpf_map_lookup_elem(&ct_fwd, &fk);
-		if (have) {
-			gw_id = *have;
-		} else {
-			gw_id = alloc_gw_port(proto, net, vpc_ip, 0, p->dst, p->src, id);
-			if (!gw_id)
-				return TC_ACT_SHOT;
-			bpf_map_update_elem(&ct_fwd, &fk, &gw_id, BPF_ANY);
-		}
+		__u16 gw_id = bridge_flow_port(&fk, &vpc_ip, &p->dst, from_node(skb));
+		if (!gw_id)
+			return TC_ACT_SHOT;
 		nat_addr6(skb, proto, IP6_DADDR_OFF, &p->dst, &vpc_ip);
 		nat_addr6(skb, proto, IP6_SADDR_OFF, &p->src, &gw);
 		nat_icmp6_id(skb, id, gw_id);
@@ -3138,16 +3619,9 @@ static __always_inline int bridge_forward6(struct __sk_buff *skb, struct pkt *p,
 		.client_port = cport,
 		.pod_port = pport,
 	};
-	__u16 gw_port;
-	__u16 *have = bpf_map_lookup_elem(&ct_fwd, &fk);
-	if (have) {
-		gw_port = *have;
-	} else {
-		gw_port = alloc_gw_port(proto, net, vpc_ip, pport, p->dst, p->src, cport);
-		if (!gw_port)
-			return TC_ACT_SHOT;
-		bpf_map_update_elem(&ct_fwd, &fk, &gw_port, BPF_ANY);
-	}
+	__u16 gw_port = bridge_flow_port(&fk, &vpc_ip, &p->dst, tcp_flags(skb, proto, L4_SPORT_OFF6) | from_node(skb));
+	if (!gw_port)
+		return TC_ACT_SHOT;
 	nat_addr6(skb, proto, IP6_DADDR_OFF, &p->dst, &vpc_ip);
 	nat_addr6(skb, proto, IP6_SADDR_OFF, &p->src, &gw);
 	nat_port6(skb, proto, L4_SPORT_OFF6, cport, gw_port);
@@ -3178,7 +3652,7 @@ static __always_inline int bridge_reverse6(struct __sk_buff *skb, struct pkt *p,
 			.net = net,
 			.vpc_ip = p->src,
 		};
-		struct ct_rev_val *rv = bpf_map_lookup_elem(&ct_rev, &rk);
+		struct ct_rev_val *rv = flow_owner(&bridge_rev, &rk, 0, 1);
 		if (!rv)
 			return TC_ACT_OK;
 		nat_addr6(skb, proto, IP6_SADDR_OFF, &p->src, &rv->fabric_ip);
@@ -3198,13 +3672,77 @@ static __always_inline int bridge_reverse6(struct __sk_buff *skb, struct pkt *p,
 		.vpc_ip = p->src,
 		.pod_port = pport,
 	};
-	struct ct_rev_val *rv = bpf_map_lookup_elem(&ct_rev, &rk);
+	struct ct_rev_val *rv = flow_owner(&bridge_rev, &rk, tcp_flags(skb, proto, L4_SPORT_OFF6), 1);
 	if (!rv)
 		return TC_ACT_OK;
 	nat_addr6(skb, proto, IP6_SADDR_OFF, &p->src, &rv->fabric_ip);
 	nat_addr6(skb, proto, IP6_DADDR_OFF, &gw, &rv->client_ip);
 	nat_port6(skb, proto, L4_DPORT_OFF6, gw_port, rv->client_port);
 	return deliver_net0(skb, rv->client_ip);
+}
+
+// float_pin records a UDP datagram a grouped pod sends from its floating IP, so
+// that float_pinned admits the answer. l4off is the L4 header offset; the caller
+// keeps out a fragment without that header. A peer an ingress rule admits gets no
+// pin: it needs none, and a pin would outlive the rule and let the clients of an
+// open service fill the map. The rules are walked here because a call to
+// sg_admit does not fit the stack.
+static __always_inline void float_pin(struct __sk_buff *skb, __u32 net, struct addr128 *pod, struct addr128 *peer, __u32 l4off)
+{
+	struct local_key mk = { .net = net, .ip = *pod };
+	struct sg_ids *m = bpf_map_lookup_elem(&sg_members, &mk);
+	if (!m || !m->id[0])
+		return; // no group: nothing gates the answer
+	__u32 zero = 0;
+	struct float_ct_key *k = bpf_map_lookup_elem(&float_ct_scratch, &zero);
+	if (!k)
+		return;
+	k->pod = *pod;
+	k->peer = *peer;
+	k->net = net;
+	if (bpf_skb_load_bytes(skb, l4off, &k->pport, 2) < 0 ||
+	    bpf_skb_load_bytes(skb, l4off + 2, &k->rport, 2) < 0)
+		return;
+	struct sg_cidr_key *ck = bpf_map_lookup_elem(&float_sg_scratch, &zero);
+	if (!ck)
+		return;
+	ck->prefixlen = SG_CIDR_FIXED + 128;
+	ck->net = net;
+	ck->proto = IPPROTO_UDP;
+	ck->addr = *peer;
+	for (int i = 0; i < SG_MAX_PER_PORT; i++) {
+		ck->group = m->id[i];
+		if (!ck->group)
+			break;
+		ck->port = k->pport;
+		if (bpf_map_lookup_elem(&sg_cidr, ck))
+			return;
+		ck->port = 0;
+		if (bpf_map_lookup_elem(&sg_cidr, ck))
+			return;
+	}
+	__u64 now = bpf_ktime_get_ns();
+	asm volatile("" ::: "memory");
+	bpf_map_update_elem(&float_ct, k, &now, BPF_ANY);
+}
+
+// float_pinned tells whether a UDP datagram to a floating IP answers one the
+// pod sent to that peer and port within FLOAT_UDP_TIMEOUT_NS.
+static __always_inline int float_pinned(struct __sk_buff *skb, __u32 net, struct addr128 *pod, struct addr128 *peer, __u32 l4off)
+{
+	__u32 zero = 0;
+	struct float_ct_key *k = bpf_map_lookup_elem(&float_ct_scratch, &zero);
+	if (!k)
+		return 0;
+	k->pod = *pod;
+	k->peer = *peer;
+	k->net = net;
+	if (bpf_skb_load_bytes(skb, l4off, &k->rport, 2) < 0 ||
+	    bpf_skb_load_bytes(skb, l4off + 2, &k->pport, 2) < 0)
+		return 0;
+	asm volatile("" ::: "memory");
+	__u64 *sent = bpf_map_lookup_elem(&float_ct, k);
+	return sent && bpf_ktime_get_ns() - *sent < FLOAT_UDP_TIMEOUT_NS;
 }
 
 // floating_forward is the inbound half of a floating IP, done in to_pod when a
@@ -3247,7 +3785,8 @@ static __always_inline int floating_forward(struct __sk_buff *skb, struct iphdr 
 	// surface, so it is gated unconditionally (external clients are never
 	// kubelet/node-originated — the fabric IP carries those). Default-deny for a
 	// grouped pod, reopened by a from.cidr rule. TCP is SYN-gated (sg_l4) for
-	// the replies to the pod's own connections (docs/security-groups.md).
+	// the replies to the pod's own connections, and a UDP one needs a pin
+	// (float_pinned); see docs/security-groups.md.
 	if (ip->frag_off & bpf_htons(0x3fff)) {
 		// sg_l4 cannot classify a fragment (MF set or a non-zero offset), so a
 		// grouped pod gets none.
@@ -3262,7 +3801,8 @@ static __always_inline int floating_forward(struct __sk_buff *skb, struct iphdr 
 	if (sg_l4(skb, proto, ETH_HLEN + 20, &dp)) {
 		struct addr128 client128;
 		v4_to_128(&client128, ip->saddr);
-		if (!ns_sg_admit(net, vpc_ip, client128, proto, dp)) {
+		if (!ns_sg_admit(net, vpc_ip, client128, proto, dp) &&
+		    !(proto == IPPROTO_UDP && float_pinned(skb, net, &vpc_ip, &client128, ETH_HLEN + 20))) {
 			count_sg_drop(net);
 			return TC_ACT_SHOT;
 		}
@@ -3290,6 +3830,8 @@ static __always_inline int floating_egress_snat(struct __sk_buff *skb, struct ip
 {
 	if (ip->ihl != 5)
 		return FLOAT_MISS;
+	// Payload stands where the ports would be.
+	int later_frag = ip->frag_off & bpf_htons(0x1fff);
 	__u8 proto = ip->protocol;
 	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP && proto != IPPROTO_ICMP)
 		return FLOAT_MISS;
@@ -3308,6 +3850,8 @@ static __always_inline int floating_egress_snat(struct __sk_buff *skb, struct ip
 	// Ungrouped pods, replies (SYN-gated) and ICMP pass inside ns_egress_ok.
 	if (!ns_egress_ok(skb, net, 0, proto, src128, dst128))
 		return TC_ACT_SHOT;
+	if (proto == IPPROTO_UDP && !later_frag)
+		float_pin(skb, net, &src128, &dst128, ETH_HLEN + 20);
 	// Floating egress leaves by the link that carries the public address — only
 	// there is that source valid for the wire.
 	__u32 uplink;
@@ -3383,79 +3927,40 @@ static __always_inline int encap_lb(struct __sk_buff *skb, __u32 node_ip,
 
 #define MASQ_MISS -1
 
-// masq_snat is the cluster-egress bpf masquerade (#10), run in from_pod at the
-// uplink-egress attachment only: a packet whose source is a (default-network)
-// pod address and whose destination is off-cluster gets its source rewritten
-// to the node IP and its port/id to an allocated masquerade port — the same
-// ct_fwd/ct_rev machinery as the north-south bridge, reused with net=0 and
-// inverted roles (vpc_ip:=remote, fabric_ip/client_ip:=pod). Ports come from
-// MASQ_PORT_BASE..+SPAN: disjoint from the host ephemeral range so reverse
-// lookups can't capture the node's own connections, and below the NodePort
-// range so an allocation never collides with one. v4-only, TCP/UDP/ICMP-echo —
-// the same practical envelope as the kernel MASQUERADE rule it replaces.
+// masq_snat is the cluster-egress bpf masquerade (#10): a packet whose source is
+// a (default-network) pod address and whose destination is off-cluster gets its
+// source rewritten to the node IP and its port/id to an allocated masquerade
+// port. Ports come from MASQ_PORT_BASE..+SPAN: disjoint from the host ephemeral
+// range so reverse lookups can't capture the node's own connections, and below
+// the NodePort range so an allocation never collides with one. TCP/UDP/ICMP-echo
+// — the same practical envelope as the kernel MASQUERADE rule it replaces. With
+// no port to give, the packet is dropped: a pod address must not leave the node.
 static __always_inline int masq_snat(struct __sk_buff *skb, struct pkt *p)
 {
-	if (!is_masq_src(p->src) || is_internal(p->dst))
-		return MASQ_MISS;
 	__u32 node_ip = cfg(CFG_MASQ_IP);
-	if (!node_ip)
-		return MASQ_MISS;
-
-	void *data = (void *)(long)skb->data, *end = (void *)(long)skb->data_end;
-	struct iphdr *ip = data + ETH_HLEN;
-	if ((void *)(ip + 1) > end || ip->ihl != 5)
-		return MASQ_MISS;
-	__u8 proto = ip->protocol;
-	__u32 osrc = ip->saddr;
-
+	__u32 osrc = v4_of_128(&p->src);
+	__u8 proto = p->proto;
+	__u16 sport, dport = 0;
 	if (proto == IPPROTO_ICMP) {
 		__u8 type;
-		__u16 id;
-		if (icmp_echo(skb, &type, &id) < 0 || type != ICMP_ECHO_REQUEST)
-			return MASQ_MISS;
-		struct ct_fwd_key fk = {
-			.proto = proto, .net = 0,
-			.client_ip = p->src, .fabric_ip = p->dst,
-			.client_port = id,
-		};
-		__u16 gw_id;
-		__u16 *have = bpf_map_lookup_elem(&ct_fwd, &fk);
-		if (have) {
-			gw_id = *have;
-		} else {
-			gw_id = alloc_gw_port_in(proto, 0, p->dst, 0, p->src, p->src, id,
-						 MASQ_PORT_BASE, MASQ_PORT_SPAN);
-			if (!gw_id)
-				return MASQ_MISS; // table full: better unmasqueraded than dropped
-			bpf_map_update_elem(&ct_fwd, &fk, &gw_id, BPF_ANY);
-		}
-		nat_addr(skb, proto, IP_SADDR_OFF, osrc, node_ip);
-		nat_icmp_id(skb, id, gw_id);
-		return TC_ACT_OK;
+		if (icmp_echo(skb, &type, &sport) < 0)
+			return TC_ACT_SHOT;
+	} else if (l4_ports(skb, &sport, &dport) < 0) {
+		return TC_ACT_SHOT;
 	}
-	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP)
-		return MASQ_MISS;
-	__u16 sport, dport;
-	if (l4_ports(skb, &sport, &dport) < 0)
-		return MASQ_MISS;
 	struct ct_fwd_key fk = {
-		.proto = proto, .net = 0,
+		.proto = proto,
 		.client_ip = p->src, .fabric_ip = p->dst,
 		.client_port = sport, .pod_port = dport,
 	};
-	__u16 gw_port;
-	__u16 *have = bpf_map_lookup_elem(&ct_fwd, &fk);
-	if (have) {
-		gw_port = *have;
-	} else {
-		gw_port = alloc_gw_port_in(proto, 0, p->dst, dport, p->src, p->src, sport,
-					   MASQ_PORT_BASE, MASQ_PORT_SPAN);
-		if (!gw_port)
-			return MASQ_MISS;
-		bpf_map_update_elem(&ct_fwd, &fk, &gw_port, BPF_ANY);
-	}
+	__u16 gw_port = masq_flow_port(&fk, &p->dst, &p->src, tcp_flags(skb, proto, L4_SPORT_OFF));
+	if (!gw_port)
+		return TC_ACT_SHOT;
 	nat_addr(skb, proto, IP_SADDR_OFF, osrc, node_ip);
-	nat_port(skb, proto, L4_SPORT_OFF, sport, gw_port);
+	if (proto == IPPROTO_ICMP)
+		nat_icmp_id(skb, sport, gw_port);
+	else
+		nat_port(skb, proto, L4_SPORT_OFF, sport, gw_port);
 	return TC_ACT_OK;
 }
 
@@ -3464,7 +3969,7 @@ static __always_inline int masq_snat(struct __sk_buff *skb, struct pkt *p)
 // conntrack (which watched the original pod-sourced flow leave through
 // FORWARD) sees a reply that matches ESTABLISHED; no INVALID drop can fire.
 // Only packets to the node IP whose port/id sits in the masquerade range and
-// hits ct_rev are touched, so the node's own traffic (host ephemeral ports
+// has an owner are touched, so the node's own traffic (host ephemeral ports
 // and NodePorts are outside the range) passes untouched. Inbound ICMP errors
 // about masqueraded flows (frag-needed: the pod's PMTU signal) are translated
 // with the same embedded-header rewrite as the bridge.
@@ -3492,7 +3997,7 @@ static __always_inline int masq_reverse(struct __sk_buff *skb, struct pkt *p)
 			.proto = proto, .gw_port = dport, .net = 0,
 			.vpc_ip = p->src, .pod_port = sport,
 		};
-		struct ct_rev_val *rv = bpf_map_lookup_elem(&ct_rev, &rk);
+		struct ct_rev_val *rv = flow_owner(&snat_rev, &rk, tcp_flags(skb, proto, L4_SPORT_OFF), 1);
 		if (!rv)
 			return MASQ_MISS;
 		nat_addr(skb, proto, IP_DADDR_OFF, odst, v4_of_128(&rv->fabric_ip));
@@ -3513,7 +4018,7 @@ static __always_inline int masq_reverse(struct __sk_buff *skb, struct pkt *p)
 			.proto = proto, .gw_port = id, .net = 0,
 			.vpc_ip = p->src,
 		};
-		struct ct_rev_val *rv = bpf_map_lookup_elem(&ct_rev, &rk);
+		struct ct_rev_val *rv = flow_owner(&snat_rev, &rk, 0, 1);
 		if (!rv)
 			return MASQ_MISS;
 		nat_addr(skb, proto, IP_DADDR_OFF, odst, v4_of_128(&rv->fabric_ip));
@@ -3538,7 +4043,7 @@ static __always_inline int masq_reverse(struct __sk_buff *skb, struct pkt *p)
 		.proto = e.proto, .gw_port = e.sport, .net = 0,
 		.vpc_ip = remote128, .pod_port = e.dport,
 	};
-	struct ct_rev_val *rv = bpf_map_lookup_elem(&ct_rev, &rk);
+	struct ct_rev_val *rv = flow_owner(&snat_rev, &rk, 0, 0);
 	if (!rv)
 		return MASQ_MISS;
 	__u32 pod = v4_of_128(&rv->fabric_ip);
@@ -3578,7 +4083,8 @@ static __always_inline int floating_forward6(struct __sk_buff *skb, struct pkt *
 	// unconditionally, SYN-gated for TCP. A fragment was already dropped above:
 	// its next header is neither TCP nor UDP.
 	__u16 dp;
-	if (sg_l4(skb, proto, ETH_HLEN + 40, &dp) && !ns_sg_admit(net, vpc_ip, p->src, proto, dp)) {
+	if (sg_l4(skb, proto, ETH_HLEN + 40, &dp) && !ns_sg_admit(net, vpc_ip, p->src, proto, dp) &&
+	    !(proto == IPPROTO_UDP && float_pinned(skb, net, &vpc_ip, &p->src, ETH_HLEN + 40))) {
 		count_sg_drop(net);
 		return TC_ACT_SHOT;
 	}
@@ -3605,6 +4111,8 @@ static __always_inline int floating_egress_snat6(struct __sk_buff *skb, struct p
 	// SG egress gates a floating pod's off-VPC traffic (the v4 twin's rationale).
 	if (!ns_egress_ok(skb, net, 1, proto, p->src, p->dst))
 		return TC_ACT_SHOT;
+	if (proto == IPPROTO_UDP) // a fragment has another next header
+		float_pin(skb, net, &p->src, &p->dst, ETH_HLEN + 40);
 	// The link that can source this address. ext_links is v4-only today:
 	// EnsureFloatingUplink returns early for a v6 address, so nothing writes a
 	// v6 entry, which leaves the node-wide cell as the v6 answer until v6
@@ -3643,71 +4151,71 @@ static __always_inline struct addr128 *masq_node6(void)
 	return n;
 }
 
+// masq_wanted reports whether the packet is one the masquerade rewrites. from_pod
+// asks at the uplink; what it turns down takes the rest of from_pod.
+static __always_inline int masq_wanted(struct __sk_buff *skb, struct pkt *p)
+{
+	if (!is_masq_src(p->src) || is_internal(p->dst))
+		return 0;
+	__u8 type;
+	__u16 a, b;
+	if (p->is_v6) {
+		if (v6_link_scoped(&p->dst)) // NDP and friends are the node's own business
+			return 0;
+		if (!masq_node6())
+			return 0;
+		if (p->proto == IPPROTO_ICMPV6)
+			return icmp6_echo(skb, &type, &a) == 0 && type == ICMP6_ECHO_REQUEST;
+		if (p->proto != IPPROTO_TCP && p->proto != IPPROTO_UDP)
+			return 0;
+		return l4_ports6(skb, &a, &b) == 0;
+	}
+	if (!cfg(CFG_MASQ_IP))
+		return 0;
+	void *data = (void *)(long)skb->data, *end = (void *)(long)skb->data_end;
+	struct iphdr *ip = data + ETH_HLEN;
+	if ((void *)(ip + 1) > end || ip->ihl != 5)
+		return 0;
+	if (p->proto == IPPROTO_ICMP)
+		return icmp_echo(skb, &type, &a) == 0 && type == ICMP_ECHO_REQUEST;
+	if (p->proto != IPPROTO_TCP && p->proto != IPPROTO_UDP)
+		return 0;
+	return l4_ports(skb, &a, &b) == 0;
+}
+
 // masq_snat6 / masq_reverse6: the v6 cluster-egress masquerade, mirroring the
-// v4 pair. Same ct tables (addr128-keyed, families coexist), same port range.
+// v4 pair. Same tables (addr128-keyed, families coexist), same port range.
 // This is what gives the gateway pod's forwarded tenant-v6 traffic (and any
 // default-network pod's v6 egress) a routable return path — pod ULAs are not
 // routable outside the cluster, exactly like the v4 pod CIDRs.
 static __always_inline int masq_snat6(struct __sk_buff *skb, struct pkt *p)
 {
-	if (!is_masq_src(p->src) || is_internal(p->dst))
-		return MASQ_MISS;
-	if (v6_link_scoped(&p->dst))
-		return MASQ_MISS; // NDP and friends are the node's own business
 	struct addr128 *node6 = masq_node6();
 	if (!node6)
-		return MASQ_MISS;
-	struct addr128 node = *node6, src = p->src;
+		return TC_ACT_SHOT;
+	struct addr128 node = *node6;
 	__u8 proto = p->proto;
-
+	__u16 sport, dport = 0;
 	if (proto == IPPROTO_ICMPV6) {
 		__u8 type;
-		__u16 id;
-		if (icmp6_echo(skb, &type, &id) < 0 || type != ICMP6_ECHO_REQUEST)
-			return MASQ_MISS;
-		struct ct_fwd_key fk = {
-			.proto = proto, .net = 0,
-			.client_ip = src, .fabric_ip = p->dst,
-			.client_port = id,
-		};
-		__u16 gw_id;
-		__u16 *have = bpf_map_lookup_elem(&ct_fwd, &fk);
-		if (have) {
-			gw_id = *have;
-		} else {
-			gw_id = alloc_gw_port_in(proto, 0, p->dst, 0, src, src, id,
-						 MASQ_PORT_BASE, MASQ_PORT_SPAN);
-			if (!gw_id)
-				return MASQ_MISS;
-			bpf_map_update_elem(&ct_fwd, &fk, &gw_id, BPF_ANY);
-		}
-		nat_addr6(skb, proto, IP6_SADDR_OFF, &src, &node);
-		nat_icmp6_id(skb, id, gw_id);
-		return TC_ACT_OK;
+		if (icmp6_echo(skb, &type, &sport) < 0)
+			return TC_ACT_SHOT;
+	} else if (l4_ports6(skb, &sport, &dport) < 0) {
+		return TC_ACT_SHOT;
 	}
-	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP)
-		return MASQ_MISS;
-	__u16 sport, dport;
-	if (l4_ports6(skb, &sport, &dport) < 0)
-		return MASQ_MISS;
 	struct ct_fwd_key fk = {
-		.proto = proto, .net = 0,
-		.client_ip = src, .fabric_ip = p->dst,
+		.proto = proto,
+		.client_ip = p->src, .fabric_ip = p->dst,
 		.client_port = sport, .pod_port = dport,
 	};
-	__u16 gw_port;
-	__u16 *have = bpf_map_lookup_elem(&ct_fwd, &fk);
-	if (have) {
-		gw_port = *have;
-	} else {
-		gw_port = alloc_gw_port_in(proto, 0, p->dst, dport, src, src, sport,
-					   MASQ_PORT_BASE, MASQ_PORT_SPAN);
-		if (!gw_port)
-			return MASQ_MISS;
-		bpf_map_update_elem(&ct_fwd, &fk, &gw_port, BPF_ANY);
-	}
-	nat_addr6(skb, proto, IP6_SADDR_OFF, &src, &node);
-	nat_port6(skb, proto, L4_SPORT_OFF6, sport, gw_port);
+	__u16 gw_port = masq_flow_port(&fk, &p->dst, &p->src, tcp_flags(skb, proto, L4_SPORT_OFF6));
+	if (!gw_port)
+		return TC_ACT_SHOT;
+	nat_addr6(skb, proto, IP6_SADDR_OFF, &p->src, &node);
+	if (proto == IPPROTO_ICMPV6)
+		nat_icmp6_id(skb, sport, gw_port);
+	else
+		nat_port6(skb, proto, L4_SPORT_OFF6, sport, gw_port);
 	return TC_ACT_OK;
 }
 
@@ -3730,7 +4238,7 @@ static __always_inline int masq_reverse6(struct __sk_buff *skb, struct pkt *p)
 			.proto = proto, .gw_port = dport, .net = 0,
 			.vpc_ip = p->src, .pod_port = sport,
 		};
-		struct ct_rev_val *rv = bpf_map_lookup_elem(&ct_rev, &rk);
+		struct ct_rev_val *rv = flow_owner(&snat_rev, &rk, tcp_flags(skb, proto, L4_SPORT_OFF6), 1);
 		if (!rv)
 			return MASQ_MISS;
 		nat_addr6(skb, proto, IP6_DADDR_OFF, &node, &rv->fabric_ip);
@@ -3751,7 +4259,7 @@ static __always_inline int masq_reverse6(struct __sk_buff *skb, struct pkt *p)
 			.proto = proto, .gw_port = id, .net = 0,
 			.vpc_ip = p->src,
 		};
-		struct ct_rev_val *rv = bpf_map_lookup_elem(&ct_rev, &rk);
+		struct ct_rev_val *rv = flow_owner(&snat_rev, &rk, 0, 1);
 		if (!rv)
 			return MASQ_MISS;
 		nat_addr6(skb, proto, IP6_DADDR_OFF, &node, &rv->fabric_ip);
@@ -3774,7 +4282,7 @@ static __always_inline int masq_reverse6(struct __sk_buff *skb, struct pkt *p)
 		.proto = e.proto, .gw_port = e.sport, .net = 0,
 		.vpc_ip = e.daddr, .pod_port = e.dport,
 	};
-	struct ct_rev_val *rv = bpf_map_lookup_elem(&ct_rev, &rk);
+	struct ct_rev_val *rv = flow_owner(&snat_rev, &rk, 0, 0);
 	if (!rv)
 		return MASQ_MISS;
 	struct addr128 pod = rv->fabric_ip;
@@ -3814,21 +4322,17 @@ static __always_inline __u32 svc_hash(const struct pkt *p, __u16 sport, __u16 dp
 	return h ^ (h >> 16);
 }
 
-// tcp_opens: a bare SYN. The flow tables below are LRU and nothing removes an
+// svc_opens: a bare SYN. The flow tables below are LRU and nothing removes an
 // entry when its connection closes, so a client that reuses a source port finds
 // what the previous connection left: a backend the Service may no longer have, a
 // reply identity since taken by another frontend, an arrival link that may be
 // gone. A SYN therefore records the reply path again, and keeps the pinned backend
 // only while it is in the row (pin_in_row). UDP has no such packet and keeps its
 // entries. IPv4 options were refused on the way here.
-static __always_inline int tcp_opens(struct __sk_buff *skb, const struct pkt *p)
+static __always_inline int svc_opens(struct __sk_buff *skb, const struct pkt *p)
 {
-	__u8 flags = 0;
-	if (p->proto != IPPROTO_TCP)
-		return 0;
-	if (bpf_skb_load_bytes(skb, (p->is_v6 ? ETH_HLEN + 40 : ETH_HLEN + 20) + 13, &flags, 1) < 0)
-		return 0;
-	return (flags & 0x02) && !(flags & 0x10);
+	__u32 l4 = p->is_v6 ? ETH_HLEN + 40 : ETH_HLEN + 20;
+	return tcp_opens(tcp_flags(skb, p->proto, l4));
 }
 
 // pin_in_row: the pinned backend is one the row still offers. A SYN may come with
@@ -3887,7 +4391,7 @@ static __always_inline int svc_forward(struct __sk_buff *skb, struct pkt *p, __u
 	struct svc_fwd_key fk = { .net = srcnet, .proto = p->proto, .cport = sport,
 				  .client = p->src, .vip = p->dst, .vport = dport };
 	struct svc_fwd_val *pin = bpf_map_lookup_elem(&svc_fwd, &fk);
-	int record = !pin || tcp_opens(skb, p);
+	int record = !pin || svc_opens(skb, p);
 	if (pin && record && !pin_in_row(sv, pin))
 		pin = NULL;
 	if (pin) {
@@ -4223,14 +4727,17 @@ struct {
 // else affected).
 struct {
 	__uint(type, BPF_MAP_TYPE_PROG_ARRAY);
-	__uint(max_entries, 8); // 0: lb_ingress (from_uplink), 1: lb_dsr
+	__uint(max_entries, 11); // 0: lb_ingress (from_uplink), 1: lb_dsr
 	                        // (from_overlay), 2: hf_ingress (host firewall,
 	                        // every host-stack fall-through), 3: hf_egress
 	                        // (node -> remote pod, from_pod's remotes hit),
 	                        // 4: vpc_egress (from_pod's route decision),
 	                        // 5: from_pod (vpc_egress hands a packet back),
 	                        // 6: nat_reverse (from_uplink, from_overlay),
-	                        // 7: endpoint (from_pod's VPCEndpoint hit)
+	                        // 7: endpoint (from_pod's VPCEndpoint hit),
+	                        // 8: from_router (from_pod's anti-spoof miss)
+	                        // 9: to_router (a route to a Port),
+	                        // 10: masquerade (from_pod at the uplink)
 	__type(key, __u32);
 	__type(value, __u32);
 } lb_prog SEC(".maps");
@@ -4315,7 +4822,7 @@ int cozyplane_lb_ingress(struct __sk_buff *skb)
 	__u16 tport;
 	asm volatile("" ::: "memory");
 	struct svc_fwd_val *pin = bpf_map_lookup_elem(&svc_fwd, &s->fk);
-	int record = !pin || tcp_opens(skb, &p);
+	int record = !pin || svc_opens(skb, &p);
 	if (pin && record && !pin_in_row(sv, pin))
 		pin = NULL;
 	if (pin) {
@@ -4466,6 +4973,35 @@ miss:
 	return TC_ACT_OK;
 }
 
+// uplink_hairpin turns a frame this node addressed to itself back into the
+// uplink's ingress, where from_uplink delivers it like one from the wire
+// (docs/floating-ha.md §4.5). The wire would lose it: no switch returns a frame
+// to its sender. Two kinds reach the uplink's egress, both with equal MACs:
+//   - to an external address the platform serves, resolved by arp_answer;
+//   - to the node's own address, from bpf_redirect_neigh: the FIB answers with
+//     the loopback, whose MACs are zero. A floating pod answering a client on its
+//     own node sends these.
+// GATEWAY_MAC as the destination tells from_uplink the frame is the node's own,
+// whatever the uplink's MAC is now. Runs last, after the host firewall. TC_ACT_OK
+// when the frame is for somebody else, or this is not the uplink's egress.
+static __always_inline int uplink_hairpin(struct __sk_buff *skb)
+{
+	if (skb->ifindex != cfg(CFG_UPLINK_IFINDEX))
+		return TC_ACT_OK;
+	void *data = (void *)(long)skb->data, *end = (void *)(long)skb->data_end;
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > end || __builtin_memcmp(eth->h_dest, eth->h_source, sizeof(eth->h_dest)))
+		return TC_ACT_OK;
+	// It came in by the uplink already: from_uplink found no live target and
+	// the kernel is forwarding it back. Once more would loop until the TTL ends.
+	if (skb->ingress_ifindex == skb->ifindex)
+		return TC_ACT_SHOT;
+	__u8 gw[6] = GATEWAY_MAC;
+	if (bpf_skb_store_bytes(skb, 0, gw, sizeof(gw), 0) < 0)
+		return TC_ACT_SHOT;
+	return bpf_redirect(skb->ifindex, BPF_F_INGRESS);
+}
+
 // cozyplane_hf_ingress: the host firewall (docs/host-firewall.md), lb_prog
 // slot 2 — tail-called (only under CFG_HF_ENABLED) from every fall-through
 // that hands a packet to this node's host stack: from_uplink / lb_ingress
@@ -4475,8 +5011,7 @@ miss:
 // traffic, which only feeds the UDP reply-pin). A tail call means a fresh
 // 512-byte stack and its own verifier budget — the policy from_pod's
 // 496-byte frame could never host inline.
-SEC("tc")
-int cozyplane_hf_ingress(struct __sk_buff *skb)
+static __always_inline int hf_verdict(struct __sk_buff *skb)
 {
 	struct pkt p;
 	if (parse_ip(skb, &p) < 0)
@@ -4579,6 +5114,13 @@ int cozyplane_hf_ingress(struct __sk_buff *skb)
 		bpf_map_update_elem(&hf_ct, &ck, &one, BPF_ANY);
 	}
 	return TC_ACT_OK;
+}
+
+SEC("tc")
+int cozyplane_hf_ingress(struct __sk_buff *skb)
+{
+	int r = hf_verdict(skb);
+	return r == TC_ACT_OK ? uplink_hairpin(skb) : r;
 }
 
 // cozyplane_hf_egress: the host firewall's egress half for node -> REMOTE POD
@@ -4771,7 +5313,7 @@ int cozyplane_lb_dsr(struct __sk_buff *skb)
 	}
 	asm volatile("" ::: "memory");
 	struct svc_rev_val *cur = bpf_map_lookup_elem(&svc_rev, &s->rk);
-	if (!cur || cur->lb != lb || tcp_opens(skb, &p)) {
+	if (!cur || cur->lb != lb || svc_opens(skb, &p)) {
 		s->rv.vip = lopt.vip;
 		s->rv.vport = lopt.vport;
 		s->rv.lb = lb;
@@ -5453,9 +5995,119 @@ static __always_inline int rt_back(struct __sk_buff *skb)
 	return TC_ACT_SHOT;
 }
 
+// encap_rt sends a packet of a route to a Port to another node, under the VPC's
+// VNI: kind RT_DMAC_HOP toward the Port, with the route table that chose it, or
+// RT_DMAC_FWD from it.
+static __always_inline int encap_rt(struct __sk_buff *skb, __u32 net, __u32 node_ip, __u8 kind, __u32 table)
+{
+	__u32 geneve = cfg(CFG_GENEVE_IFINDEX);
+	if (!geneve)
+		return TC_ACT_SHOT;
+	__u8 dmac[6] = { 0x02, 0xcf, kind, table >> 16, table >> 8, table };
+	if (bpf_skb_store_bytes(skb, 0, dmac, sizeof(dmac), 0) < 0)
+		return TC_ACT_SHOT;
+	struct bpf_tunnel_key tkey = { .tunnel_id = net, .remote_ipv4 = node_ip };
+	if (bpf_skb_set_tunnel_key(skb, &tkey, sizeof(tkey), BPF_F_ZERO_CSUM_TX) < 0)
+		return TC_ACT_SHOT;
+	return bpf_redirect(geneve, 0);
+}
+
+// rt_l4_fixed reports whether the L4 header is where the security-group checks
+// read it: they take a fixed offset, so IP options or an IPv6 extension header
+// would show them other bytes.
+static __always_inline int rt_l4_fixed(struct __sk_buff *skb, const struct pkt *p)
+{
+	if (!p->is_v6) {
+		__u8 vihl;
+		return bpf_skb_load_bytes(skb, IP_HDR_OFF, &vihl, 1) == 0 && vihl == 0x45;
+	}
+	switch (p->proto) {
+	case 0:   // hop-by-hop options
+	case 43:  // routing
+	case 44:  // fragment
+	case 51:  // authentication
+	case 60:  // destination options
+	case 135: // mobility
+		return 0;
+	}
+	return 1;
+}
+
+// rt_frag_grouped reports whether the packet is an IPv4 fragment (MF set or a
+// non-zero offset) and ip a Port in some group. sg_l4 cannot classify a fragment,
+// so on a route to a Port a grouped pod neither sends nor gets any. IPv6 fragments
+// never come this far (rt_l4_fixed).
+static __always_inline int rt_frag_grouped(struct __sk_buff *skb, const struct pkt *p, __u32 net, struct addr128 ip)
+{
+	__be16 frag = 0;
+	if (p->is_v6)
+		return 0;
+	bpf_skb_load_bytes(skb, IP_HDR_OFF + 6, &frag, 2);
+	if (!(frag & bpf_htons(0x3fff)))
+		return 0;
+	struct local_key k = { .net = net, .ip = ip };
+	struct sg_ids *m = bpf_map_lookup_elem(&sg_members, &k);
+	return m && m->id[0];
+}
+
+// cozyplane_to_router (lb_prog slot 9): hands a packet to the Port its route
+// names, addresses unchanged (docs/vpc-egress.md §3.4). Tail-called from
+// vpc_egress, whose stack has no room for it. The sender's groups decide here
+// whether the packet may leave the VPC toward the destination, as for every other
+// route; the target's groups are not asked, they are about the target's own
+// traffic.
+SEC("tc")
+int cozyplane_to_router(struct __sk_buff *skb)
+{
+	struct pkt p;
+	if (parse_ip(skb, &p) < 0)
+		return TC_ACT_SHOT;
+	__u32 ifindex = skb->ifindex;
+	__u32 *sp = bpf_map_lookup_elem(&ports, &ifindex);
+	if (!sp)
+		return TC_ACT_SHOT;
+	__u32 net = PORT_NET(*sp);
+	struct local_key pk = { .net = net, .ip = p.src };
+	__u32 *tbl = bpf_map_lookup_elem(&port_rt, &pk);
+	if (!tbl)
+		return TC_ACT_SHOT;
+	__u32 table = *tbl;
+	// rt_port holds only the RT_PORT routes, and vpc_egress has just matched one.
+	struct lpm_key rk = { .prefixlen = LPM_FULL, .scope_net = table, .addr = p.dst };
+	struct addr128 *hp = bpf_map_lookup_elem(&rt_port, &rk);
+	if (!hp) {
+		route_drop(net, RTD_NO_PORT);
+		return TC_ACT_SHOT;
+	}
+	struct addr128 hop = *hp;
+	if (!rt_l4_fixed(skb, &p))
+		return TC_ACT_SHOT;
+	if (rt_frag_grouped(skb, &p, net, p.src) || !ns_egress_ok(skb, net, p.is_v6, p.proto, p.src, p.dst)) {
+		count_sg_drop(net);
+		return TC_ACT_SHOT;
+	}
+	struct endpoint *ep = local_of(net, hop);
+	if (ep) {
+		// The target's own packet to a destination routed to it: it would
+		// come straight back.
+		if (ep->ifindex == ifindex) {
+			route_drop(net, RTD_NO_PORT);
+			return TC_ACT_SHOT;
+		}
+		skb->mark |= RT_HOP;
+		return deliver_local(skb, ep);
+	}
+	__u32 *node = remote_of(net, hop);
+	if (!node) {
+		route_drop(net, RTD_NO_PORT);
+		return TC_ACT_SHOT;
+	}
+	return encap_rt(skb, net, *node, RT_DMAC_HOP, table);
+}
+
 // cozyplane_vpc_egress (lb_prog slot 4): the route decision for a VPC Port's
 // off-VPC or peered packet (docs/vpc-egress.md §3, §5.2). It acts on nat,
-// internet, blackhole and unresolved routes; everything else goes back to
+// internet, port, blackhole and unresolved routes; everything else goes back to
 // from_pod unchanged.
 SEC("tc")
 int cozyplane_vpc_egress(struct __sk_buff *skb)
@@ -5494,6 +6146,8 @@ int cozyplane_vpc_egress(struct __sk_buff *skb)
 	__u32 natgw = r->natgw;
 	if (kind == RT_LOCAL || kind == RT_PEER)
 		return rt_back(skb);
+	if (kind == RT_PORT)
+		bpf_tail_call(skb, &lb_prog, 9);
 	if (kind == RT_NAT)
 		return p.is_v6 ? nat_snat6(skb, &p, srcnet, natgw) : nat_snat(skb, &p, srcnet, natgw);
 	if (kind == RT_INTERNET) {
@@ -5517,6 +6171,76 @@ int cozyplane_vpc_egress(struct __sk_buff *skb)
 	}
 	route_drop(srcnet, RTD_UNRESOLVED);
 	return TC_ACT_SHOT;
+}
+
+// cozyplane_from_router (lb_prog slot 8): a VPC Port's packet whose source is not
+// the Port's own address, tail-called from from_pod's anti-spoof check
+// (docs/vpc-egress.md §3.4). It goes on only when
+//   - the source lies in a destination that a route of this VPC sends to this
+//     very Port, so what the Port forwards is what it was given to route;
+//   - the source is nobody's inside: not an address of the VPC or of a peer, not
+//     the cluster's, not link-local. A route such as 0.0.0.0/0 covers them all;
+//   - the destination is an address of the same VPC: not a peer, which routes
+//     nothing to this Port, and not the outside.
+// Everything else is the spoofing it looks like, dropped and counted as such. The
+// destination's groups judge the packet in to_pod.
+SEC("tc")
+int cozyplane_from_router(struct __sk_buff *skb)
+{
+	struct pkt p;
+	if (parse_ip(skb, &p) < 0)
+		return TC_ACT_SHOT;
+	__u32 ifindex = skb->ifindex;
+	__u32 *sp = bpf_map_lookup_elem(&ports, &ifindex);
+	if (!sp)
+		return TC_ACT_SHOT;
+	__u32 net = PORT_NET(*sp);
+	if (!net || (*sp & PORT_F_GATEWAY))
+		return TC_ACT_SHOT;
+
+	int ok = 0;
+	struct lpm_key k = { .prefixlen = LPM_FULL, .scope_net = net, .addr = p.src };
+	struct fwd_ports *f = bpf_map_lookup_elem(&fwd_src, &k);
+	if (f) {
+		for (int i = 0; i < FWD_PORTS; i++) {
+			if (addr128_zero(&f->ip[i]))
+				break;
+			struct endpoint *ep = local_of(net, f->ip[i]);
+			if (ep && ep->ifindex == ifindex) {
+				ok = 1;
+				break;
+			}
+		}
+	}
+	if (ok && p.is_v6) {
+		// Link-local, multicast, unspecified and loopback.
+		if (v6_link_scoped(&p.src) || (p.src.b[0] == 0 && p.src.b[1] == 0))
+			ok = 0;
+	} else if (ok) {
+		// 0/8, 127/8, 169.254/16 (the pod's gateway and the ServiceVIP
+		// loopback among them), multicast and above.
+		__u32 a = bpf_ntohl(v4_of_128(&p.src));
+		__u8 top = a >> 24;
+		if (top == 0 || top == 127 || top >= 224 || (a >> 16) == 0xa9fe)
+			ok = 0;
+	}
+	if (!ok || net_of(&networks, net, p.src) || is_internal(p.src) || !rt_l4_fixed(skb, &p) ||
+	    net_of(&networks, net, p.dst) != net) {
+		__u64 *d = bpf_map_lookup_elem(&sg_drops, &net);
+		if (d)
+			(*d)++;
+		return TC_ACT_SHOT;
+	}
+
+	struct endpoint *l = local_of(net, p.dst);
+	if (l) {
+		skb->mark |= RT_FWD;
+		return deliver_local(skb, l);
+	}
+	__u32 *node = remote_of(net, p.dst);
+	if (!node)
+		return TC_ACT_SHOT;
+	return encap_rt(skb, net, *node, RT_DMAC_FWD, 0);
 }
 
 // cozyplane_endpoint: a VPC pod's packet to a VPCEndpoint address
@@ -5576,7 +6300,7 @@ int cozyplane_endpoint(struct __sk_buff *skb)
 	struct svc_fwd_key fk = { .net = net, .proto = p.proto, .cport = sport,
 				  .client = p.src, .vip = p.dst, .vport = dport };
 	struct svc_fwd_val *pin = bpf_map_lookup_elem(&svc_fwd, &fk);
-	int record = !pin || tcp_opens(skb, &p);
+	int record = !pin || svc_opens(skb, &p);
 	if (pin && record && !pin_in_row(sv, pin))
 		pin = NULL;
 	if (pin) {
@@ -5625,6 +6349,19 @@ int cozyplane_endpoint(struct __sk_buff *skb)
 	return r;
 }
 
+// cozyplane_masquerade (lb_prog slot 10): the cluster-egress masquerade, reached
+// from from_pod at the uplink for the packets masq_wanted accepts. A program of
+// its own for the stack: from_pod has no room for a flow's keys and value.
+SEC("tc")
+int cozyplane_masquerade(struct __sk_buff *skb)
+{
+	struct pkt p;
+	if (parse_ip(skb, &p) < 0)
+		return TC_ACT_SHOT;
+	int m = p.is_v6 ? masq_snat6(skb, &p) : masq_snat(skb, &p);
+	return m == TC_ACT_OK ? uplink_hairpin(skb) : m;
+}
+
 SEC("tc")
 int cozyplane_from_pod(struct __sk_buff *skb)
 {
@@ -5634,7 +6371,7 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 
 	struct pkt p;
 	if (parse_ip(skb, &p) < 0)
-		return arp_gateway(skb);
+		return arp_answer(skb);
 
 	__u32 ifindex = skb->ifindex;
 	__u32 srcnet = 0, is_gw = 0;
@@ -5648,10 +6385,9 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 	// (#10). A kernel-forwarded pod packet leaving the cluster gets SNAT'd
 	// here instead of by an iptables MASQUERADE rule. Everything else (node
 	// traffic, geneve encap, floated egress with its public source) misses.
-	if (ifindex == cfg(CFG_UPLINK_IFINDEX)) {
-		int m = p.is_v6 ? masq_snat6(skb, &p) : masq_snat(skb, &p);
-		if (m != MASQ_MISS)
-			return m;
+	if (ifindex == cfg(CFG_UPLINK_IFINDEX) && masq_wanted(skb, &p)) {
+		bpf_tail_call(skb, &lb_prog, 10);
+		return TC_ACT_SHOT; // a pod address must not leave the node
 	}
 
 	// A v6 VPC pod's reply to fe80::1 is the return half of the v6 fabric bridge:
@@ -5682,12 +6418,15 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 	// origin veth: the source must own the address it claims — locals[{srcnet,
 	// p.src}] must resolve to THIS veth. A forged co-VPC IP maps to a different
 	// veth (or nothing); drop it before it can influence any downstream
-	// identity decision. Gateway legs are exempt (they forward off-VPC sources).
+	// identity decision. Gateway legs are exempt (they forward off-VPC sources),
+	// and from_router lets the target of a route forward from that route's
+	// destination (docs/vpc-egress.md §3.4); it drops everything else.
 	// Inline, no callee (from_pod's 496-byte frame; the 544 lesson); the drop
 	// counts against the per-VPC sg_drops counter.
 	if (srcnet && !is_gw) {
 		struct endpoint *self = local_of(srcnet, p.src);
 		if (!self || self->ifindex != ifindex) {
+			bpf_tail_call(skb, &lb_prog, 8);
 			__u64 *d = bpf_map_lookup_elem(&sg_drops, &srcnet);
 			if (d)
 				(*d)++;
@@ -6000,6 +6739,35 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 	// pins its reply inside hf_ingress. A tail call costs from_pod no stack.
 	if (HF_ARMED())
 		bpf_tail_call(skb, &lb_prog, 2);
+	return uplink_hairpin(skb);
+}
+
+// to_pod_routed delivers a packet of a route to a Port (docs/vpc-egress.md §3.4).
+// Toward the target (RT_HOP) the sender's groups have already judged it. From the
+// target (RT_FWD) it comes from outside the VPC, so the destination's groups judge
+// it like any other north-south source: only a from:{cidr} rule admits it. TCP is
+// SYN-gated and a grouped pod gets no fragments, as on a floating IP.
+static __always_inline int to_pod_routed(struct __sk_buff *skb, struct pkt *p, __u32 routed)
+{
+	__u32 ifindex = skb->ifindex;
+	__u32 *dp = bpf_map_lookup_elem(&ports, &ifindex);
+	__u32 net = dp ? PORT_NET(*dp) : 0;
+	if (!net)
+		return TC_ACT_SHOT;
+	if (routed & RT_FWD) {
+		if (rt_frag_grouped(skb, p, net, p->dst)) {
+			count_sg_drop(net);
+			return TC_ACT_SHOT;
+		}
+		__u16 dport;
+		__u32 l4off = p->is_v6 ? (ETH_HLEN + 40) : (ETH_HLEN + 20);
+		if (sg_l4(skb, p->proto, l4off, &dport) &&
+		    !ns_sg_admit(net, p->dst, p->src, p->proto, dport)) {
+			count_sg_drop(net);
+			return TC_ACT_SHOT;
+		}
+	}
+	count_dir(net, skb->len, 1);
 	return TC_ACT_OK;
 }
 
@@ -6012,6 +6780,13 @@ int cozyplane_to_pod(struct __sk_buff *skb)
 	struct pkt p;
 	if (parse_ip(skb, &p) < 0)
 		return TC_ACT_OK;
+
+	// A packet of a route to a Port (docs/vpc-egress.md §3.4). Its outside
+	// address must meet none of the lookups below: a floating IP or a fabric IP
+	// may well equal it.
+	__u32 routed = skb->mark & (RT_HOP | RT_FWD);
+	if (routed)
+		return to_pod_routed(skb, &p, routed);
 
 	// The split-horizon resolver's DNS reply re-enters the pod here; un-NAT it
 	// before the bridge below would masquerade it to the gateway address.
@@ -6274,6 +7049,33 @@ int cozyplane_from_overlay(struct __sk_buff *skb)
 		return TC_ACT_OK;
 	}
 
+	// A packet of a route to a Port, marked in the inner MAC by encap_rt.
+	__u8 dmac[6];
+	if (bpf_skb_load_bytes(skb, 0, dmac, sizeof(dmac)) == 0 && !gw &&
+	    dmac[0] == 0x02 && dmac[1] == 0xcf && (dmac[2] == RT_DMAC_HOP || dmac[2] == RT_DMAC_FWD)) {
+		struct local_key to = { .net = vni, .ip = p.dst };
+		__u32 table = 0, mark = RT_FWD;
+		if (dmac[2] == RT_DMAC_HOP) {
+			table = (__u32)dmac[3] << 16 | (__u32)dmac[4] << 8 | dmac[5];
+			struct lpm_key rk = { .prefixlen = LPM_FULL, .scope_net = table, .addr = p.dst };
+			struct addr128 *hop = bpf_map_lookup_elem(&rt_port, &rk);
+			if (!hop)
+				return TC_ACT_SHOT;
+			to.ip = *hop;
+			mark = RT_HOP;
+		}
+		struct endpoint *rep = bpf_map_lookup_elem(&locals, &to);
+		if (rep) {
+			skb->mark |= mark;
+			return deliver_local(skb, rep);
+		}
+		// Moved to another node by a live migration.
+		__u32 *moved = bpf_map_lookup_elem(&migrate_fwd, &to);
+		if (moved)
+			return encap_rt(skb, vni, *moved, dmac[2], table);
+		return TC_ACT_SHOT;
+	}
+
 	// A local pod in this VPC (intra-VPC, peered, or a gateway->tenant reply).
 	// The lookup is 128-bit, so a v6 VPC pod is delivered exactly like a v4 one.
 	struct endpoint *ep = local_of(vni, p.dst);
@@ -6414,8 +7216,15 @@ int cozyplane_from_uplink(struct __sk_buff *skb)
 	// A frame addressed to another host's MAC is not ours. An L2 fabric that
 	// floods (an OCI VLAN does) hands every node the frames for an address
 	// another node attracts; handling them would deliver one copy per node.
-	if (skb->pkt_type == PACKET_OTHERHOST)
-		return TC_ACT_OK;
+	// GATEWAY_MAC marks the node's own frame, turned back by uplink_hairpin.
+	if (skb->pkt_type == PACKET_OTHERHOST) {
+		void *data = (void *)(long)skb->data, *end = (void *)(long)skb->data_end;
+		struct ethhdr *eth = data;
+		__u8 gw[6] = GATEWAY_MAC;
+		if ((void *)(eth + 1) > end || __builtin_memcmp(eth->h_dest, gw, sizeof(gw)))
+			return TC_ACT_OK;
+		bpf_skb_change_type(skb, PACKET_HOST);
+	}
 
 	struct iphdr *ip;
 	if (parse_ipv4(skb, &ip) < 0) {
