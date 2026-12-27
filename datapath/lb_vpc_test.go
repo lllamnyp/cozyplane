@@ -262,7 +262,9 @@ func TestLBIngressSelectsAgainWhenThePinnedBackendIsGone(t *testing.T) {
 		t.Fatalf("svc_fwd: %v", err)
 	}
 
-	if ret, _ := lbVPCRun(t, coll); ret != lbVPCActShot {
+	// A packet of the established connection: a SYN would select at once.
+	mid := svcPinFrame(lbVPCClient, lbVPCFrontend, lbVPCCliPort, lbVPCPort, svcPinAck)
+	if ret, _ := svcPinRun(t, coll, "cozyplane_lb_ingress", mid); ret != lbVPCActShot {
 		t.Errorf("first packet: verdict %d, want drop (%d)", ret, lbVPCActShot)
 	}
 	var pin overlaySvcFwdVal
@@ -275,6 +277,19 @@ func TestLBIngressSelectsAgainWhenThePinnedBackendIsGone(t *testing.T) {
 	fabric, _ := addr128(lbVPCFabric)
 	if err := coll.Maps["svc_fwd"].Lookup(&key, &pin); err != nil || pin.Backend != fabric {
 		t.Errorf("pin after selecting again = %+v (err %v), want the row's backend", pin, err)
+	}
+}
+
+// A new connection does not pay a packet for the backend the previous one went to.
+func TestLBIngressDeliversTheFirstSynWhenThePinnedBackendIsGone(t *testing.T) {
+	coll := lbVPCLoad(t)
+	lbVPCAdmit(t, coll)
+	lbVPCHost(t, coll)
+	key := lbVPCFwdKey()
+	gone := overlaySvcFwdVal{Backend: svcPinAddr(net.ParseIP("10.244.9.9")), Tport: htons(lbVPCTarget)}
+	svcPinPut(t, coll, "svc_fwd", &key, &gone)
+	if ret, _ := lbVPCRun(t, coll); ret != lbVPCActRedirect {
+		t.Errorf("verdict %d, want delivery (%d)", ret, lbVPCActRedirect)
 	}
 }
 

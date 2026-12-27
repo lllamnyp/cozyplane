@@ -192,6 +192,23 @@ is therefore sourced only by the node that attracted it, exactly as under
   has no home on any node, the packet that finds this out is dropped and takes
   the pin with it, and the next one selects from the current set. This holds
   in every mode, for a local backend too.
+- **A client port used again.** The entries of a closed connection stay until
+  the LRU evicts them, and a client behind NAT returns to the same port soon.
+  By then the backend may have left the Service, the arrival link may have
+  been recreated under another index, and the `svc_rev` entry may belong to
+  another frontend of the same backend. A SYN therefore writes the arrival
+  link (`lb_ingress`) and the frontend (`lb_dsr`) again, and keeps the pinned
+  backend only if the current set still has it. A SYN with the ports of an
+  open connection, such as a retransmission, looks the same, so it moves
+  nothing whose backend is still offered; with ClientIP affinity it follows
+  the client's current backend, so there it can still move the open
+  connection. A Service with more backends than a row holds may drop a live
+  one from the row, and a SYN then selects another. Limits: a SYN with the
+  ports of an open connection which arrives on another link moves its replies
+  to that link; one client port talking to one pod through two frontends at
+  once keeps only the later one, as the `svc_rev` key does not name the
+  frontend; UDP keeps its pin and its arrival link for as long as packets
+  come.
 - **A receiving node that changes** (the announcer fails over): the new node
   has no pin and selects again. `lb_dsr` rewrites `lb_via` when a flow arrives
   from a different node, so replies follow.
