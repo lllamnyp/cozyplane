@@ -42,6 +42,15 @@ type VPCSpec struct {
 	// controller default.
 	// +optional
 	MTU int32 `json:"mtu,omitempty"`
+
+	// DNSServers are the resolvers of the VPC, at most three, tried in order on
+	// port 53. They answer every name outside the cluster domain in place of
+	// the node's resolvers, with no fallback to those. An address inside CIDRs
+	// is a pod or a VM of this VPC; any other address must be public
+	// (docs/services-in-vpc.md).
+	// +optional
+	// +listType=atomic
+	DNSServers []string `json:"dnsServers,omitempty"`
 }
 
 // A VPC's way OUT (and in) is not declared here: it is a VPCGateway, which is a

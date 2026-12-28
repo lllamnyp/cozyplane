@@ -3635,6 +3635,26 @@ func schema_cozyplane_api_sdn_v1alpha1_VPCSpec(ref common.ReferenceCallback) com
 							Format:      "int32",
 						},
 					},
+					"dnsServers": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "DNSServers are the resolvers of the VPC, at most three, tried in order on port 53. They answer every name outside the cluster domain in place of the node's resolvers, with no fallback to those. An address inside CIDRs is a pod or a VM of this VPC; any other address must be public (docs/services-in-vpc.md).",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: "",
+										Type:    []string{"string"},
+										Format:  "",
+									},
+								},
+							},
+						},
+					},
 				},
 			},
 		},

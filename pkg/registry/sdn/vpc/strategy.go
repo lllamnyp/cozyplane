@@ -23,6 +23,7 @@ import (
 	"slices"
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
+	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
@@ -134,6 +135,38 @@ func validateVPCSpec(vpc *sdn.VPC) field.ErrorList {
 		errs = append(errs, field.Invalid(field.NewPath("spec", "mtu"), m,
 			"must be 0 (the controller default) or between 576 and 65535"))
 	}
+	return append(errs, validateDNSServers(vpc)...)
+}
+
+// maxDNSServers is how many nameservers a resolv.conf holds.
+const maxDNSServers = 3
+
+// validateDNSServers checks spec.dnsServers. The resolver queries a server
+// outside the VPC from the node, past the VPC's gateways, so a private address
+// there would be the node's or the cluster's, not the tenant's to query
+// (docs/services-in-vpc.md).
+func validateDNSServers(vpc *sdn.VPC) field.ErrorList {
+	var errs field.ErrorList
+	path := field.NewPath("spec", "dnsServers")
+
+	servers := vpc.Spec.DNSServers
+	if len(servers) > maxDNSServers {
+		return append(errs, field.TooMany(path, len(servers), maxDNSServers))
+	}
+	for i, server := range servers {
+		p := path.Index(i)
+		ip := net.ParseIP(server)
+		switch {
+		case ip == nil:
+			errs = append(errs, field.Invalid(p, server, "not a valid IP address"))
+		case ip.String() != server:
+			errs = append(errs, field.Invalid(p, server, "must be in canonical form ("+ip.String()+")"))
+		case slices.Contains(servers[:i], server):
+			errs = append(errs, field.Duplicate(p, server))
+		case !sdnv1alpha1.CIDRsContain(vpc.Spec.CIDRs, ip) && !sdnv1alpha1.IsPublicIP(ip):
+			errs = append(errs, field.Invalid(p, server, "must be an address inside spec.cidrs or a public one"))
+		}
+	}
 	return errs
 }
 
@@ -159,7 +192,8 @@ func (vpcStrategy) Canonicalize(obj runtime.Object) {
 func (vpcStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
 	newVPC := obj.(*sdn.VPC)
 	oldVPC := old.(*sdn.VPC)
-	if slices.Equal(newVPC.Spec.CIDRs, oldVPC.Spec.CIDRs) && newVPC.Spec.MTU == oldVPC.Spec.MTU {
+	if slices.Equal(newVPC.Spec.CIDRs, oldVPC.Spec.CIDRs) && newVPC.Spec.MTU == oldVPC.Spec.MTU &&
+		slices.Equal(newVPC.Spec.DNSServers, oldVPC.Spec.DNSServers) {
 		return field.ErrorList{}
 	}
 	return validateVPCSpec(newVPC)

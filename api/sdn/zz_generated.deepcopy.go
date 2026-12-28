@@ -1991,6 +1991,11 @@ func (in *VPCSpec) DeepCopyInto(out *VPCSpec) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.DNSServers != nil {
+		in, out := &in.DNSServers, &out.DNSServers
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	return
 }
 

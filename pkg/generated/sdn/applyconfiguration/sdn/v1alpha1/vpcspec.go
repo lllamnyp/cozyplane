@@ -29,6 +29,12 @@ type VPCSpecApplyConfiguration struct {
 	// MTU is the MTU advertised to ports in this VPC. Zero selects the
 	// controller default.
 	MTU *int32 `json:"mtu,omitempty"`
+	// DNSServers are the resolvers of the VPC, at most three, tried in order on
+	// port 53. They answer every name outside the cluster domain in place of
+	// the node's resolvers, with no fallback to those. An address inside CIDRs
+	// is a pod or a VM of this VPC; any other address must be public
+	// (docs/services-in-vpc.md).
+	DNSServers []string `json:"dnsServers,omitempty"`
 }
 
 // VPCSpecApplyConfiguration constructs a declarative configuration of the VPCSpec type for use with
@@ -52,5 +58,15 @@ func (b *VPCSpecApplyConfiguration) WithCIDRs(values ...string) *VPCSpecApplyCon
 // If called multiple times, the MTU field is set to the value of the last call.
 func (b *VPCSpecApplyConfiguration) WithMTU(value int32) *VPCSpecApplyConfiguration {
 	b.MTU = &value
+	return b
+}
+
+// WithDNSServers adds the given value to the DNSServers field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the DNSServers field.
+func (b *VPCSpecApplyConfiguration) WithDNSServers(values ...string) *VPCSpecApplyConfiguration {
+	for i := range values {
+		b.DNSServers = append(b.DNSServers, values[i])
+	}
 	return b
 }

@@ -80,6 +80,54 @@ func TestValidateVPCSpec(t *testing.T) {
 	}
 }
 
+func TestValidateDNSServers(t *testing.T) {
+	s := newStrategyForTest(t)
+	cases := []struct {
+		name    string
+		servers []string
+		wantErr bool
+	}{
+		{"none", nil, false},
+		{"in the VPC", []string{"10.10.0.53"}, false},
+		{"in the VPC, v6", []string{"fd00:a::53"}, false},
+		{"public", []string{"192.0.2.5", "2001:db8::53"}, false},
+		{"three", []string{"10.10.0.53", "10.10.0.54", "192.0.2.5"}, false},
+
+		{"four", []string{"10.10.0.1", "10.10.0.2", "10.10.0.3", "10.10.0.4"}, true},
+		{"private, outside the VPC", []string{"10.20.0.53"}, true},
+		{"one good one private", []string{"192.0.2.5", "192.168.0.1"}, true},
+		{"a name", []string{"dns.example.org"}, true},
+		{"with a port", []string{"10.10.0.53:53"}, true},
+		{"empty", []string{""}, true},
+		{"not canonical v6", []string{"FD00:a::53"}, true},
+		{"v4-mapped v6", []string{"::ffff:192.0.2.5"}, true},
+		{"duplicate", []string{"10.10.0.53", "10.10.0.53"}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			obj := vpcWith([]string{"10.10.0.0/16", "fd00:a::/64"}, 0)
+			old := obj.DeepCopy()
+			obj.Spec.DNSServers = c.servers
+			if errs := s.Validate(context.Background(), obj); (len(errs) != 0) != c.wantErr {
+				t.Fatalf("create: rejected = %v, want %v: %v", len(errs) != 0, c.wantErr, errs)
+			}
+			if errs := s.ValidateUpdate(context.Background(), obj, old); (len(errs) != 0) != c.wantErr {
+				t.Fatalf("update: rejected = %v, want %v: %v", len(errs) != 0, c.wantErr, errs)
+			}
+		})
+	}
+
+	// Shrinking the CIDRs must not leave a server behind that the nodes would
+	// then query on their own network.
+	old := vpcWith([]string{"10.10.0.0/16", "10.20.0.0/16"}, 0)
+	old.Spec.DNSServers = []string{"10.20.0.53"}
+	moved := old.DeepCopy()
+	moved.Spec.CIDRs = []string{"10.10.0.0/16"}
+	if errs := s.ValidateUpdate(context.Background(), moved, old); len(errs) == 0 {
+		t.Fatal("a CIDR change that puts a server outside the VPC should be rejected")
+	}
+}
+
 // An object stored before this validation existed must stay editable, or an
 // operator cannot even repair it. Only a CHANGED spec is re-validated.
 func TestValidateUpdateRatchets(t *testing.T) {

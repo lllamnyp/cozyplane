@@ -50,6 +50,13 @@ type VPCSpec struct {
 	// MTU is the MTU advertised to ports in this VPC. Zero selects the
 	// controller default.
 	MTU int32
+
+	// DNSServers are the resolvers of the VPC, at most three, tried in order on
+	// port 53. They answer every name outside the cluster domain in place of
+	// the node's resolvers, with no fallback to those. An address inside CIDRs
+	// is a pod or a VM of this VPC; any other address must be public
+	// (docs/services-in-vpc.md).
+	DNSServers []string
 }
 
 // VPCGatewayPhase is the lifecycle phase of a VPCGateway.
