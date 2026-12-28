@@ -325,8 +325,9 @@ The CNI natively understands **multiple attachments per pod**
 The VPC gateway address is the single, policy-controlled door between a tenant
 and anything outside its VPC:
 
-- **DNS**: `gateway:53` → a per-tenant CoreDNS view (tenant resolves its own
-  service names; cannot enumerate the cluster).
+- **DNS**: a per-node resolver answers with the tenant's own view (it resolves its
+  own service names; cannot enumerate the cluster), without going through the
+  gateway ([services-in-vpc.md](services-in-vpc.md), [vpc-dns.md](vpc-dns.md)).
 - **Cluster API / Services**: not exposed to tenants by default; a `VPCEndpoint`
   gives one operator-offered Service an address inside a VPC when a managed
   workload genuinely needs it ([vpc-endpoints.md](vpc-endpoints.md)).
@@ -377,8 +378,8 @@ client-masquerade removed.
   reached on, which is exactly what external allow-listing needs. Both directions
   are the same stateless 1:1 map (inbound DNAT `public→vpc`, outbound SNAT
   `vpc→public`), no conntrack. Only *internet*-bound traffic takes the public IP;
-  cluster-internal destinations still fall through to the VPC gateway (which
-  proxies cluster DNS and denies the rest), so a floating workload keeps the same
+  cluster-internal destinations still fall through to the VPC gateway, which denies
+  them, and cluster DNS goes to the per-node resolver, so a floating workload keeps the same
   internal reachability as any tenant pod and simply *also* egresses the internet
   from its public IP.
 - **Not a Service `type=LoadBalancer`.** A floating IP is 1:1 (one workload, not

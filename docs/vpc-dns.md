@@ -17,8 +17,10 @@ forwarded.
 ## 1. Why stop intercepting the cluster DNS address
 
 - **An overlapping VPC loses DNS.** `from_pod` intercepts only destinations
-  outside the VPC. If a VPC's range covers `10.96.0.10`, its queries stay in the
-  VPC and get no answer.
+  outside the VPC. If the VPC's range covers the address a query is sent to, the
+  query stays in the VPC and gets no answer. That address is the cluster DNS
+  ClusterIP or, for a container behind a socket load balancer, a CoreDNS pod's
+  address, so a VPC can collide with either range.
 - **The match is a guess.** A socket load balancer replaces the ClusterIP with a
   CoreDNS pod address at `connect()`, before a packet exists. `dns_steer`
   therefore treats any cluster-internal `:53` as a query for the cluster DNS.
@@ -32,6 +34,7 @@ A fixed address that is not a Service has none of these problems.
 | Question | Decision |
 |---|---|
 | Resolver address | `169.254.169.253`, and `fd43:5a50:4c4e::53` for IPv6, the same in every VPC |
+| VPC ranges | A VPC cannot overlap a short list of reserved ranges (§3) |
 | How pods learn it | A `MutatingAdmissionPolicy` sets it on new pods. It is a default: an explicit `dnsPolicy` wins |
 | Cluster DNS interception | Legacy: on by default at first, then off, then deleted (§7) |
 | Names outside the cluster domain | Upstreams set by the operator; if none are set, the node's DNS servers |
@@ -51,19 +54,27 @@ The IPv6 address comes from `fd43:5a50:4c4e::/48`: `fd`, then ASCII `CZPLN` as
 the 40-bit global ID, like the gateway MAC `02:43:5a:50:4c:4e`. RFC 4193 asks for
 a random global ID, so that networks which later merge do not collide. This
 prefix is the same in every cluster by design and is never routed between them,
-so a random one would gain nothing. A link-local address (`fe80::/10`)
-would be the closer counterpart, but a pod cannot use one as its DNS server:
+so a random one would gain nothing. A link-local address (`fe80::/10`) would be
+the closer counterpart, but a pod cannot use one as its DNS server:
 
 - a link-local address needs a zone (`fe80::53%eth0`), and Kubernetes rejects a
   zone in `dnsConfig.nameservers`;
 - without the zone Linux refuses to `connect()` to it (`EINVAL`), and that is how
   glibc and Go resolvers open their socket.
 
-**The address is reserved.** VPC validation refuses a CIDR that overlaps
-`169.254.0.0/16`, `fe80::/10` or `fd43:5a50:4c4e::/48`. The link-local ranges
-also hold the pod gateways (`169.254.1.1`, `fe80::1`) and the hairpin loopbacks
-(`169.254.42.1`, `fe80::2a01`), and the `/48` leaves room for other platform
-addresses such as instance metadata. A VPC already stored with such a CIDR stays editable, as with the existing checks.
+**Reserved ranges.** VPC validation refuses a CIDR that overlaps any of these:
+
+| Range | Why |
+|---|---|
+| `169.254.0.0/16`, `fe80::/10` | Link-local. Also holds the IPv4 resolver, the pod gateways (`169.254.1.1`, `fe80::1`) and the hairpin loopbacks (`169.254.42.1`, `fe80::2a01`) |
+| `fd43:5a50:4c4e::/48` | cozyplane's platform addresses: the resolver, `::53`, and instance metadata, `::254` ([vm-provisioning.md](vm-provisioning.md)) |
+| `0.0.0.0/8`, `127.0.0.0/8`, `224.0.0.0/4`, `ff00::/8` | "This network", loopback and multicast: not usable as pod addresses |
+| `::/8` | Reserved by the IETF. Holds the unspecified and loopback addresses, IPv4-mapped addresses, and `64:ff9b::/96`, the form in which the datapath stores IPv4 addresses, so a VPC there would collide with IPv4 ones |
+
+AWS refuses the same four IPv4 ranges. The check also refuses a CIDR that
+contains a reserved range, such as `0.0.0.0/0`. A VPC already stored with such a
+CIDR can still be edited as long as its CIDRs do not change, as with the existing
+checks.
 
 **Forward, in `from_pod`.** After the source check and before the destination's
 VPC is looked up:
@@ -72,7 +83,8 @@ VPC is looked up:
   pod's **fabric IP** as source and the node address as destination. The port is
   a second reserved one, 15354.
 - Anything else to the resolver address is dropped. Otherwise a VPC with a
-  default route would send it out through its NAT gateway.
+  default route would send it out through its NAT gateway. This includes a query
+  from a secondary interface, which has no fabric address.
 
 Matching before the lookup means that no VPC range can shadow the resolver.
 
@@ -162,13 +174,15 @@ spec:
 - **`dnsPolicy` has to become `None`.** With `ClusterFirst`, kubelet puts the
   cluster DNS address first and only appends `dnsConfig`.
 - **The pod's own `dnsConfig` is kept** and merged as kubelet would. A pod may
-  have at most three servers, so a third one of its own is dropped.
+  have at most three servers, so with one resolver address it keeps two of its
+  own, and with both only one.
 - **`None` and `Default` are left alone.** They are explicit choices, and a
   tenant may run its own DNS server in the VPC. The policy is a convenience, not
   a security boundary: a guest can edit its `resolv.conf` anyway.
-- **Node search domains are gone.** With `ClusterFirst`, kubelet adds the node's
-  to every pod. They show the operator's naming to tenants and may differ
-  between nodes. The three cluster domains stay, so short Service names work.
+- **Node search domains are gone.** With `ClusterFirst`, kubelet adds any that
+  the node has to every pod. They show the operator's naming to tenants and may
+  differ between nodes. The three cluster domains stay, so short Service names
+  work.
 - **The cluster domain must be set.** The resolver can detect it, a policy
   cannot. The chart renders the policy only when `clusterDomain` is set.
 
@@ -197,14 +211,15 @@ running guest to keep its old server until it restarts or renews by hand, even
 after a live migration to a launcher with the new setting.
 
 **IPv6.** The policy sets the IPv4 address by default; a chart value adds
-`fd43:5a50:4c4e::53` on clusters whose nodes have IPv6 addresses. The agent's Router
-Advertisements and DHCPv6 replies announce it in place of the cluster DNS
-address. A v6-only VPC on a v4-only cluster still has no DNS, because its pods
-have no IPv6 fabric address ([cross-family.md](cross-family.md)).
+`fd43:5a50:4c4e::53` on clusters whose nodes have IPv6 addresses. From step 2 of
+the rollout (§7), the agent's Router Advertisements and DHCPv6 replies announce
+it in place of the cluster DNS address. A v6-only VPC on a v4-only cluster still
+has no DNS, because its pods have no IPv6 fabric address
+([cross-family.md](cross-family.md)).
 
 ### No VPC on the host network
 
-kubelet does not call the CNI for a `hostNetwork` pod, so such a pod with a VPC
+The CNI is never called for a `hostNetwork` pod, so such a pod with a VPC
 annotation runs on the host network and nothing reports it. A
 `ValidatingAdmissionPolicy` refuses it:
 
@@ -228,17 +243,18 @@ spec:
     - expression: >-
         !has(object.metadata.annotations) ||
         !['sdn.cozystack.io/vpc', 'sdn.cozystack.io/port-claim',
-          'sdn.cozystack.io/port-claims']
+          'sdn.cozystack.io/port-claims', 'k8s.v1.cni.cncf.io/networks']
           .exists(k, object.metadata.annotations[?k].orValue('') != '')
       message: a hostNetwork pod gets no pod networking, so it cannot join a VPC or bind a PortClaim
 ```
 
 ### What was tested
 
-Both policies, with a binding each, were run against a local kube-apiserver
-1.37.0 with ten pod shapes: with and without the annotation, own `dnsConfig`,
-`None`, `Default`, claim-only, secondary-only and `hostNetwork`. The results are
-the ones described above. The `hostNetwork` policy was also run on 1.35.0.
+Both policies, with a binding each and the IPv4 resolver address, were run against
+a local kube-apiserver 1.37.0 with 13 pod shapes: with and without the
+annotation, own `dnsConfig`, `None`, `Default`, claim-only, secondary-only and
+`hostNetwork`. The results are the ones described above. The `hostNetwork` policy
+was also run on 1.35.0.
 Neither was tested on 1.36 or 1.30, or with kubelet or KubeVirt. The rejection
 of an IPv6 zone (§3) was checked on 1.37.0 too.
 
@@ -251,7 +267,7 @@ pod, so replacing the agent stops DNS on that node, and a VPC pod has no other
 resolver to fall back to.
 
 - It rolls with `maxSurge: 1, maxUnavailable: 0`. Old and new listen together,
-  which `SO_REUSEPORT` already allows. On SIGTERM a pod stops accepting,
+  which `SO_REUSEPORT` allows between processes of the same user. On SIGTERM a pod stops accepting,
   finishes the queries it has and exits.
 - It declares no container ports. For a `hostNetwork` pod these become host
   ports, and the scheduler would never place the second pod. Readiness is an
@@ -272,8 +288,8 @@ with no way out. An operator who does not want that sets the value.
   come from informers and need no cache.
 - *Limit* of 256 forwarded queries in flight per VPC per node; above it the
   answer is SERVFAIL. Otherwise one VPC can exhaust the resolver for the node.
-- *UDP replies* capped at 1232 bytes whatever size the client offers, with
-  truncation and retry over TCP.
+- *UDP replies* of at most 1232 bytes, even if the client advertises a larger
+  buffer. A longer answer is truncated and the client retries over TCP.
 
 ## 6. Alternatives rejected
 
@@ -296,7 +312,8 @@ The address must work on every node before pods are pointed at it: a pod with th
 new setting on a node with an old agent has no DNS.
 
 1. **Serve.** Resolver address, reserved ranges, the `cozyplane-dns` DaemonSet,
-   the hardening, and the `hostNetwork` policy. The DNS policy is in the chart
+   the hardening, and the `hostNetwork` policy. That policy can stop an existing
+   workload with the combination from being recreated. The DNS policy is in the chart
    but off; an operator can turn it on once every agent is updated.
    `cozyplane-dns` and the container in the agent pod may listen side by side,
    so the container goes away only after the DaemonSet is ready everywhere.
@@ -323,7 +340,8 @@ so it catches the pods the policy cannot. It needs RBAC to create events.
   restarted since step 2.
 
 After step 4 a query to the cluster DNS address is dropped like any other packet
-to a cluster address.
+to a cluster address, unless the VPC still has a legacy gateway pod and its DNS
+door was kept.
 
 ## 8. To verify while building
 
@@ -331,6 +349,8 @@ to a cluster address.
   fit, it becomes a tail call.
 - Guests that treat `169.254.0.0/16` as on-link send ARP for the resolver
   address instead of using their gateway. The host side of the veth must answer.
+- The reserved-range check must not mistake `::ffff:0:0/96` for IPv4, as Go's
+  `net.IPNet` does.
 - End to end on kind: a VPC whose range covers the cluster DNS address, two VPCs
   with the same range, TCP and UDP, both families, and queries sent continuously
   while `cozyplane-dns` rolls.
