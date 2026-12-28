@@ -101,7 +101,8 @@ per-instance data: `instance-id`, `hostname`, `public-keys`, and crucially
 - **In-datapath** — rejected: HTTP + a templating layer doesn't belong in eBPF.
 
 **Proposal: per-node responder, datapath-steered.** `to_pod`/`from_pod` DNAT
-`169.254.169.254:80` (and the v6 `fd00:ec2::/...` equivalent, TBD) from any VPC
+`169.254.169.254:80` (and an IPv6 address from the range
+[vpc-dns.md](vpc-dns.md) §3 reserves, TBD) from any VPC
 pod to a node-local metadata responder (hostNetwork, a `169.254.169.254` the
 node owns on a dummy iface, or a fixed fabric address). The responder:
 

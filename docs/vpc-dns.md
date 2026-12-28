@@ -31,7 +31,7 @@ A fixed address that is not a Service has none of these problems.
 
 | Question | Decision |
 |---|---|
-| Resolver address | `169.254.169.253`, and `fd00:ec2::253` for IPv6, the same in every VPC |
+| Resolver address | `169.254.169.253`, and `fd60:5619:9fc::53` for IPv6, the same in every VPC |
 | How pods learn it | A `MutatingAdmissionPolicy` sets it on new pods. It is a default: an explicit `dnsPolicy` wins |
 | Cluster DNS interception | Legacy: on by default at first, then off, then deleted (§7) |
 | Names outside the cluster domain | Upstreams set by the operator; if none are set, the node's DNS servers |
@@ -45,10 +45,20 @@ A fixed address that is not a Service has none of these problems.
 `169.254.169.253` is the address AWS uses for its VPC resolver. It does not
 collide with `169.254.20.10`, the usual node-local-dns address.
 
+The IPv6 address comes from `fd60:5619:9fc::/48`, a unique local prefix generated
+at random for cozyplane as RFC 4193 asks. A link-local address (`fe80::/10`)
+would be the closer counterpart, but a pod cannot use one as its DNS server:
+
+- a link-local address needs a zone (`fe80::53%eth0`), and Kubernetes rejects a
+  zone in `dnsConfig.nameservers`;
+- without the zone Linux refuses to `connect()` to it (`EINVAL`), and that is how
+  glibc and Go resolvers open their socket.
+
 **The address is reserved.** VPC validation refuses a CIDR that overlaps
-`169.254.0.0/16`, `fe80::/10` or `fd00:ec2::/64`. The IPv4 range also holds the
-pod gateway (`169.254.1.1`) and the hairpin loopback (`169.254.42.1`). A VPC
-already stored with such a CIDR stays editable, as with the existing checks.
+`169.254.0.0/16`, `fe80::/10` or `fd60:5619:9fc::/48`. The link-local ranges
+also hold the pod gateways (`169.254.1.1`, `fe80::1`) and the hairpin loopbacks
+(`169.254.42.1`, `fe80::2a01`), and the `/48` leaves room for other platform
+addresses such as instance metadata. A VPC already stored with such a CIDR stays editable, as with the existing checks.
 
 **Forward, in `from_pod`.** After the source check and before the destination's
 VPC is looked up:
@@ -182,7 +192,7 @@ running guest to keep its old server until it restarts or renews by hand, even
 after a live migration to a launcher with the new setting.
 
 **IPv6.** The policy sets the IPv4 address by default; a chart value adds
-`fd00:ec2::253` on clusters whose nodes have IPv6 addresses. The agent's Router
+`fd60:5619:9fc::53` on clusters whose nodes have IPv6 addresses. The agent's Router
 Advertisements and DHCPv6 replies announce it in place of the cluster DNS
 address. A v6-only VPC on a v4-only cluster still has no DNS, because its pods
 have no IPv6 fabric address ([cross-family.md](cross-family.md)).
@@ -224,7 +234,8 @@ Both policies, with a binding each, were run against a local kube-apiserver
 1.37.0 with ten pod shapes: with and without the annotation, own `dnsConfig`,
 `None`, `Default`, claim-only, secondary-only and `hostNetwork`. The results are
 the ones described above. The `hostNetwork` policy was also run on 1.35.0.
-Neither was tested on 1.36 or 1.30, or with kubelet or KubeVirt.
+Neither was tested on 1.36 or 1.30, or with kubelet or KubeVirt. The rejection
+of an IPv6 zone (§3) was checked on 1.37.0 too.
 
 ## 5. The resolver
 
@@ -258,10 +269,6 @@ with no way out. An operator who does not want that sets the value.
   answer is SERVFAIL. Otherwise one VPC can exhaust the resolver for the node.
 - *UDP replies* capped at 1232 bytes whatever size the client offers, with
   truncation and retry over TCP.
-- *Identity.* `PortByFabricIP` takes the first of the pod's Ports. A pod with
-  interfaces in several VPCs can therefore get another VPC's answers. It must
-  use the Port of the primary interface, the one without the
-  `sdn.cozystack.io/pod-interface` label. This is a bug today.
 
 ## 6. Alternatives rejected
 
