@@ -197,7 +197,11 @@ no pod depends on the kernel's proxy ARP. For each IPv4 packet:
 4. else if **remote** (`remotes[dst]` hit): rewrite the inner dst MAC to the
    shared overlay MAC, set the Geneve tunnel key (`tunnel_id` = source net id,
    remote = node IP), `bpf_redirect` to the Geneve device;
-5. else `TC_ACT_OK` (off-cluster / node / fabric-bridge — the kernel handles it,
+5. else, from a VPC pod (`srcnet != 0`): **drop**. The address is in the VPC's
+   range (or a peer's) and no endpoint has it. A VPC's range may cover the
+   cluster's pod, Service or node addresses, and the steps below would resolve
+   it there;
+6. else `TC_ACT_OK` (off-cluster / node / fabric-bridge — the kernel handles it,
    including the conntrack bridge DNAT for VPC fabric IPs).
 
 **`cozyplane_to_pod`** — the ingress hook. Attached at the **egress of every

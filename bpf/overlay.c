@@ -6026,6 +6026,11 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 		return encap_sg(skb, dstnet, *node_ip, is_gw, srcnet, grouped);
 	}
 
+	// No endpoint of the VPC has this address. Everything below resolves it on
+	// the default network, where it may be another tenant's pod or a node.
+	if (srcnet)
+		return TC_ACT_SHOT;
+
 	// A default-network pod addressing a *node* (its reply to a hostNetwork
 	// client, or a dial to a node service): encapsulate it to that node over the
 	// overlay so the underlay only ever carries node source IPs. The kernel path
