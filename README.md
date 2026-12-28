@@ -120,6 +120,7 @@ Start with [design.md](docs/design.md) (the vision and the **design tenets**), t
 | [docs/network-policy.md](docs/network-policy.md) | Upstream `NetworkPolicy` on the default network |
 | [docs/host-firewall.md](docs/host-firewall.md) | The node-scoped `HostFirewall` |
 | [docs/services-in-vpc.md](docs/services-in-vpc.md) | Services inside a VPC (per-VPC VIPs, split-horizon DNS) |
+| [docs/vpc-dns.md](docs/vpc-dns.md) | *Design* — a resolver address for VPC pods (`169.254.169.253`) in place of intercepting the cluster DNS address |
 | [docs/kube-proxy-replacement.md](docs/kube-proxy-replacement.md) | Owning Services by importing Cilium's LB + socket-LB |
 | [docs/lb-ingress.md](docs/lb-ingress.md) | LoadBalancer ingress + NodePort (delivery only — cozyplane does not announce) |
 | [docs/public-ip.md](docs/public-ip.md) | *Design* — a real public address for a default-network VM; supersedes cozy-proxy |
