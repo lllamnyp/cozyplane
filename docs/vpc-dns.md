@@ -31,7 +31,7 @@ A fixed address that is not a Service has none of these problems.
 
 | Question | Decision |
 |---|---|
-| Resolver address | `169.254.169.253`, and `fd60:5619:9fc::53` for IPv6, the same in every VPC |
+| Resolver address | `169.254.169.253`, and `fd43:5a50:4c4e::53` for IPv6, the same in every VPC |
 | How pods learn it | A `MutatingAdmissionPolicy` sets it on new pods. It is a default: an explicit `dnsPolicy` wins |
 | Cluster DNS interception | Legacy: on by default at first, then off, then deleted (§7) |
 | Names outside the cluster domain | Upstreams set by the operator; if none are set, the node's DNS servers |
@@ -45,8 +45,11 @@ A fixed address that is not a Service has none of these problems.
 `169.254.169.253` is the address AWS uses for its VPC resolver. It does not
 collide with `169.254.20.10`, the usual node-local-dns address.
 
-The IPv6 address comes from `fd60:5619:9fc::/48`, a unique local prefix generated
-at random for cozyplane as RFC 4193 asks. A link-local address (`fe80::/10`)
+The IPv6 address comes from `fd43:5a50:4c4e::/48`: `fd`, then ASCII `CZPLN` as
+the 40-bit global ID, like the gateway MAC `02:43:5a:50:4c:4e`. RFC 4193 asks for
+a random global ID, so that networks which later merge do not collide. This
+prefix is the same in every cluster by design and is never routed between them,
+so a random one would gain nothing. A link-local address (`fe80::/10`)
 would be the closer counterpart, but a pod cannot use one as its DNS server:
 
 - a link-local address needs a zone (`fe80::53%eth0`), and Kubernetes rejects a
@@ -55,7 +58,7 @@ would be the closer counterpart, but a pod cannot use one as its DNS server:
   glibc and Go resolvers open their socket.
 
 **The address is reserved.** VPC validation refuses a CIDR that overlaps
-`169.254.0.0/16`, `fe80::/10` or `fd60:5619:9fc::/48`. The link-local ranges
+`169.254.0.0/16`, `fe80::/10` or `fd43:5a50:4c4e::/48`. The link-local ranges
 also hold the pod gateways (`169.254.1.1`, `fe80::1`) and the hairpin loopbacks
 (`169.254.42.1`, `fe80::2a01`), and the `/48` leaves room for other platform
 addresses such as instance metadata. A VPC already stored with such a CIDR stays editable, as with the existing checks.
@@ -192,7 +195,7 @@ running guest to keep its old server until it restarts or renews by hand, even
 after a live migration to a launcher with the new setting.
 
 **IPv6.** The policy sets the IPv4 address by default; a chart value adds
-`fd60:5619:9fc::53` on clusters whose nodes have IPv6 addresses. The agent's Router
+`fd43:5a50:4c4e::53` on clusters whose nodes have IPv6 addresses. The agent's Router
 Advertisements and DHCPv6 replies announce it in place of the cluster DNS
 address. A v6-only VPC on a v4-only cluster still has no DNS, because its pods
 have no IPv6 fabric address ([cross-family.md](cross-family.md)).
