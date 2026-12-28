@@ -34,10 +34,10 @@ func newStrategyForTest(t *testing.T) vpcStrategy {
 	return NewStrategy(scheme)
 }
 
-func vpcWith(cidrs []string, mtu int32) *sdn.VPC {
+func vpcWith(cidrs []string) *sdn.VPC {
 	return &sdn.VPC{
 		ObjectMeta: metav1.ObjectMeta{Name: "v", Namespace: "team-a"},
-		Spec:       sdn.VPCSpec{CIDRs: cidrs, MTU: mtu},
+		Spec:       sdn.VPCSpec{CIDRs: cidrs},
 	}
 }
 
@@ -48,24 +48,19 @@ func TestValidateVPCSpec(t *testing.T) {
 		obj     *sdn.VPC
 		wantErr bool
 	}{
-		{"v4", vpcWith([]string{"10.10.0.0/16"}, 0), false},
-		{"v6", vpcWith([]string{"fd00:a::/64"}, 0), false},
-		{"dual-stack", vpcWith([]string{"10.10.0.0/16", "fd00:a::/64"}, 1400), false},
+		{"v4", vpcWith([]string{"10.10.0.0/16"}), false},
+		{"v6", vpcWith([]string{"fd00:a::/64"}), false},
+		{"dual-stack", vpcWith([]string{"10.10.0.0/16", "fd00:a::/64"}), false},
 
 		// The case that made a VPC report Ready and host nothing.
-		{"no CIDR", vpcWith(nil, 0), true},
-		{"empty CIDR list", vpcWith([]string{}, 0), true},
-		{"garbage CIDR", vpcWith([]string{"not-a-cidr"}, 0), true},
-		{"bare address, no prefix", vpcWith([]string{"10.10.0.1"}, 0), true},
-		{"one good one bad", vpcWith([]string{"10.10.0.0/16", "nope"}, 0), true},
+		{"no CIDR", vpcWith(nil), true},
+		{"empty CIDR list", vpcWith([]string{}), true},
+		{"garbage CIDR", vpcWith([]string{"not-a-cidr"}), true},
+		{"bare address, no prefix", vpcWith([]string{"10.10.0.1"}), true},
+		{"one good one bad", vpcWith([]string{"10.10.0.0/16", "nope"}), true},
 
 		// Non-canonical: silently means 10.10.0.0/16 to everything downstream.
-		{"host bits set", vpcWith([]string{"10.10.0.5/16"}, 0), true},
-
-		{"mtu too small", vpcWith([]string{"10.10.0.0/16"}, 100), true},
-		{"mtu too large", vpcWith([]string{"10.10.0.0/16"}, 70000), true},
-		{"mtu negative", vpcWith([]string{"10.10.0.0/16"}, -1), true},
-		{"mtu zero means default", vpcWith([]string{"10.10.0.0/16"}, 0), false},
+		{"host bits set", vpcWith([]string{"10.10.0.5/16"}), true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -84,7 +79,7 @@ func TestValidateVPCSpec(t *testing.T) {
 // operator cannot even repair it. Only a CHANGED spec is re-validated.
 func TestValidateUpdateRatchets(t *testing.T) {
 	s := newStrategyForTest(t)
-	legacy := vpcWith([]string{"10.10.0.5/16"}, 0) // non-canonical, already stored
+	legacy := vpcWith([]string{"10.10.0.5/16"}) // non-canonical, already stored
 
 	unchanged := legacy.DeepCopy()
 	unchanged.Labels = map[string]string{"team": "a"}

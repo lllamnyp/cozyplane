@@ -267,7 +267,7 @@ func addSecondaries(ctx context.Context, args *skel.CmdArgs, conf *NetConf, secs
 			pinnedMAC = sec.mac
 		}
 		vni := uint32(sec.vpc.Status.VNI)
-		mtu := cmp.Or(conf.MTU, int(sec.vpc.Spec.MTU), state.MTU)
+		mtu := cmp.Or(conf.MTU, state.MTU)
 		podMAC, err := setupSecondaryVeth(args, i, sec.sel.Interface, vpcIP, vpcNet, pinnedMAC, mtu, vni)
 		if err != nil {
 			return fmt.Errorf("interface %s in vpc %s: %w", sec.sel.Interface, ref, err)

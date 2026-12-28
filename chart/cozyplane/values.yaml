@@ -6,7 +6,8 @@ image: ghcr.io/lllamnyp/cozyplane@sha256:7ac910e670a2d093d1a6428ed0b37fb626d891b
 imagePullPolicy: IfNotPresent
 imagePullSecrets: []
 
-# Pod MTU (underlay MTU minus Geneve overhead, ~50 bytes).
+# Pod MTU of the whole cluster, every VPC included: the smallest MTU between
+# any two nodes minus the Geneve overhead (50 bytes). Running pods keep theirs.
 mtu: 1450
 
 # Geneve UDP destination port. Override (e.g. 6082) only to coexist with another
