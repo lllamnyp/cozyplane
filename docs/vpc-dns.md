@@ -67,7 +67,7 @@ the closer counterpart, but a pod cannot use one as its DNS server:
 | Range | Why |
 |---|---|
 | `169.254.0.0/16`, `fe80::/10` | Link-local. Also holds the IPv4 resolver, the pod gateways (`169.254.1.1`, `fe80::1`) and the hairpin loopbacks (`169.254.42.1`, `fe80::2a01`) |
-| `fd43:5a50:4c4e::/48` | cozyplane's platform addresses: the resolver, `::53`, and instance metadata, `::254` ([vm-provisioning.md](vm-provisioning.md)) |
+| `fd43:5a50:4c4e::/48` | Holds the IPv6 resolver. The rest is kept for other services cozyplane may offer inside a VPC |
 | `0.0.0.0/8`, `127.0.0.0/8`, `224.0.0.0/4`, `ff00::/8` | "This network", loopback and multicast: not usable as pod addresses |
 | `::/8` | Reserved by the IETF. Holds the unspecified and loopback addresses, IPv4-mapped addresses, and `64:ff9b::/96`, the form in which the datapath stores IPv4 addresses, so a VPC there would collide with IPv4 ones |
 
@@ -273,8 +273,6 @@ resolver to fall back to.
   ports, and the scheduler would never place the second pod. Readiness is an
   exec probe, since a probe over the shared port could reach the other pod.
 - It stays unprivileged, and runs at `system-node-critical` priority.
-- It remains the process that will serve instance metadata
-  ([vm-provisioning.md](vm-provisioning.md)).
 
 **Upstreams.** A chart value lists the servers for names outside the cluster
 domain. Empty, the default, means the node's DNS servers, as today. If those

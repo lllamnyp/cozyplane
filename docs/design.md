@@ -327,7 +327,7 @@ and anything outside its VPC:
 
 - **DNS**: a per-node resolver answers with the tenant's own view (it resolves its
   own service names; cannot enumerate the cluster), without going through the
-  gateway ([services-in-vpc.md](services-in-vpc.md), [vpc-dns.md](vpc-dns.md)).
+  gateway ([services-in-vpc.md](services-in-vpc.md)).
 - **Cluster API / Services**: not exposed to tenants by default; a `VPCEndpoint`
   gives one operator-offered Service an address inside a VPC when a managed
   workload genuinely needs it ([vpc-endpoints.md](vpc-endpoints.md)).
