@@ -40,6 +40,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	localv1alpha1 "github.com/lllamnyp/cozyplane/api/localsdn/v1alpha1"
+	sdnapi "github.com/lllamnyp/cozyplane/api/sdn"
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 	"github.com/lllamnyp/cozyplane/datapath"
 	"github.com/lllamnyp/cozyplane/internal/responder"
@@ -52,7 +53,7 @@ import (
 
 const (
 	fabricIPIndex = "fabricIP" // on FabricIPs: the underlay address
-	podUIDIndex   = "podUID"   // on Ports: the claiming pod
+	podUIDIndex   = "podUID"   // on Ports and FabricIPs: the claiming pod
 	podIndex      = "pod"
 	svcIndex      = "service"
 	localVPCIndex = "localVPC"
@@ -126,6 +127,7 @@ func run() error {
 	}); err != nil {
 		return err
 	}
+	vpcInf := sdnFactory.Sdn().V1alpha1().VPCs().Informer()
 	svipInf := sdnFactory.Sdn().V1alpha1().ServiceVIPs().Informer()
 	if err := svipInf.AddIndexers(cache.Indexers{
 		svcIndex: func(obj any) ([]string, error) {
@@ -140,16 +142,7 @@ func run() error {
 	}
 	portInf := sdnFactory.Sdn().V1alpha1().Ports().Informer()
 	if err := portInf.AddIndexers(cache.Indexers{
-		podUIDIndex: func(obj any) ([]string, error) {
-			p, ok := obj.(*sdnv1alpha1.Port)
-			if !ok {
-				return nil, nil
-			}
-			if uid := p.Labels[sdnv1alpha1.LabelPodUID]; uid != "" {
-				return []string{uid}, nil
-			}
-			return nil, nil
-		},
+		podUIDIndex: portPodUID,
 		podIndex: func(obj any) ([]string, error) {
 			p, ok := obj.(*sdnv1alpha1.Port)
 			if !ok || p.Spec.PodName == "" {
@@ -193,6 +186,7 @@ func run() error {
 			}
 			return []string{canonIP(f.Spec.Address)}, nil
 		},
+		podUIDIndex: fabricIPPodUID,
 	}); err != nil {
 		return err
 	}
@@ -200,7 +194,7 @@ func run() error {
 	sdnFactory.Start(stop)
 	localFactory.Start(stop)
 	kubeFactory.Start(stop)
-	if !cache.WaitForCacheSync(stop, portInf.HasSynced, svcInf.HasSynced, epsInf.HasSynced, peeringInf.HasSynced, svipInf.HasSynced, fipInf.HasSynced) {
+	if !cache.WaitForCacheSync(stop, portInf.HasSynced, svcInf.HasSynced, epsInf.HasSynced, peeringInf.HasSynced, svipInf.HasSynced, vpcInf.HasSynced, fipInf.HasSynced) {
 		return fmt.Errorf("informer caches did not sync")
 	}
 
@@ -220,7 +214,7 @@ func run() error {
 	}
 	log.Printf("cluster domain %q", domain)
 
-	state := &informerState{ports: portInf.GetIndexer(), svcs: svcInf.GetIndexer(), eps: epsInf.GetIndexer(), peerings: peeringInf.GetIndexer(), svips: svipInf.GetIndexer(), fips: fipInf.GetIndexer()}
+	state := &informerState{ports: portInf.GetIndexer(), svcs: svcInf.GetIndexer(), eps: epsInf.GetIndexer(), peerings: peeringInf.GetIndexer(), svips: svipInf.GetIndexer(), fips: fipInf.GetIndexer(), vpcs: vpcInf.GetIndexer()}
 	res := &responder.Resolver{Domain: domain, Upstreams: upstreams, State: state}
 
 	var wg sync.WaitGroup
@@ -243,6 +237,26 @@ func run() error {
 		}
 	}
 	return <-errc
+}
+
+// portPodUID indexes a Port by its pod. Only the pod's primary interface has a
+// fabric address and gets its DNS steered; a further interface's Port may be in
+// another VPC, so it is left out.
+func portPodUID(obj any) ([]string, error) {
+	p, ok := obj.(*sdnv1alpha1.Port)
+	if !ok || p.Labels[sdnv1alpha1.LabelPodInterface] != "" || p.Labels[sdnv1alpha1.LabelPodUID] == "" {
+		return nil, nil
+	}
+	return []string{p.Labels[sdnv1alpha1.LabelPodUID]}, nil
+}
+
+// fabricIPPodUID indexes a FabricIP by its pod.
+func fabricIPPodUID(obj any) ([]string, error) {
+	f, ok := obj.(*localv1alpha1.FabricIP)
+	if !ok || f.Spec.PodUID == "" {
+		return nil, nil
+	}
+	return []string{f.Spec.PodUID}, nil
 }
 
 // nodeInternalIPs returns the node's InternalIP per family.
@@ -289,6 +303,49 @@ type informerState struct {
 	eps      cache.Indexer
 	peerings cache.Indexer
 	svips    cache.Indexer
+	vpcs     cache.Indexer
+}
+
+func (s *informerState) VPC(ref sdnv1alpha1.VPCRef) *sdnv1alpha1.VPC {
+	obj, ok, err := s.vpcs.GetByKey(ref.Namespace + "/" + ref.Name)
+	if err != nil || !ok {
+		return nil
+	}
+	vpc, ok := obj.(*sdnv1alpha1.VPC)
+	if !ok {
+		return nil
+	}
+	return vpc
+}
+
+// FabricIPFor walks PortByFabricIP's join the other way: the Port that claims
+// ip in the VPC, its pod, the pod's fabric address. The bridge translates
+// within one family, so only an address of ip's family will do.
+func (s *informerState) FabricIPFor(vpc *sdnv1alpha1.VPC, ip string) string {
+	obj, ok, err := s.ports.GetByKey(sdnapi.PortName(vpc.Status.VNI, ip))
+	if err != nil || !ok {
+		return ""
+	}
+	port, ok := obj.(*sdnv1alpha1.Port)
+	if !ok || port.Spec.VPCRef.Namespace != vpc.Namespace || port.Spec.VPCRef.Name != vpc.Name ||
+		port.Labels[sdnv1alpha1.LabelPodInterface] != "" || port.Labels[sdnv1alpha1.LabelPodUID] == "" {
+		return ""
+	}
+	objs, err := s.fips.ByIndex(podUIDIndex, port.Labels[sdnv1alpha1.LabelPodUID])
+	if err != nil {
+		return ""
+	}
+	isV4 := net.ParseIP(ip).To4() != nil
+	for _, obj := range objs {
+		fip, ok := obj.(*localv1alpha1.FabricIP)
+		if !ok {
+			continue
+		}
+		if a := net.ParseIP(fip.Spec.Address); a != nil && (a.To4() != nil) == isV4 {
+			return a.String()
+		}
+	}
+	return ""
 }
 
 // ServiceVIPFor returns the VIP materialized for the service in the given

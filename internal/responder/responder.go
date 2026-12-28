@@ -26,7 +26,8 @@ limitations under the License.
 //     backends' VPC IPs (A/AAAA, per-hostname records, SRV); every other
 //     cluster-domain name is NXDOMAIN. Not forwarding these prevents probing
 //     other tenants' existence and never hands out dead-end ClusterIPs.
-//   - Everything else defers to the node's upstream resolvers.
+//   - Everything else defers to the VPC's DNS servers, or to the node's
+//     upstream resolvers when the VPC names none.
 package responder
 
 import (
@@ -34,6 +35,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
@@ -74,6 +76,11 @@ type State interface {
 	// EndpointVIPFor returns the address of the VPC's VPCEndpoint to the
 	// Service, or nil.
 	EndpointVIPFor(ns, name string, vpc sdnv1alpha1.VPCRef) net.IP
+	// VPC returns the VPC, or nil.
+	VPC(ref sdnv1alpha1.VPCRef) *sdnv1alpha1.VPC
+	// FabricIPFor returns the underlay address of the pod that holds ip in the
+	// VPC, or "" while no pod does.
+	FabricIPFor(vpc *sdnv1alpha1.VPC, ip string) string
 }
 
 // Resolver serves the per-net DNS view.
@@ -81,7 +88,23 @@ type Resolver struct {
 	Domain    string   // cluster domain, e.g. "cluster.local"
 	Upstreams []string // "host:port" forwarders for non-cluster names
 	State     State
+
+	exchange func(req *dns.Msg, proto, addr string, timeout time.Duration) (*dns.Msg, error) // tests replace it
+
+	mu       sync.Mutex
+	inFlight map[sdnv1alpha1.VPCRef]int // queries waiting for the VPC's own servers
 }
+
+const (
+	upstreamTimeout = 3 * time.Second
+	// vpcServersTimeout is for all servers of a VPC together: a client gives up
+	// after 5s, and must hear from the last one before that.
+	vpcServersTimeout = 4 * time.Second
+	// maxInFlight bounds what one VPC holds in this process, which all VPCs on
+	// the node share. Servers that forward to each other through the cluster DNS
+	// address would otherwise turn one query into an endless chain.
+	maxInFlight = 256
+)
 
 // ServeDNS implements dns.Handler.
 func (r *Resolver) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
@@ -110,7 +133,38 @@ func (r *Resolver) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 		r.reply(w, req, r.authoritative(req, q, qname, port))
 		return
 	}
-	r.forward(w, req)
+	upstreams, own := r.upstreamsFor(port)
+	if !own {
+		r.forward(w, req, upstreams, upstreamTimeout)
+		return
+	}
+	if len(upstreams) == 0 || !r.acquire(port.Spec.VPCRef) {
+		r.forward(w, req, nil, 0) // SERVFAIL
+		return
+	}
+	defer r.release(port.Spec.VPCRef)
+	r.forward(w, req, upstreams, vpcServersTimeout/time.Duration(len(upstreams)))
+}
+
+func (r *Resolver) acquire(vpc sdnv1alpha1.VPCRef) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.inFlight[vpc] >= maxInFlight {
+		return false
+	}
+	if r.inFlight == nil {
+		r.inFlight = map[sdnv1alpha1.VPCRef]int{}
+	}
+	r.inFlight[vpc]++
+	return true
+}
+
+func (r *Resolver) release(vpc sdnv1alpha1.VPCRef) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.inFlight[vpc]--; r.inFlight[vpc] == 0 {
+		delete(r.inFlight, vpc)
+	}
 }
 
 // authoritative answers a cluster-domain name for the querying Port's VPC.
@@ -340,16 +394,57 @@ func containsVPC(refs []sdnv1alpha1.VPCRef, want sdnv1alpha1.VPCRef) bool {
 	return slices.Contains(refs, want)
 }
 
-// forward relays a non-cluster name to the node's upstream resolvers over the
-// same transport the client used, returning the first response.
-func (r *Resolver) forward(w dns.ResponseWriter, req *dns.Msg) {
+// upstreamsFor returns the forwarders for a non-cluster name asked by port: the
+// DNS servers of its VPC (own), or the node's resolvers when it names none. A
+// server that cannot be reached is left out, never replaced by the node's
+// resolvers: those must not learn the names the VPC keeps to its own servers.
+func (r *Resolver) upstreamsFor(port *sdnv1alpha1.Port) (upstreams []string, own bool) {
+	vpc := r.State.VPC(port.Spec.VPCRef)
+	if vpc == nil {
+		return nil, true // which servers it names is unknown
+	}
+	// A server that itself forwards to the cluster DNS address would get its
+	// own query back, so it goes to the node's resolvers.
+	if len(vpc.Spec.DNSServers) == 0 || slices.Contains(vpc.Spec.DNSServers, canonIP(port.Spec.IP)) {
+		return r.Upstreams, false
+	}
+	for _, server := range vpc.Spec.DNSServers {
+		// The node cannot dial a VPC address, and its own network may have
+		// another host on it. The pod's fabric address leads into the VPC.
+		if sdnv1alpha1.CIDRsContain(vpc.Spec.CIDRs, net.ParseIP(server)) {
+			if server = r.State.FabricIPFor(vpc, server); server == "" {
+				continue
+			}
+		} else if !sdnv1alpha1.IsPublicIP(net.ParseIP(server)) || r.State.PortByFabricIP(server) != nil {
+			// Admission refuses a private address. A fabric address is public
+			// when the pod CIDR is, and the bridge would lead into another VPC.
+			continue
+		}
+		upstreams = append(upstreams, net.JoinHostPort(server, "53"))
+	}
+	return upstreams, true
+}
+
+func exchange(req *dns.Msg, proto, addr string, timeout time.Duration) (*dns.Msg, error) {
+	c := &dns.Client{Net: proto, Timeout: timeout}
+	in, _, err := c.Exchange(req, addr)
+	return in, err
+}
+
+// forward relays a non-cluster name to upstreams over the same transport the
+// client used, returning the first response, or SERVFAIL when none answers. Each
+// gets timeout to do so.
+func (r *Resolver) forward(w dns.ResponseWriter, req *dns.Msg, upstreams []string, timeout time.Duration) {
 	proto := "udp"
 	if _, ok := w.RemoteAddr().(*net.TCPAddr); ok {
 		proto = "tcp"
 	}
-	c := &dns.Client{Net: proto, Timeout: 3 * time.Second}
-	for _, up := range r.Upstreams {
-		in, _, err := c.Exchange(req.Copy(), up)
+	ex := r.exchange
+	if ex == nil {
+		ex = exchange
+	}
+	for _, up := range upstreams {
+		in, err := ex(req.Copy(), proto, up, timeout)
 		if err != nil || in == nil {
 			continue
 		}

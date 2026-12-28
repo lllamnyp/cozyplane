@@ -187,7 +187,69 @@ HTTP), sharing the datapath steering and the per-net source identification.
   non-cluster names forward to the node's upstream resolvers — the same
   upstreams kube-dns itself uses — from day one. A deliberate, documented
   system service, like metadata; not an isolation hole: answers are data,
-  reachability still requires an egress path.
+  reachability still requires an egress path. A VPC can name its own servers
+  instead (next section).
+
+#### A VPC's own DNS servers
+
+```yaml
+kind: VPC
+spec:
+  cidrs: [10.0.0.0/24]
+  dnsServers: [10.0.0.53]   # at most three, port 53, tried in order
+```
+
+The resolver sends the VPC's non-cluster names to these servers and to nobody
+else. If none answers, the pod gets SERVFAIL: falling back to the node's
+resolvers would show them the names the VPC keeps to its own servers. Cluster
+names are answered as before. The guest's configuration does not change, so a
+change applies to running pods and VMs.
+
+**A server inside the VPC** is reached through its pod's fabric IP: the resolver
+finds the Port that holds the address, then the `FabricIP` of its pod, and the
+bridge does the rest. It never dials the VPC address itself, because the node's
+own network may have another host on it. It follows that:
+
+- the address must be the first address of a pod's or a VM's primary interface
+  in this VPC, not a ServiceVIP, a peer's address or a further interface's. An
+  IPv6 server needs an IPv6 fabric IP;
+- the server sees `169.254.1.1` as the client, like any traffic over the bridge;
+- a server in a SecurityGroup needs a `from: {cidr}` rule for port 53, UDP and
+  TCP, that covers the nodes' addresses (of the interface with the default
+  route). Queries from another node pass the group's rules with the node as
+  their source, queries from the server's own node do not pass them at all (the
+  kubelet exemption, [security-groups.md](security-groups.md)). Without the rule
+  only clients on the server's node get answers;
+- SecurityGroups do not separate the server from the pods of its VPC: a query
+  comes from the node, so any of them can have a name resolved by the server;
+- every query takes one of the bridge's 64000 gateway ports of the server's
+  address, which limits how many queries it can get;
+- the server's own queries to the cluster DNS address go to the node's
+  resolvers, otherwise a server that forwards there would get them back. This
+  works only for a pod named in the list, not for one behind it or behind a
+  load balancer.
+
+All servers of a VPC together get 4 seconds to answer, and a VPC can have 256
+queries waiting on a node. The next one gets SERVFAIL, which also ends a loop
+of servers that forward to each other.
+
+**A server outside the VPC** must have a public address. The node sends the
+query, past the VPC's gateways, routes and SecurityGroups, so a private address
+would be one of the node's network or of the cluster, and a tenant could probe
+port 53 there from a closed VPC. Private, shared (100.64.0.0/10), loopback,
+link-local, multicast and other special ranges are rejected, IPv6 forms that
+embed an IPv4 address included. The resolver checks again before it sends, and
+never sends to a pod of another VPC, whose address is public when the pod CIDR
+is.
+
+A public server gives a closed VPC little it did not have: its names already
+resolve through the node's resolvers, and only DNS messages pass. What the rule
+does not cover is a cluster that uses public addresses internally, or a NAT64
+with a prefix of its own. Any tenant can query a DNS server on a node's or a
+Service's public address there, or one that trusts the nodes' addresses.
+
+A private server outside the VPC, in a corporate network or in a peered VPC, is
+not supported. Run a forwarder inside the VPC for that.
 
 ### Datapath — net-scoped service NAT in `from_pod`
 

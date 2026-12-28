@@ -128,6 +128,7 @@ metadata:
 spec:
   cidrs: ["10.10.0.0/24"]   # IPv4; may overlap other VPCs (see Limitations)
   mtu: 1450
+  # dnsServers: ["10.10.0.53"]   # optional: resolve non-cluster names here
 ```
 
 ```bash

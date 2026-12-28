@@ -40,6 +40,13 @@ type fakeState struct {
 	peers  map[sdnv1alpha1.VPCRef][]sdnv1alpha1.VPCRef
 	svips  map[string]net.IP // ns/name -> VIP
 	epvips map[string]net.IP // vpcNS/vpcName/ns/name -> endpoint VIP
+	vpcs   map[sdnv1alpha1.VPCRef]*sdnv1alpha1.VPC
+	fabric map[string]string // vpcNS/vpcName/ip -> fabric IP
+}
+
+func (f *fakeState) VPC(ref sdnv1alpha1.VPCRef) *sdnv1alpha1.VPC { return f.vpcs[ref] }
+func (f *fakeState) FabricIPFor(vpc *sdnv1alpha1.VPC, ip string) string {
+	return f.fabric[vpc.Namespace+"/"+vpc.Name+"/"+ip]
 }
 
 func (f *fakeState) PortByFabricIP(ip string) *sdnv1alpha1.Port { return f.ports[ip] }

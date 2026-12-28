@@ -220,7 +220,7 @@ Two tiers: **declarative** (authored by tenants/operators, desired state) and
 
 ### Declarative
 
-- **`VPC`** — `{ cidrs[v4,v6], mtu }`. Server allocates a unique **VNI** on create
+- **`VPC`** — `{ cidrs[v4,v6], mtu, dnsServers[] }`. Server allocates a unique **VNI** on create
   (validation rejects exhaustion/collision). (`routingMode` and `encryption` were
   sketched here and never built.) `spec.egress` is **gone** — the boundary is a
   `VPCGateway`, because a bool on an object the tenant owns lets a tenant grant
