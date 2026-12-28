@@ -42,7 +42,9 @@ A fixed address that is not a Service has none of these problems.
 
 ## 3. Address and datapath
 
-`169.254.169.253` is the address AWS uses for its VPC resolver. It does not
+`169.254.169.253` is one of the addresses at which AWS serves its VPC resolver;
+the other IPv4 one is the VPC's base address plus two. A link-local address is
+the same in every VPC and takes nothing from the tenant's range. It does not
 collide with `169.254.20.10`, the usual node-local-dns address.
 
 The IPv6 address comes from `fd43:5a50:4c4e::/48`: `fd`, then ASCII `CZPLN` as
