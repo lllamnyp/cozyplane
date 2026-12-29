@@ -8,6 +8,8 @@ imagePullSecrets: []
 
 # Pod MTU of the whole cluster, every VPC included: the smallest MTU between
 # any two nodes minus the Geneve overhead (50 bytes). Running pods keep theirs.
+# At least 1280 where any pod or VPC uses IPv6: below that the kernel refuses
+# an IPv6 address on the pod interface and the pod does not start.
 mtu: 1450
 
 # Geneve UDP destination port. Override (e.g. 6082) only to coexist with another
