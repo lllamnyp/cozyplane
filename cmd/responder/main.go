@@ -229,17 +229,19 @@ func run() error {
 		if ip == "" {
 			continue
 		}
-		addr := net.JoinHostPort(ip, fmt.Sprint(datapath.ResolverPort))
-		for _, proto := range []string{"udp", "tcp"} {
-			srv := &dns.Server{Addr: addr, Net: proto, Handler: res, ReusePort: true}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				log.Printf("listening on %s/%s", addr, proto)
-				if err := srv.ListenAndServe(); err != nil {
-					errc <- fmt.Errorf("listen %s/%s: %w", addr, proto, err)
-				}
-			}()
+		for _, port := range []int{datapath.ResolverPort, datapath.VPCResolverPort} {
+			addr := net.JoinHostPort(ip, fmt.Sprint(port))
+			for _, proto := range []string{"udp", "tcp"} {
+				srv := &dns.Server{Addr: addr, Net: proto, Handler: res, ReusePort: true}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					log.Printf("listening on %s/%s", addr, proto)
+					if err := srv.ListenAndServe(); err != nil {
+						errc <- fmt.Errorf("listen %s/%s: %w", addr, proto, err)
+					}
+				}()
+			}
 		}
 	}
 	return <-errc

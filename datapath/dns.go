@@ -64,3 +64,11 @@ func (m *Manager) SetResolverPort(port uint16) error {
 	}
 	return nil
 }
+
+// SetVPCResolverPort publishes the node port that serves the VPC resolver address; 0 makes the address answer nothing.
+func (m *Manager) SetVPCResolverPort(port uint16) error {
+	if err := m.objs.Params.Put(cfgVPCResolverPort, uint32(port)); err != nil {
+		return fmt.Errorf("set VPC resolver port: %w", err)
+	}
+	return nil
+}

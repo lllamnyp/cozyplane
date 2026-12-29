@@ -257,8 +257,11 @@ split-horizon resolver already gives).
   - [x] Hardening — cross-kind fail-closed at the aggregated registry (design layer 2): `Validate` pins the name to the claim (`v<vni>.<ip>` / `sv<vni>.<ip>`, canonical `spec.ip`, immutable on update), `BeginCreate` 409-rejects a create whose *twin name* exists under the other kind; the CNI's claim walk and the VIP controller treat the 409 as address-taken. CRD mode keeps layers 1+3
   - [x] Increment 3 — v6 guest autoconfiguration: userspace RA (M=1) + per-veth DHCPv6 server in the agent handing out the exact pinned `/128` (Linux ignores a /128 PIO — vm-provisioning.md Q2 answered empirically), closes [#8](../../issues/8) for addresses; the v6-VPC-on-v4-cluster *DNS transport* still waits on cross-family (e2e: RA route received + the stock DHCPv6 client leased the pinned address)
 - [x] **Reserved VPC address ranges** — [design.md](design.md) §3 "VPC address ranges". The apiserver refuses a new VPC that overlaps one. Prerequisite of VPC DNS below
-- [ ] **VPC DNS on an address of its own** — **design: [vpc-dns.md](vpc-dns.md)**, not built. VPC pods use `169.254.169.253` instead of the cluster DNS address
-  - [ ] Serve: the address in the datapath, the `cozyplane-dns` DaemonSet, resolver hardening (cache, limits, reply size), and refusal of a VPC on `hostNetwork`
+- [ ] **VPC DNS on an address of its own** — **design: [vpc-dns.md](vpc-dns.md)**. VPC pods use `169.254.169.253` instead of the cluster DNS address
+  - [x] The address in the datapath, answered by the resolver in the agent pod. Tested on the compiled object and, for IPv4, on a real cluster with a socket load balancer
+  - [ ] The `cozyplane-dns` DaemonSet
+  - [ ] Resolver hardening: cache, limits, reply size, operator-set upstreams
+  - [ ] Refusal of a VPC on `hostNetwork`
   - [ ] Default: a `MutatingAdmissionPolicy` points new VPC pods at it
   - [ ] Webhook, soon after: the same for pods that name only a PortClaim, and for Kubernetes before 1.36
   - [ ] Interception of the cluster DNS address off by default, then deleted

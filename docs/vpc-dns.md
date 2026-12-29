@@ -1,8 +1,9 @@
 # VPC DNS: a resolver address of its own
 
-**Status: DESIGN, not built.** What runs today is described in
-[services-in-vpc.md](services-in-vpc.md) ("DNS — split-horizon resolver") and
-[internals.md](internals.md) ("VPC DNS steering").
+**Status: the address is served (§3); the rest is not built.** Pods are not pointed
+at it yet, and the resolver is still a container of the agent pod. What runs today
+is described in [services-in-vpc.md](services-in-vpc.md) ("DNS — split-horizon
+resolver") and [internals.md](internals.md) ("VPC DNS steering").
 
 A VPC pod's `resolv.conf` names the cluster DNS address, which does not exist
 inside a VPC. The datapath intercepts queries to it and sends them to a
@@ -333,8 +334,6 @@ door was kept.
 
 ## 8. To verify while building
 
-- `from_pod` is close to the 512-byte stack limit. If the new match does not
-  fit, it becomes a tail call.
 - Guests that treat `169.254.0.0/16` as on-link send ARP for the resolver
   address instead of using their gateway. The host side of the veth must answer.
 - End to end on kind: a VPC whose range covers the cluster DNS address, two VPCs
