@@ -13,14 +13,3 @@ imagePullSecrets:
   {{- toYaml . | nindent 2 }}
 {{- end }}
 {{- end -}}
-
-{{/* nodeSelector, affinity, tolerations and topologySpreadConstraints from a
-     values map, each rendered only when set. */}}
-{{- define "cozyplane.placement" -}}
-{{- range $key := list "nodeSelector" "affinity" "tolerations" "topologySpreadConstraints" }}
-{{- with index $ $key }}
-{{ $key }}:
-  {{- toYaml . | nindent 2 }}
-{{- end }}
-{{- end }}
-{{- end -}}

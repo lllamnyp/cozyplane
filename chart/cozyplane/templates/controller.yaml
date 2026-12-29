@@ -246,7 +246,6 @@ spec:
       serviceAccountName: cozyplane-controller
       priorityClassName: {{ .Values.controller.priorityClassName }}
       {{- include "cozyplane.imagePullSecrets" . | nindent 6 }}
-      {{- include "cozyplane.placement" .Values.controller | nindent 6 }}
       containers:
         - name: controller
           image: {{ .Values.image }}

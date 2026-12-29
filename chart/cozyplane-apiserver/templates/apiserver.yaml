@@ -178,7 +178,6 @@ spec:
         app: cozyplane-etcd
     spec:
       {{- include "cozyplane-apiserver.imagePullSecrets" . | nindent 6 }}
-      {{- include "cozyplane-apiserver.placement" .Values.etcd | nindent 6 }}
       containers:
         - name: etcd
           image: {{ .Values.etcd.image }}
@@ -300,7 +299,22 @@ spec:
     spec:
       serviceAccountName: cozyplane-apiserver
       {{- include "cozyplane-apiserver.imagePullSecrets" . | nindent 6 }}
-      {{- include "cozyplane-apiserver.placement" .Values | nindent 6 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: apiserver
           image: {{ .Values.image }}

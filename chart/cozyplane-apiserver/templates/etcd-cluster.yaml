@@ -121,7 +121,18 @@ spec:
     medium: Memory
     {{- end }}
     size: {{ .Values.etcd.operator.size }}
-  {{- include "cozyplane-apiserver.placement" .Values.etcd.operator | nindent 2 }}
+  {{- with .Values.etcd.operator.affinity }}
+  affinity:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.etcd.operator.tolerations }}
+  tolerations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.etcd.operator.topologySpreadConstraints }}
+  topologySpreadConstraints:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   options:
     autoCompactionMode: periodic
     autoCompactionRetention: "5m"
