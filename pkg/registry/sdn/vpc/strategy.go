@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"slices"
 
 	"github.com/lllamnyp/cozyplane/api/sdn"
@@ -94,6 +95,21 @@ func (vpcStrategy) Validate(ctx context.Context, obj runtime.Object) field.Error
 	return validateVPCSpec(obj.(*sdn.VPC))
 }
 
+// reservedRanges are the ranges no VPC may overlap (docs/design.md §3).
+var reservedRanges = []struct {
+	prefix netip.Prefix
+	use    string
+}{
+	{netip.MustParsePrefix("169.254.0.0/16"), "link-local"},
+	{netip.MustParsePrefix("fe80::/10"), "link-local"},
+	{netip.MustParsePrefix("fd43:5a50:4c4e::/48"), "cozyplane's service addresses"},
+	{netip.MustParsePrefix("0.0.0.0/8"), "\"this network\""},
+	{netip.MustParsePrefix("127.0.0.0/8"), "loopback"},
+	{netip.MustParsePrefix("224.0.0.0/4"), "multicast"},
+	{netip.MustParsePrefix("ff00::/8"), "multicast"},
+	{netip.MustParsePrefix("::/8"), "reserved by the IETF"},
+}
+
 // validateVPCSpec rejects a VPC that cannot become a working network.
 //
 // This is the group's ONLY validation layer: the tenant kinds are served by the
@@ -125,6 +141,17 @@ func validateVPCSpec(vpc *sdn.VPC) field.ErrorList {
 		if !ip.Equal(ipnet.IP) || ipnet.String() != c {
 			errs = append(errs, field.Invalid(p, c,
 				"must be in canonical form (the network address and prefix, e.g. "+ipnet.String()+")"))
+		}
+		// netip, because net.IPNet takes ::ffff:0:0/96 for IPv4.
+		prefix, err := netip.ParsePrefix(c)
+		if err != nil {
+			errs = append(errs, field.Invalid(p, c, "not a valid CIDR"))
+			continue
+		}
+		for _, r := range reservedRanges {
+			if prefix.Overlaps(r.prefix) {
+				errs = append(errs, field.Invalid(p, c, "overlaps the reserved range "+r.prefix.String()+" ("+r.use+")"))
+			}
 		}
 	}
 	return errs

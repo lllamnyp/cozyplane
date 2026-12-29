@@ -132,6 +132,10 @@ spec:
   cidrs: ["10.10.0.0/24"]   # IPv4; may overlap other VPCs (see Limitations)
 ```
 
+A few ranges are reserved, such as link-local and multicast, and a VPC that
+overlaps one is refused. The error names the range; the full list is in
+[design.md](design.md) §3, "VPC address ranges".
+
 ```bash
 kubectl apply -f vpc.yaml
 kubectl -n team-a get vpc tenant-a -o wide
