@@ -375,14 +375,16 @@ func (s *informerState) PortByFabricIP(ip string) *sdnv1alpha1.Port {
 		return nil
 	}
 	objs, err := s.ports.ByIndex(podUIDIndex, fip.Spec.PodUID)
-	if err != nil || len(objs) == 0 {
+	if err != nil {
 		return nil
 	}
-	p, ok := objs[0].(*sdnv1alpha1.Port)
-	if !ok {
-		return nil
+	// A pod has a Port per interface, possibly in different VPCs; only the primary one's DNS is steered.
+	for _, obj := range objs {
+		if p, ok := obj.(*sdnv1alpha1.Port); ok && p.Labels[sdnv1alpha1.LabelPodInterface] == "" {
+			return p
+		}
 	}
-	return p
+	return nil
 }
 
 func (s *informerState) Service(ns, name string) *corev1.Service {
