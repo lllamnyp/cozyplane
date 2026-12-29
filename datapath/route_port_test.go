@@ -48,7 +48,7 @@ type rtPortFamily struct {
 	// The VPC, what the route sends to the router, a peer, the cluster.
 	vpcCIDR, remoteCIDR, peerCIDR, clusterCIDR string
 	router, pod, farPod, remote, stranger      net.IP
-	peerPod, clusterPod, gateway               net.IP
+	peerPod, clusterPod, gateway, node         net.IP
 }
 
 var rtPortFamilies = []rtPortFamily{
@@ -58,6 +58,7 @@ var rtPortFamilies = []rtPortFamily{
 		router: net.ParseIP("10.10.0.4").To4(), pod: net.ParseIP("10.10.0.5").To4(), farPod: net.ParseIP("10.10.0.6").To4(),
 		remote: net.ParseIP("192.0.2.10").To4(), stranger: net.ParseIP("198.51.100.1").To4(),
 		peerPod: net.ParseIP("10.20.0.5").To4(), clusterPod: net.ParseIP("10.244.1.5").To4(), gateway: net.ParseIP("169.254.1.1").To4(),
+		node: net.ParseIP("172.16.0.1").To4(),
 	},
 	{
 		name:    "v6",
@@ -65,6 +66,7 @@ var rtPortFamilies = []rtPortFamily{
 		router: net.ParseIP("fd00:10::4"), pod: net.ParseIP("fd00:10::5"), farPod: net.ParseIP("fd00:10::6"),
 		remote: net.ParseIP("2001:db8:2::10"), stranger: net.ParseIP("2001:db8:3::1"),
 		peerPod: net.ParseIP("fd00:20::5"), clusterPod: net.ParseIP("fd00:244::5"), gateway: net.ParseIP("fe80::1"),
+		node: net.ParseIP("2001:db8:ffff::1"),
 	},
 }
 
@@ -95,6 +97,8 @@ func rtPortLoad(t *testing.T, f rtPortFamily, self net.IP) *ebpf.Collection {
 		rtPortPut(t, coll, "networks", rtPortKey(t, rtPortNet, cidr), n)
 	}
 	rtPortPut(t, coll, "internal", rtPortKey(t, 0, f.clusterCIDR), uint8(1))
+	node, _ := addr128(f.node)
+	rtPortPut(t, coll, "np_nodes", node, uint8(0))
 	rtPortPut(t, coll, "params", cfgGeneveIfindex, uint32(1))
 	for ifindex, ip := range map[uint32]net.IP{rtPortIf: self, rtPortOtherIf: other} {
 		rtPortPut(t, coll, "ports", ifindex, uint32(rtPortNet))
@@ -110,12 +114,12 @@ func rtPortLoad(t *testing.T, f rtPortFamily, self net.IP) *ebpf.Collection {
 func rtPortRoute(t *testing.T, coll *ebpf.Collection, f rtPortFamily, cidr string) {
 	t.Helper()
 	router, _ := addr128(f.router)
-	rtPortPut(t, coll, "vpc_routes", rtPortKey(t, rtPortTable, cidr), overlayRtVal{Kind: uint8(RoutePort), V6: isV6CIDR(cidr)})
-	rtPortPut(t, coll, "rt_port", rtPortKey(t, rtPortTable, cidr), router)
+	rtPortPut(t, coll, "vpc_routes", rtPortRouteKey(t, rtPortTable, cidr), overlayRtVal{Kind: uint8(RoutePort)})
+	rtPortPut(t, coll, "rt_port", rtPortRouteKey(t, rtPortTable, cidr), router)
 	var ep overlayEndpoint
 	if err := coll.Maps["locals"].Lookup(rtPortLocal(f.router), &ep); err == nil {
-		rtPortPut(t, coll, "fwd_src", rtPortKey(t, ep.Ifindex, cidr),
-			overlayFwdGrant{Net: rtPortNet, V6: uint16(isV6CIDR(cidr)), Ip: router})
+		rtPortPut(t, coll, "fwd_src", rtPortRouteKey(t, ep.Ifindex, cidr),
+			overlayFwdGrant{Net: rtPortNet, Ip: router})
 	}
 }
 
@@ -147,6 +151,15 @@ func rtPortPut(t *testing.T, coll *ebpf.Collection, name string, key, value any)
 func rtPortKey(t *testing.T, scope uint32, cidr string) overlayLpmKey {
 	t.Helper()
 	k, err := lpmKey(scope, cidr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func rtPortRouteKey(t *testing.T, scope uint32, cidr string) overlayLpmKey {
+	t.Helper()
+	k, err := routeKey(scope, cidr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,6 +311,7 @@ func TestRoutePortSourceCheck(t *testing.T) {
 			{"the router, as a neighbour in the VPC", f.anywhere(), f.router, f.farPod, f.pod, lbVPCActShot},
 			{"the router, as a pod of a peer", f.anywhere(), f.router, f.peerPod, f.pod, lbVPCActShot},
 			{"the router, as a pod of the cluster", f.anywhere(), f.router, f.clusterPod, f.pod, lbVPCActShot},
+			{"the router, as a node", f.anywhere(), f.router, f.node, f.pod, lbVPCActShot},
 			{"the router, as the pod's gateway", f.anywhere(), f.router, f.gateway, f.pod, lbVPCActShot},
 			{"the router, as the resolver", f.anywhere(), f.router, map[string]net.IP{"v4": net.ParseIP("169.254.169.253").To4(), "v6": net.ParseIP("fd43:5a50:4c4e::53")}[f.name], f.pod, lbVPCActShot},
 			{"the router, into a peer", f.anywhere(), f.router, f.remote, f.peerPod, lbVPCActShot},
@@ -477,6 +491,90 @@ func TestRoutePortFamilies(t *testing.T) {
 	}
 }
 
+// An IPv6 packet to a NAT64 address follows the IPv6 routes, not the IPv4 ones that
+// share its bits.
+func TestRoutePortNAT64Destination(t *testing.T) {
+	v4, v6 := rtPortFamilies[0], rtPortFamilies[1]
+	for _, tc := range []struct {
+		name string
+		kind RouteKind
+		want uint32
+	}{
+		{"a blackhole", RouteBlackhole, lbVPCActShot},
+		{"the router", RoutePort, lbVPCActRedirect},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coll := rtPortLoad(t, v6, v6.pod)
+			// 0.0.0.0/0 goes the other way.
+			other := RoutePort
+			if tc.kind == RoutePort {
+				other = RouteBlackhole
+			}
+			rtPortRoute(t, coll, v4, "0.0.0.0/0")
+			rtPortRoute(t, coll, v6, "::/0")
+			rtPortPut(t, coll, "vpc_routes", rtPortRouteKey(t, rtPortTable, "0.0.0.0/0"), overlayRtVal{Kind: uint8(other)})
+			rtPortPut(t, coll, "vpc_routes", rtPortRouteKey(t, rtPortTable, "::/0"), overlayRtVal{Kind: uint8(tc.kind)})
+			ret, _, _ := rtPortRun(t, coll, "cozyplane_from_pod", 0, rtPortPacket(v6.pod, net.ParseIP("64:ff9b::808:808"), unix.IPPROTO_TCP, tcpSYN, 80))
+			if ret != tc.want {
+				t.Errorf("verdict %d, want %d", ret, tc.want)
+			}
+			if tc.kind == RouteBlackhole {
+				if n := rtPortRouteDrops(t, coll, 0); n != 1 {
+					t.Errorf("blackhole drops = %d, want 1", n)
+				}
+			}
+		})
+	}
+}
+
+// What the router sends to an address of the VPC that no Port has is counted.
+func TestRoutePortNoSuchPort(t *testing.T) {
+	rtPortEach(t, func(t *testing.T, f rtPortFamily) {
+		coll := rtPortLoad(t, f, f.router)
+		nobody := append(net.IP(nil), f.pod...)
+		nobody[len(nobody)-1] = 99
+		if ret, _, _ := rtPortRun(t, coll, "cozyplane_from_pod", 0, rtPortPacket(f.remote, nobody, unix.IPPROTO_TCP, tcpSYN, 80)); ret != lbVPCActShot {
+			t.Errorf("verdict %d, want drop", ret)
+		}
+		if n := rtPortRouteDrops(t, coll, 4); n != 1 {
+			t.Errorf("no_port drops = %d, want 1", n)
+		}
+	})
+}
+
+// 0.0.0.0/0 and 64:ff9b::/96 are two routes, and an entry that cannot be programmed
+// is dropped without holding up other tables.
+func TestSyncRoutes(t *testing.T) {
+	coll := lbVPCLoad(t)
+	m := &Manager{}
+	m.objs.VpcRoutes, m.objs.RtPort = coll.Maps["vpc_routes"], coll.Maps["rt_port"]
+	kind := func(table uint32, cidr string) RouteKind {
+		var v overlayRtVal
+		_ = m.objs.VpcRoutes.Lookup(rtPortRouteKey(t, table, cidr), &v)
+		return RouteKind(v.Kind)
+	}
+	if err := m.SyncRoutes([]Route{
+		{Table: 7, CIDR: "0.0.0.0/0", Kind: RouteInternet},
+		{Table: 7, CIDR: "64:ff9b::/96", Kind: RoutePort, Port: "fd00:10::4"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if a, b := kind(7, "0.0.0.0/0"), kind(7, "64:ff9b::/96"); a != RouteInternet || b != RoutePort {
+		t.Errorf("kinds %d and %d, want %d and %d", a, b, RouteInternet, RoutePort)
+	}
+	if err := m.SyncRoutes([]Route{
+		{Table: 7, CIDR: "192.0.2.0/24", Kind: RouteBlackhole},
+		{Table: 7, CIDR: "192.0.2.0/24", Kind: RouteInternet},
+		{Table: 7, CIDR: "198.51.100.0/24", Kind: RoutePort, Port: "bad"},
+		{Table: 8, CIDR: "0.0.0.0/0", Kind: RouteInternet},
+	}); err == nil {
+		t.Error("no error for the bad entries")
+	}
+	if a, b, c := kind(7, "192.0.2.0/24"), kind(7, "198.51.100.0/24"), kind(8, "0.0.0.0/0"); a != RouteUnresolved || b != RouteUnresolved || c != RouteInternet {
+		t.Errorf("kinds %d, %d, %d; want the bad entries unresolved and table 8 programmed", a, b, c)
+	}
+}
+
 // A route inside a peer's CIDR works both ways; a shorter one never lets the router
 // send as a peer.
 func TestRoutePortInsidePeer(t *testing.T) {
@@ -492,8 +590,8 @@ func TestRoutePortInsidePeer(t *testing.T) {
 			t.Errorf("a default route: verdict %d, want drop", ret)
 		}
 		router, _ := addr128(f.router)
-		rtPortPut(t, coll, "fwd_src", rtPortKey(t, rtPortIf, inside),
-			overlayFwdGrant{Net: rtPortNet, V6: uint16(isV6CIDR(inside)), Peer: 1, Ip: router})
+		rtPortPut(t, coll, "fwd_src", rtPortRouteKey(t, rtPortIf, inside),
+			overlayFwdGrant{Net: rtPortNet, Peer: 1, Ip: router})
 		if ret := reply(coll); ret != lbVPCActRedirect {
 			t.Errorf("a route inside the peer's CIDR: verdict %d, want redirect", ret)
 		}
@@ -533,6 +631,16 @@ func TestRoutePortMetering(t *testing.T) {
 			t.Errorf("mark %#x: rx %d, tx %d; want 1 and 1", mark, rx, tx)
 		}
 	}
+}
+
+// rtPortRouteDrops is what route_drops says for the VPC and a reason.
+func rtPortRouteDrops(t *testing.T, coll *ebpf.Collection, reason uint32) uint64 {
+	t.Helper()
+	var n uint64
+	if err := coll.Maps["route_drops"].Lookup(overlayRouteDropKey{Net: rtPortNet, Reason: reason}, &n); err != nil {
+		t.Fatalf("read route_drops: %v", err)
+	}
+	return n
 }
 
 // rtPortDrops is what the VPC's security-group drop counter says.

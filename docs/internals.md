@@ -216,7 +216,9 @@ so this is the placement-independent point for ingress policy. For each packet:
    gateway forwards inward has an off-VPC source (the internet, cluster DNS),
    so `srcnet` is 0, but it was blessed in-kernel (see below) and tenants
    cannot forge that. This keeps the anti-spoof property: an in-VPC pod
-   spoofing an external source is still dropped.
+   spoofing an external source is still dropped. A packet to or from a Port that a
+   route targets carries `RT_HOP` or `RT_FWD` and is admitted before this check;
+   `from_router` has already checked its source (docs/vpc-egress.md §3.4).
 
 **`cozyplane_from_overlay`** — attached at the **ingress of the Geneve
 device**, where packets arrive decapsulated but with the tunnel key readable.
@@ -228,7 +230,10 @@ Gateway plumbing only; everything else passes through untouched:
 2. an off-net destination arriving on a VPC's VNI is tenant→outside traffic
    for a gateway hosted on **this** node: the kernel has no route for it, so
    redirect it into the gateway's VPC leg (through the gateway's `to_pod`);
-3. on the default VNI, a local default-network pod is delivered by redirect
+3. an inner destination MAC `02:cf:ce:…` or `02:cf:cd:…` marks a packet to or from a
+   Port that a route targets: it is delivered with `RT_HOP` or `RT_FWD` set
+   (docs/vpc-egress.md §5.2);
+4. on the default VNI, a local default-network pod is delivered by redirect
    into its veth when `params[CFG_NET0_DIRECT]` is set, i.e. when no
    kube-proxy needs its conntrack to see the packet (see "Trick 2"). With a
    kube-proxy present it goes to the kernel instead.
@@ -1100,12 +1105,13 @@ and counts its `NATPortBlock` leases. `RouteTableReconciler` allocates table ids
 picks each VPC's default table; `RouteReconciler` sets each Route's state
 (`Active` / `Unresolved` / `Conflict`); `NATPortBlockGCReconciler` deletes the
 leases of deleted NAT gateways and of nodes gone for the grace period. On the agent,
-`watchEgress` programs `vpc_routes`, `port_rt`, `nat_gw`, `nat_addrs` and
+`watchEgress` programs `vpc_routes`, `rt_port`, `fwd_src`, `port_rt`, `nat_gw`, `nat_addrs` and
 `nat_blk_owner`, claims, acks and releases leases, and sweeps expired flows out of
 `nat_rev`/`nat_fwd` every 30 s. In the datapath, `from_pod` tail-calls `vpc_egress`
 (lb_prog slot 4) for every off-VPC or peered packet of a VPC Port; `vpc_egress`
 SNATs, rewrites to the FloatingIP or drops, or hands the packet back to `from_pod`
-(slot 5) marked `RT_DONE`. Replies and ICMP errors to a NAT gateway address go from
+(slot 5) marked `RT_DONE`. A route to a Port goes on to `to_router` (slot 9), and what
+that Port forwards into the VPC is checked in `from_router` (slot 8). Replies and ICMP errors to a NAT gateway address go from
 `from_uplink`/`from_overlay` to `nat_reverse` (slot 6). The pod path is: a privileged
 pod running `cozyplane-gateway` with the `gateway-for` annotation, Recreate
 strategy (the `.1` Port claim cannot roll). Deletion (egress disabled or VPC

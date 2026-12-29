@@ -326,7 +326,7 @@ address only when all of this holds:
 | check | why |
 |-------|-----|
 | some Active route of the VPC, in any of its tables, sends a destination that contains the source to this very Port | the Port forwards from where it was told to route, and no other Port does |
-| the source is not an address of the VPC or of the cluster, not the VPC's resolver, and not link-local, loopback or multicast | a `0.0.0.0/0` route contains them all; without this the router could pose as any pod |
+| the source is not an address of the VPC, of a node or in `egress.internalCIDRs`, not the VPC's resolver, and not link-local, loopback or multicast | a `0.0.0.0/0` route contains them all; without this the router could pose as any pod |
 | the source is not an address of a peer, unless the route's destination lies inside that peer's CIDR | with `10.50.0.0/16` peered, a route `10.50.10.0/24 → portClaim` takes that /24 from the peer (§3.1), so the router answers for it; `0.0.0.0/0` does not take the peer's range |
 | the destination is an address of the same VPC | a peer has not agreed to this route; two routers do not relay through the VPC |
 
@@ -368,7 +368,11 @@ north-south traffic:
   `0.0.0.0/0 → internet`. It may be the same table: the router's own packet to a
   destination routed to it is dropped (`no_port`), not looped back.
 - A destination inside the cluster's own ranges is not routed (§3.1 step 2).
-- What the remote site sends to a ServiceVIP is dropped: it must address the pods.
+- What the remote site sends to a ServiceVIP is dropped (`no_port`): it must address
+  the pods.
+- An IPv6 destination inside `64:ff9b::/96` follows the IPv6 routes, so a NAT64 router
+  can be the target of that prefix. It cannot serve the IPv4 addresses of the VPC, of a
+  peer or in `egress.internalCIDRs`: those ranges are compared without the family.
 - A packet with IPv4 options or an IPv6 extension header, a v6 fragment included,
   is dropped and counted in `cozyplane_sg_drops_total`: the group checks read the
   port at a fixed offset.
@@ -551,7 +555,7 @@ the fabric bridge.
 `route_drops[{net, reason}]` counts routing refusals per VPC: `blackhole`,
 `unresolved`, `no_floating_ip` (an `internet` route from a Port without one),
 `no_port` (the target Port of a `portClaim` route is not there, or is the sender
-itself), and `no_route`. A refused packet is dropped; it never falls through to another egress
+itself, or a router sent to an address of the VPC that no Port has), and `no_route`. A refused packet is dropped; it never falls through to another egress
 path.
 
 ## 5. Datapath
@@ -563,7 +567,7 @@ path.
 | `port_rt` | HASH | `{net, Port IP}` → table id | agent, for local Ports |
 | `vpc_routes` | LPM | `{table id, prefix}` → `{kind, natgateway id}`; kind ∈ local, peer, nat, internet, blackhole, unresolved, port | agent; local and peer entries are copied into every table of the VPC |
 | `rt_port` | LPM | `{table id, prefix}` → the target Port's VPC IP, for `port` routes | agent |
-| `fwd_src` | LPM | `{host veth ifindex, prefix}` → `{net, Port VPC IP, family, inside a peer}`: the router behind that veth may forward from the prefix (§3.4) | agent, this node's routers |
+| `fwd_src` | LPM | `{host veth ifindex, prefix}` → `{net, Port VPC IP, inside a peer}`: the router behind that veth may forward from the prefix (§3.4) | agent, this node's routers |
 | `nat_gw` | HASH | natgateway id → `{v4, v6, net, active blocks[8], count}` | agent, this node's blocks |
 | `nat_addrs` | HASH | address → `{natgateway id, net}` | agent, every node |
 | `nat_blk_owner` | HASH | `{natgateway id, block}` → node IP | agent, every node |
@@ -617,9 +621,10 @@ nothing for it. A grant counts only while its Port is the one delivered to that 
 (`locals`), so the agent may write it for a router that is still migrating in, and it
 takes effect at the cutover.
 
-IPv4 addresses are stored inside `64:ff9b::/96`, which `::/0` contains. `vpc_routes` and
-`fwd_src` entries therefore record their family, and an IPv6 entry never matches an IPv4
-packet.
+IPv4 addresses are stored inside `64:ff9b::/96`, which `::/0` contains and which can be
+an IPv6 destination itself. In `vpc_routes`, `rt_port` and `fwd_src` the top bit of the
+key's first word (table id or ifindex) therefore tells the family, and a packet matches
+entries of its own family only.
 
 The FloatingIP egress rewrite and the VPC SNAT move from `from_pod` into
 `vpc_egress`. Every off-VPC or peered packet of a VPC Port pays one tail call, and
@@ -629,7 +634,8 @@ the block lookup of §4.4 and the ICMP-error translation of §4.5. `from_uplink`
 passes a frame addressed to another host's MAC (`PACKET_OTHERHOST`) to the kernel
 untouched: an underlay that floods frames, such as an OCI VLAN, would otherwise
 deliver one reply per node that received it. The tail-call slots
-are 4 and 5 of `lb_prog`, which is not pinned.
+of `lb_prog`, which is not pinned, are 4 (`vpc_egress`), 5 (`from_pod`), 6
+(`nat_reverse`), 8 (`from_router`) and 9 (`to_router`).
 
 ## 6. Who does what
 

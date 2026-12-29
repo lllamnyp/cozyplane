@@ -521,9 +521,18 @@ struct {
 
 struct rt_val {
 	__u8 kind;
-	__u8 v6;     // set on an IPv6 destination
+	__u8 pad;
 	__u16 natgw; // NAT gateway id, for RT_NAT
 };
+
+// RT_V6 marks the scope_net of an IPv6 prefix in vpc_routes, rt_port and fwd_src:
+// IPv4 is stored inside 64:ff9b::/96, so the address does not tell the family.
+#define RT_V6 0x80000000
+
+static __always_inline __u32 rt_scope(__u32 id, int is_v6)
+{
+	return is_v6 ? id | RT_V6 : id;
+}
 
 // port_rt: a local VPC Port {net, VPC IP} -> its route table id. Absent means the
 // Port has no table: only its local and peer routes apply.
@@ -561,8 +570,7 @@ struct {
 // fwd_grant lets the interface of Port {net, ip} forward from a prefix.
 struct fwd_grant {
 	__u32 net;
-	__u16 v6;   // family of the prefix
-	__u16 peer; // the prefix lies inside a peer's CIDR
+	__u32 peer; // the prefix lies inside a peer's CIDR
 	struct addr128 ip;
 };
 
@@ -5653,7 +5661,7 @@ int cozyplane_to_router(struct __sk_buff *skb)
 	if (!tbl)
 		return TC_ACT_SHOT;
 	__u32 table = *tbl;
-	struct lpm_key rk = { .prefixlen = LPM_FULL, .scope_net = table, .addr = p.dst };
+	struct lpm_key rk = { .prefixlen = LPM_FULL, .scope_net = rt_scope(table, p.is_v6), .addr = p.dst };
 	struct addr128 *hp = bpf_map_lookup_elem(&rt_port, &rk);
 	if (!hp) {
 		route_drop(net, RTD_NO_PORT);
@@ -5706,10 +5714,8 @@ int cozyplane_vpc_egress(struct __sk_buff *skb)
 	__u32 *tbl = bpf_map_lookup_elem(&port_rt, &pk);
 	if (!tbl)
 		return rt_back(skb); // no table: local and peer routes only
-	struct lpm_key rk = { .prefixlen = LPM_FULL, .scope_net = *tbl, .addr = p.dst };
+	struct lpm_key rk = { .prefixlen = LPM_FULL, .scope_net = rt_scope(*tbl, p.is_v6), .addr = p.dst };
 	struct rt_val *r = bpf_map_lookup_elem(&vpc_routes, &rk);
-	if (r && r->v6 && !p.is_v6)
-		r = NULL; // ::/0 also covers the NAT64 form of v4 addresses
 	if (!r) {
 		// Local and peer CIDRs are in every table; a miss on one of them
 		// is the agent catching up, so let from_pod deliver it.
@@ -5768,9 +5774,9 @@ int cozyplane_from_router(struct __sk_buff *skb)
 		return TC_ACT_SHOT;
 
 	int ok = 0, peer = 0;
-	struct lpm_key k = { .prefixlen = LPM_FULL, .scope_net = ifindex, .addr = p.src };
+	struct lpm_key k = { .prefixlen = LPM_FULL, .scope_net = rt_scope(ifindex, p.is_v6), .addr = p.src };
 	struct fwd_grant *g = bpf_map_lookup_elem(&fwd_src, &k);
-	if (g && g->net == net && !g->v6 == !p.is_v6) {
+	if (g && g->net == net) {
 		struct endpoint *ep = local_of(net, g->ip);
 		ok = ep && ep->ifindex == ifindex;
 		peer = g->peer;
@@ -5789,7 +5795,8 @@ int cozyplane_from_router(struct __sk_buff *skb)
 	struct addr128 resolver;
 	vpc_resolver(&resolver, p.is_v6);
 	__u32 owner = net_of(&networks, net, p.src);
-	if (!ok || addr128_eq(&p.src, &resolver) || owner == net || (owner && !peer) || is_internal(p.src) || !rt_l4_fixed(skb, &p) ||
+	if (!ok || addr128_eq(&p.src, &resolver) || owner == net || (owner && !peer) || is_internal(p.src) ||
+	    bpf_map_lookup_elem(&np_nodes, &p.src) || !rt_l4_fixed(skb, &p) ||
 	    net_of(&networks, net, p.dst) != net) {
 		count_sg_drop(net);
 		return TC_ACT_SHOT;
@@ -5801,8 +5808,10 @@ int cozyplane_from_router(struct __sk_buff *skb)
 		return deliver_local(skb, l);
 	}
 	__u32 *node = remote_of(net, p.dst);
-	if (!node)
+	if (!node) {
+		route_drop(net, RTD_NO_PORT);
 		return TC_ACT_SHOT;
+	}
 	return encap_rt(skb, net, *node, RT_DMAC_FWD, 0);
 }
 
@@ -6610,7 +6619,7 @@ int cozyplane_from_overlay(struct __sk_buff *skb)
 		__u32 table = 0, mark = RT_FWD;
 		if (dmac[2] == RT_DMAC_HOP) {
 			table = (__u32)dmac[3] << 16 | (__u32)dmac[4] << 8 | dmac[5];
-			struct lpm_key rk = { .prefixlen = LPM_FULL, .scope_net = table, .addr = p.dst };
+			struct lpm_key rk = { .prefixlen = LPM_FULL, .scope_net = rt_scope(table, p.is_v6), .addr = p.dst };
 			struct addr128 *hop = bpf_map_lookup_elem(&rt_port, &rk);
 			if (!hop)
 				return TC_ACT_SHOT;

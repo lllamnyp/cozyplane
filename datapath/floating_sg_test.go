@@ -201,10 +201,18 @@ func floatSGSend(t *testing.T, coll *ebpf.Collection, f floatSGFamily, pkt []byt
 	public, _ := addr128(f.public)
 	vpc, _ := addr128(f.vpc)
 	pod := overlayLocalKey{Net: lbVPCNet, Ip: vpc}
+	cidr := "::/0"
+	if f.vpc.To4() != nil {
+		cidr = "0.0.0.0/0"
+	}
+	route, err := routeKey(table, cidr)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, row := range map[string][2]any{
 		"ports":           {uint32(1), uint32(lbVPCNet)},
 		"port_rt":         {&pod, uint32(table)},
-		"vpc_routes":      {&overlayLpmKey{Prefixlen: 32, ScopeNet: table}, &overlayRtVal{Kind: internet}},
+		"vpc_routes":      {&route, &overlayRtVal{Kind: internet}},
 		"floating_egress": {&pod, &public},
 		"params":          {uint32(uplink), uint32(1)},
 		"sg_egress_cidr": {&overlaySgCidrKey{

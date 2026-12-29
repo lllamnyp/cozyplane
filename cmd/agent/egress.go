@@ -488,8 +488,10 @@ type egressWatcher struct {
 	idleSince   map[types.UID]time.Time
 	active      map[uint32]int
 	leftAt      map[vpcKey]time.Time // tablesFor's memory
-	// vethMissing is set while a route's target is a Port of this node with no veth yet.
-	vethMissing bool
+	// grantRetry is set while fwd_src may not match the routes.
+	grantRetry bool
+	listVeths  func() ([]datapath.LocalPortVeth, error)
+	veths      []datapath.LocalPortVeth // the last list that succeeded
 }
 
 // watchEgress starts the VPC egress watcher (docs/vpc-egress.md §6).
@@ -508,6 +510,7 @@ func watchEgress(ctx context.Context, sdn sdninformers.SharedInformerFactory, lo
 		pending:     map[types.UID]time.Time{},
 		pendingName: map[types.UID]string{},
 		blockIdle:   map[datapath.NATBlock]time.Time{},
+		listVeths:   datapath.ListLocalPortVeths,
 	}
 	if err := mgr.ClearLegacyVPCNAT(); err != nil {
 		w.log.Warn("clear legacy VPC NAT maps", "err", err)
@@ -552,7 +555,7 @@ func watchEgress(ctx context.Context, sdn sdninformers.SharedInformerFactory, lo
 				w.sweep()
 				w.resync(ctx)
 			case <-pressure.C:
-				if w.checkPressure() || w.vethMissing {
+				if w.checkPressure() || w.grantRetry {
 					w.resync(ctx)
 				}
 			}
@@ -643,7 +646,10 @@ func (w *egressWatcher) resync(ctx context.Context) {
 			netOf[uint32(t.Status.ID)] = uint32(vpc.Status.VNI)
 		}
 	}
-	w.syncForwardGrants(planned, netOf, peerCIDRs, local)
+	if err := w.mgr.SyncForwardGrants(w.forwardGrants(planned, netOf, peerCIDRs, local)); err != nil {
+		w.log.Error("sync fwd_src", "err", err)
+		w.grantRetry = true
+	}
 	if err := w.mgr.SyncPortTables(portTables); err != nil {
 		w.log.Error("sync port_rt", "err", err)
 	}
@@ -741,21 +747,22 @@ func (w *egressWatcher) resync(ctx context.Context) {
 	w.publishMetrics(natgws, vpcList)
 }
 
-// syncForwardGrants programs fwd_src from the compiled routes. local holds this
-// node's Ports.
-func (w *egressWatcher) syncForwardGrants(routes []datapath.Route, netOf map[uint32]uint32,
-	peerCIDRs map[uint32][]string, local map[datapath.PortTable]bool) {
-	w.vethMissing = false
-	var veths []datapath.LocalPortVeth
-	if slices.ContainsFunc(routes, func(r datapath.Route) bool { return r.Kind == datapath.RoutePort }) {
-		var err error
-		if veths, err = datapath.ListLocalPortVeths(); err != nil {
-			w.log.Error("list pod veths for fwd_src", "err", err)
-			w.vethMissing = true
-			return
-		}
+// forwardGrants returns the grants for the compiled routes and sets grantRetry. local
+// holds this node's Ports. When it cannot list the veths it uses the last list: the
+// datapath ignores a grant whose Port is not behind that veth.
+func (w *egressWatcher) forwardGrants(routes []datapath.Route, netOf map[uint32]uint32,
+	peerCIDRs map[uint32][]string, local map[datapath.PortTable]bool) []datapath.ForwardGrant {
+	w.grantRetry = false
+	if !slices.ContainsFunc(routes, func(r datapath.Route) bool { return r.Kind == datapath.RoutePort }) {
+		return nil
 	}
-	grants := planForwardGrants(routes, netOf, peerCIDRs, veths)
+	if veths, err := w.listVeths(); err != nil {
+		w.log.Error("list pod veths for fwd_src", "err", err)
+		w.grantRetry = true
+	} else {
+		w.veths = veths
+	}
+	grants := planForwardGrants(routes, netOf, peerCIDRs, w.veths)
 	granted := map[datapath.PortTable]bool{}
 	for _, g := range grants {
 		granted[datapath.PortTable{Net: g.Net, IP: g.Port}] = true
@@ -763,12 +770,10 @@ func (w *egressWatcher) syncForwardGrants(routes []datapath.Route, netOf map[uin
 	for _, r := range routes {
 		k := datapath.PortTable{Net: netOf[r.Table], IP: r.Port}
 		if r.Kind == datapath.RoutePort && local[k] && !granted[k] {
-			w.vethMissing = true
+			w.grantRetry = true // its veth is not there yet
 		}
 	}
-	if err := w.mgr.SyncForwardGrants(grants); err != nil {
-		w.log.Error("sync fwd_src", "err", err)
-	}
+	return grants
 }
 
 // leaseActive reports whether a lease is already marked active.

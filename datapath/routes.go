@@ -17,6 +17,7 @@ limitations under the License.
 package datapath
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 )
@@ -44,32 +45,53 @@ type Route struct {
 	Port       string
 }
 
-// SyncRoutes makes vpc_routes and rt_port exactly `want`, which must hold one
-// entry per {table, CIDR}.
+// routeScopeV6 is RT_V6 in bpf/overlay.c.
+const routeScopeV6 = 1 << 31
+
+// routeKey is the key of cidr in vpc_routes, rt_port (scope: the table id) and
+// fwd_src (scope: the ifindex).
+func routeKey(scope uint32, cidr string) (overlayLpmKey, error) {
+	key, err := lpmKey(scope, cidr)
+	if err != nil {
+		return key, err
+	}
+	if p, err := netip.ParsePrefix(cidr); err == nil && p.Addr().Is6() {
+		key.ScopeNet |= routeScopeV6
+	}
+	return key, nil
+}
+
+// SyncRoutes makes vpc_routes and rt_port exactly want. It drops the traffic of a
+// destination it cannot program, and still programs the others.
 func (m *Manager) SyncRoutes(want []Route) error {
 	w := map[overlayLpmKey]overlayRtVal{}
 	hops := map[overlayLpmKey]overlayAddr128{}
+	var errs []error
 	for _, r := range want {
-		key, err := lpmKey(r.Table, r.CIDR)
+		key, err := routeKey(r.Table, r.CIDR)
 		if err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("route table %d: %w", r.Table, err))
+			continue
 		}
 		if _, dup := w[key]; dup {
-			return fmt.Errorf("route table %d: two entries for %s", r.Table, r.CIDR)
+			errs = append(errs, fmt.Errorf("route table %d: two entries for %s", r.Table, r.CIDR))
+			w[key] = overlayRtVal{Kind: uint8(RouteUnresolved)}
+			delete(hops, key)
+			continue
 		}
-		w[key] = overlayRtVal{Kind: uint8(r.Kind), V6: isV6CIDR(r.CIDR), Natgw: r.NATGateway}
+		w[key] = overlayRtVal{Kind: uint8(r.Kind), Natgw: r.NATGateway}
 		if r.Kind == RoutePort {
 			hop, err := addr128Str(r.Port)
 			if err != nil {
-				return fmt.Errorf("route table %d: %s: %w", r.Table, r.CIDR, err)
+				errs = append(errs, fmt.Errorf("route table %d: %s: %w", r.Table, r.CIDR, err))
+				w[key] = overlayRtVal{Kind: uint8(RouteUnresolved)}
+				continue
 			}
 			hops[key] = hop
 		}
 	}
-	if err := syncMap(m.objs.RtPort, hops); err != nil {
-		return err
-	}
-	return syncMap(m.objs.VpcRoutes, w)
+	errs = append(errs, syncMap(m.objs.RtPort, hops), syncMap(m.objs.VpcRoutes, w))
+	return errors.Join(errs...)
 }
 
 // ForwardGrant lets the Port {Net, Port}, behind host veth Ifindex, send packets
@@ -86,7 +108,7 @@ type ForwardGrant struct {
 func (m *Manager) SyncForwardGrants(want []ForwardGrant) error {
 	w := map[overlayLpmKey]overlayFwdGrant{}
 	for _, g := range want {
-		key, err := lpmKey(uint32(g.Ifindex), g.CIDR)
+		key, err := routeKey(uint32(g.Ifindex), g.CIDR)
 		if err != nil {
 			return err
 		}
@@ -94,21 +116,13 @@ func (m *Manager) SyncForwardGrants(want []ForwardGrant) error {
 		if err != nil {
 			return err
 		}
-		v := overlayFwdGrant{Net: g.Net, V6: uint16(isV6CIDR(g.CIDR)), Ip: ip}
+		v := overlayFwdGrant{Net: g.Net, Ip: ip}
 		if g.InsidePeer {
 			v.Peer = 1
 		}
 		w[key] = v
 	}
 	return syncMap(m.objs.FwdSrc, w)
-}
-
-// isV6CIDR returns 1 for an IPv6 CIDR, else 0.
-func isV6CIDR(cidr string) uint8 {
-	if p, err := netip.ParsePrefix(cidr); err == nil && p.Addr().Is6() {
-		return 1
-	}
-	return 0
 }
 
 // PortTable assigns a local Port {net, VPC IP} its route table.

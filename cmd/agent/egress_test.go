@@ -17,6 +17,8 @@ limitations under the License.
 package main
 
 import (
+	"errors"
+	"log/slog"
 	"net"
 	"reflect"
 	"testing"
@@ -171,6 +173,46 @@ func TestPlanForwardGrants(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("grants = %+v\nwant %+v", got, want)
+	}
+}
+
+// A deleted route's grant goes even when the veths cannot be listed, the others stay,
+// and the sync is retried until the list succeeds.
+func TestForwardGrantsWithoutVethList(t *testing.T) {
+	var listErr error
+	w := &egressWatcher{log: slog.New(slog.DiscardHandler), listVeths: func() ([]datapath.LocalPortVeth, error) {
+		if listErr != nil {
+			return nil, listErr
+		}
+		return []datapath.LocalPortVeth{{Net: 100, Ifindex: 7, IPs: []net.IP{net.ParseIP("10.0.0.4")}}}, nil
+	}}
+	routes := []datapath.Route{
+		{Table: 1, CIDR: "192.0.2.0/24", Kind: datapath.RoutePort, Port: "10.0.0.4"},
+		{Table: 1, CIDR: "198.51.100.0/24", Kind: datapath.RoutePort, Port: "10.0.0.4"},
+	}
+	local := map[datapath.PortTable]bool{{Net: 100, IP: "10.0.0.4"}: true}
+	for _, tc := range []struct {
+		name   string
+		err    error
+		routes []datapath.Route
+		retry  bool
+	}{
+		{"both routes", nil, routes, false},
+		{"one deleted, no list", errors.New("netlink"), routes[:1], true},
+		{"the list is back", nil, routes[:1], false},
+	} {
+		listErr = tc.err
+		var got []string
+		for _, g := range w.forwardGrants(tc.routes, map[uint32]uint32{1: 100}, nil, local) {
+			got = append(got, g.CIDR)
+		}
+		var want []string
+		for _, r := range tc.routes {
+			want = append(want, r.CIDR)
+		}
+		if !reflect.DeepEqual(got, want) || w.grantRetry != tc.retry {
+			t.Errorf("%s: grants %v, retry %v; want %v, %v", tc.name, got, w.grantRetry, want, tc.retry)
+		}
 	}
 }
 

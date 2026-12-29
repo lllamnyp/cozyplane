@@ -211,10 +211,10 @@ which must admit:
 A denied packet is dropped and counted in `sg_drops[net]`.
 
 Traffic across the VPC boundary has one group-less side. Inbound (the fabric
-bridge, a floating IP, a LoadBalancer backend) calls `sg_admit` with the
+bridge, a floating IP, a LoadBalancer backend, a Port that a route targets) calls `sg_admit` with the
 client marked as outside the VPC, so only `sg_cidr` can admit it. Outbound
-(the NAT gateway, a floating IP, the gateway pod) is checked at the source's
-`from_pod` by `ns_egress_ok`, which walks the source's groups over
+(the NAT gateway, a floating IP, the gateway pod, a Port that a route targets) is
+checked on the source's node by `ns_egress_ok`, which walks the source's groups over
 `sg_egress_cidr`.
 
 **Cost.** A verdict runs once per new TCP connection or per UDP packet. With
@@ -688,6 +688,9 @@ Scope and exemptions:
   default network (net 0) has the identical mechanism for NetworkPolicy
   (`np_ident` keyed on the address); RPF there is a follow-up, tracked
   separately — it is the same one-lookup shape.
+- **A Port that a Route targets** may also send from the route's destination
+  (docs/vpc-egress.md §3.4). It cannot send from an address of its VPC other than its
+  own, so it gains no neighbour's groups.
 - Runs before DNS steering / isolation / the encap, so a spoofed packet is
   dropped at its origin veth and never influences any downstream identity
   decision.
