@@ -17,7 +17,6 @@ limitations under the License.
 package main
 
 import (
-	"fmt"
 	"net"
 	"reflect"
 	"testing"
@@ -138,40 +137,40 @@ func TestPlanRoutesPortClaim(t *testing.T) {
 	}
 }
 
-// planForwardSources: a prefix lists exactly the Ports that a route covering it
-// points at, within one VPC.
-func TestPlanForwardSources(t *testing.T) {
+// planForwardGrants grants a destination to the veths of the Port it is routed to,
+// and to no Port of another VPC.
+func TestPlanForwardGrants(t *testing.T) {
 	port := func(table uint32, cidr, ip string) datapath.Route {
 		return datapath.Route{Table: table, CIDR: cidr, Kind: datapath.RoutePort, Port: ip}
 	}
-	got, over := planForwardSources([]datapath.Route{
+	veth := func(net_ uint32, ifindex int, ips ...string) datapath.LocalPortVeth {
+		v := datapath.LocalPortVeth{Net: net_, Ifindex: ifindex}
+		for _, ip := range ips {
+			v.IPs = append(v.IPs, net.ParseIP(ip))
+		}
+		return v
+	}
+	got := planForwardGrants([]datapath.Route{
 		port(1, "192.0.0.0/16", "10.0.0.4"),
-		port(2, "192.0.2.0/24", "10.0.0.5"), // another table of the same VPC
+		port(2, "10.50.10.0/24", "10.0.0.4"), // another table of the VPC, inside a peer
+		port(1, "10.0.0.0/8", "10.0.0.4"),    // around the peer
 		port(1, "2001:db8::/32", "fd00::4"),
-		port(3, "192.0.2.0/24", "10.0.0.9"), // another VPC
+		port(1, "198.51.100.0/24", "10.0.0.5"), // a Port of another node
+		port(3, "192.0.2.0/24", "10.0.0.4"),    // another VPC, same address
 		{Table: 1, CIDR: "0.0.0.0/0", Kind: datapath.RouteNAT, NATGateway: 3},
-		{Table: 1, CIDR: "198.51.100.0/24", Kind: datapath.RouteUnresolved},
-	}, map[uint32]uint32{1: 100, 2: 100, 3: 200})
-	want := map[datapath.ForwardSource][]string{
-		{Net: 100, CIDR: "192.0.0.0/16"}:  {"10.0.0.4"},
-		{Net: 100, CIDR: "192.0.2.0/24"}:  {"10.0.0.4", "10.0.0.5"},
-		{Net: 100, CIDR: "2001:db8::/32"}: {"fd00::4"},
-		{Net: 200, CIDR: "192.0.2.0/24"}:  {"10.0.0.9"},
+	}, map[uint32]uint32{1: 100, 2: 100, 3: 200}, map[uint32][]string{100: {"10.50.0.0/16"}},
+		[]datapath.LocalPortVeth{veth(100, 7, "10.0.0.4", "fd00::4"), veth(100, 8, "10.0.0.4"), veth(300, 9, "10.0.0.4")})
+	want := []datapath.ForwardGrant{
+		{Ifindex: 7, CIDR: "192.0.0.0/16", Net: 100, Port: "10.0.0.4"},
+		{Ifindex: 8, CIDR: "192.0.0.0/16", Net: 100, Port: "10.0.0.4"},
+		{Ifindex: 7, CIDR: "10.50.10.0/24", Net: 100, Port: "10.0.0.4", InsidePeer: true},
+		{Ifindex: 8, CIDR: "10.50.10.0/24", Net: 100, Port: "10.0.0.4", InsidePeer: true},
+		{Ifindex: 7, CIDR: "10.0.0.0/8", Net: 100, Port: "10.0.0.4"},
+		{Ifindex: 8, CIDR: "10.0.0.0/8", Net: 100, Port: "10.0.0.4"},
+		{Ifindex: 7, CIDR: "2001:db8::/32", Net: 100, Port: "fd00::4"},
 	}
-	if !reflect.DeepEqual(got, want) || len(over) != 0 {
-		t.Errorf("sources = %v (over %v), want %v", got, over, want)
-	}
-
-	var many []datapath.Route
-	netOf := map[uint32]uint32{}
-	for i := range datapath.ForwardPorts + 1 {
-		many = append(many, port(uint32(i+1), "192.0.2.0/24", fmt.Sprintf("10.0.0.%d", i+2)))
-		netOf[uint32(i+1)] = 100
-	}
-	got, over = planForwardSources(many, netOf)
-	src := datapath.ForwardSource{Net: 100, CIDR: "192.0.2.0/24"}
-	if len(got[src]) != datapath.ForwardPorts || len(over) != 1 {
-		t.Errorf("%d Ports kept, over = %v; want %d and the prefix reported", len(got[src]), over, datapath.ForwardPorts)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("grants = %+v\nwant %+v", got, want)
 	}
 }
 

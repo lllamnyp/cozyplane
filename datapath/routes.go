@@ -16,7 +16,10 @@ limitations under the License.
 
 package datapath
 
-import "fmt"
+import (
+	"fmt"
+	"net/netip"
+)
 
 // RouteKind is a vpc_routes entry kind (RT_* in bpf/overlay.c).
 type RouteKind uint8
@@ -31,9 +34,8 @@ const (
 	RoutePort       RouteKind = 7
 )
 
-// Route is one vpc_routes entry: within route table Table, CIDR goes to Kind
-// (and, for RouteNAT, NAT gateway NATGateway; for RoutePort, the Port with VPC
-// address Port).
+// Route is one vpc_routes entry: within route table Table, CIDR goes to Kind.
+// NATGateway is set for RouteNAT; Port, the target's VPC address, for RoutePort.
 type Route struct {
 	Table      uint32
 	CIDR       string
@@ -42,10 +44,8 @@ type Route struct {
 	Port       string
 }
 
-// SyncRoutes makes vpc_routes and rt_port exactly `want` (docs/vpc-egress.md
-// §5.1). rt_port goes first: a new route to a Port finds its Port. Two
-// entries for one {table, CIDR} are an error: the agent resolves precedence
-// before it calls this.
+// SyncRoutes makes vpc_routes and rt_port exactly `want`, which must hold one
+// entry per {table, CIDR}.
 func (m *Manager) SyncRoutes(want []Route) error {
 	w := map[overlayLpmKey]overlayRtVal{}
 	hops := map[overlayLpmKey]overlayAddr128{}
@@ -57,7 +57,7 @@ func (m *Manager) SyncRoutes(want []Route) error {
 		if _, dup := w[key]; dup {
 			return fmt.Errorf("route table %d: two entries for %s", r.Table, r.CIDR)
 		}
-		w[key] = overlayRtVal{Kind: uint8(r.Kind), Natgw: r.NATGateway}
+		w[key] = overlayRtVal{Kind: uint8(r.Kind), V6: isV6CIDR(r.CIDR), Natgw: r.NATGateway}
 		if r.Kind == RoutePort {
 			hop, err := addr128Str(r.Port)
 			if err != nil {
@@ -72,37 +72,43 @@ func (m *Manager) SyncRoutes(want []Route) error {
 	return syncMap(m.objs.VpcRoutes, w)
 }
 
-// ForwardPorts is how many Ports of a VPC may forward from one prefix (FWD_PORTS
-// in bpf/overlay.c, maxForwardPorts in the controller).
-const ForwardPorts = 8
-
-// ForwardSource is a prefix outside VPC Net that Ports of it may forward from.
-type ForwardSource struct {
-	Net  uint32
-	CIDR string
+// ForwardGrant lets the Port {Net, Port}, behind host veth Ifindex, send packets
+// into its VPC from addresses in CIDR.
+type ForwardGrant struct {
+	Ifindex    int
+	CIDR       string
+	Net        uint32
+	Port       string
+	InsidePeer bool // CIDR lies within a peer's CIDR
 }
 
-// SyncForwardSources makes fwd_src exactly `want`: the VPC addresses of the Ports
-// that may send packets into the VPC from each prefix (docs/vpc-egress.md §3.4).
-func (m *Manager) SyncForwardSources(want map[ForwardSource][]string) error {
-	w := map[overlayLpmKey]overlayFwdPorts{}
-	for src, ips := range want {
-		key, err := lpmKey(src.Net, src.CIDR)
+// SyncForwardGrants makes fwd_src exactly want.
+func (m *Manager) SyncForwardGrants(want []ForwardGrant) error {
+	w := map[overlayLpmKey]overlayFwdGrant{}
+	for _, g := range want {
+		key, err := lpmKey(uint32(g.Ifindex), g.CIDR)
 		if err != nil {
 			return err
 		}
-		if len(ips) > ForwardPorts {
-			return fmt.Errorf("net %d: %d Ports forward from %s, at most %d fit", src.Net, len(ips), src.CIDR, ForwardPorts)
+		ip, err := addr128Str(g.Port)
+		if err != nil {
+			return err
 		}
-		var v overlayFwdPorts
-		for i, s := range ips {
-			if v.Ip[i], err = addr128Str(s); err != nil {
-				return err
-			}
+		v := overlayFwdGrant{Net: g.Net, V6: uint16(isV6CIDR(g.CIDR)), Ip: ip}
+		if g.InsidePeer {
+			v.Peer = 1
 		}
 		w[key] = v
 	}
 	return syncMap(m.objs.FwdSrc, w)
+}
+
+// isV6CIDR returns 1 for an IPv6 CIDR, else 0.
+func isV6CIDR(cidr string) uint8 {
+	if p, err := netip.ParsePrefix(cidr); err == nil && p.Addr().Is6() {
+		return 1
+	}
+	return 0
 }
 
 // PortTable assigns a local Port {net, VPC IP} its route table.

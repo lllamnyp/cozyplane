@@ -110,9 +110,13 @@ func rtPortLoad(t *testing.T, f rtPortFamily, self net.IP) *ebpf.Collection {
 func rtPortRoute(t *testing.T, coll *ebpf.Collection, f rtPortFamily, cidr string) {
 	t.Helper()
 	router, _ := addr128(f.router)
-	rtPortPut(t, coll, "vpc_routes", rtPortKey(t, rtPortTable, cidr), overlayRtVal{Kind: uint8(RoutePort)})
+	rtPortPut(t, coll, "vpc_routes", rtPortKey(t, rtPortTable, cidr), overlayRtVal{Kind: uint8(RoutePort), V6: isV6CIDR(cidr)})
 	rtPortPut(t, coll, "rt_port", rtPortKey(t, rtPortTable, cidr), router)
-	rtPortPut(t, coll, "fwd_src", rtPortKey(t, rtPortNet, cidr), overlayFwdPorts{Ip: [ForwardPorts]overlayAddr128{router}})
+	var ep overlayEndpoint
+	if err := coll.Maps["locals"].Lookup(rtPortLocal(f.router), &ep); err == nil {
+		rtPortPut(t, coll, "fwd_src", rtPortKey(t, ep.Ifindex, cidr),
+			overlayFwdGrant{Net: rtPortNet, V6: uint16(isV6CIDR(cidr)), Ip: router})
+	}
 }
 
 // rtPortGroupPod attaches the pod to a group; cidr, when set, is admitted by it to
@@ -295,6 +299,7 @@ func TestRoutePortSourceCheck(t *testing.T) {
 			{"the router, as a pod of a peer", f.anywhere(), f.router, f.peerPod, f.pod, lbVPCActShot},
 			{"the router, as a pod of the cluster", f.anywhere(), f.router, f.clusterPod, f.pod, lbVPCActShot},
 			{"the router, as the pod's gateway", f.anywhere(), f.router, f.gateway, f.pod, lbVPCActShot},
+			{"the router, as the resolver", f.anywhere(), f.router, map[string]net.IP{"v4": net.ParseIP("169.254.169.253").To4(), "v6": net.ParseIP("fd43:5a50:4c4e::53")}[f.name], f.pod, lbVPCActShot},
 			{"the router, into a peer", f.anywhere(), f.router, f.remote, f.peerPod, lbVPCActShot},
 			{"the router, to the outside", f.anywhere(), f.router, f.remote, f.stranger, lbVPCActShot},
 			{"the router, to the cluster", f.anywhere(), f.router, f.remote, f.clusterPod, lbVPCActShot},
@@ -391,8 +396,9 @@ func TestRoutePortRefusesIPOptions(t *testing.T) {
 			t.Fatalf("%s -> %s: verdict %d, want redirect", tc.src, tc.dst, ret)
 		}
 		pkt[14] = 0x46
-		if ret, _, _ := rtPortRun(t, coll, "cozyplane_from_pod", 0, pkt); ret != lbVPCActShot {
-			t.Errorf("%s -> %s with IP options: verdict %d, want drop", tc.src, tc.dst, ret)
+		rtPortPut(t, coll, "sg_drops", uint32(rtPortNet), make([]uint64, ebpf.MustPossibleCPU()))
+		if ret, _, _ := rtPortRun(t, coll, "cozyplane_from_pod", 0, pkt); ret != lbVPCActShot || rtPortDrops(t, coll) != 1 {
+			t.Errorf("%s -> %s with IP options: verdict %d, %d drops counted; want a counted drop", tc.src, tc.dst, ret, rtPortDrops(t, coll))
 		}
 	}
 }
@@ -443,6 +449,89 @@ func TestRoutePortFragments(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A ::/0 route neither carries IPv4 nor lets the router send from IPv4 addresses.
+func TestRoutePortFamilies(t *testing.T) {
+	v4, v6 := rtPortFamilies[0], rtPortFamilies[1]
+	for _, tc := range []struct {
+		name           string
+		self, src, dst net.IP
+	}{
+		{"the router sends from v4", v4.router, v4.stranger, v4.pod},
+		{"a pod sends to v4", v4.pod, v4.pod, v4.stranger},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coll := rtPortLoad(t, v4, tc.self)
+			ifindex := uint32(rtPortOtherIf)
+			if tc.self.Equal(v4.router) {
+				ifindex = rtPortIf
+			}
+			rtPortPut(t, coll, "locals", rtPortLocal(v6.router), overlayEndpoint{Ifindex: ifindex})
+			rtPortRoute(t, coll, v6, "::/0")
+			if ret, _, _ := rtPortRun(t, coll, "cozyplane_from_pod", 0, rtPortPacket(tc.src, tc.dst, unix.IPPROTO_TCP, tcpSYN, 80)); ret != lbVPCActShot {
+				t.Errorf("verdict %d, want drop", ret)
+			}
+		})
+	}
+}
+
+// A route inside a peer's CIDR works both ways; a shorter one never lets the router
+// send as a peer.
+func TestRoutePortInsidePeer(t *testing.T) {
+	rtPortEach(t, func(t *testing.T, f rtPortFamily) {
+		inside := map[string]string{"v4": "10.20.0.0/25", "v6": "fd00:20::/80"}[f.name]
+		reply := func(coll *ebpf.Collection) uint32 {
+			ret, _, _ := rtPortRun(t, coll, "cozyplane_from_pod", 0, rtPortPacket(f.peerPod, f.pod, unix.IPPROTO_TCP, tcpSYN|tcpACK, 80))
+			return ret
+		}
+		coll := rtPortLoad(t, f, f.router)
+		rtPortRoute(t, coll, f, f.anywhere())
+		if ret := reply(coll); ret != lbVPCActShot {
+			t.Errorf("a default route: verdict %d, want drop", ret)
+		}
+		router, _ := addr128(f.router)
+		rtPortPut(t, coll, "fwd_src", rtPortKey(t, rtPortIf, inside),
+			overlayFwdGrant{Net: rtPortNet, V6: uint16(isV6CIDR(inside)), Peer: 1, Ip: router})
+		if ret := reply(coll); ret != lbVPCActRedirect {
+			t.Errorf("a route inside the peer's CIDR: verdict %d, want redirect", ret)
+		}
+	})
+}
+
+// A grant ends with the Port's hold on the interface: a staged router, or a new Port
+// on a reused ifindex, gets nothing from it.
+func TestRoutePortGrantNeedsPort(t *testing.T) {
+	rtPortEach(t, func(t *testing.T, f rtPortFamily) {
+		coll := rtPortLoad(t, f, f.router)
+		if err := coll.Maps["locals"].Delete(rtPortLocal(f.router)); err != nil {
+			t.Fatal(err)
+		}
+		if ret, _, _ := rtPortRun(t, coll, "cozyplane_from_pod", 0, rtPortPacket(f.remote, f.pod, unix.IPPROTO_TCP, tcpSYN, 80)); ret != lbVPCActShot {
+			t.Errorf("verdict %d, want drop", ret)
+		}
+	})
+}
+
+// Routed traffic is metered in both directions, as any traffic inside the VPC.
+func TestRoutePortMetering(t *testing.T) {
+	f := rtPortFamilies[0]
+	for _, mark := range []uint32{rtPortMarkHop, rtPortMarkFwd} {
+		coll := rtPortLoad(t, f, f.pod)
+		rtPortPut(t, coll, "vpc_counters", uint32(rtPortNet), make([]overlayVpcCounter, ebpf.MustPossibleCPU()))
+		rtPortRun(t, coll, "cozyplane_to_pod", mark, rtPortPacket(f.remote, f.pod, unix.IPPROTO_TCP, tcpACK, 80))
+		var perCPU []overlayVpcCounter
+		if err := coll.Maps["vpc_counters"].Lookup(uint32(rtPortNet), &perCPU); err != nil {
+			t.Fatal(err)
+		}
+		var rx, tx uint64
+		for _, c := range perCPU {
+			rx, tx = rx+c.RxPackets, tx+c.TxPackets
+		}
+		if rx != 1 || tx != 1 {
+			t.Errorf("mark %#x: rx %d, tx %d; want 1 and 1", mark, rx, tx)
+		}
 	}
 }
 

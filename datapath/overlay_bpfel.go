@@ -99,9 +99,12 @@ type overlayFloatNet struct {
 	Mask uint32
 }
 
-type overlayFwdPorts struct {
-	_  structs.HostLayout
-	Ip [8]overlayAddr128
+type overlayFwdGrant struct {
+	_    structs.HostLayout
+	Net  uint32
+	V6   uint16
+	Peer uint16
+	Ip   overlayAddr128
 }
 
 type overlayGwEntry struct {
@@ -302,7 +305,7 @@ type overlayRouteDropKey struct {
 type overlayRtVal struct {
 	_     structs.HostLayout
 	Kind  uint8
-	Pad   uint8
+	V6    uint8
 	Natgw uint16
 }
 

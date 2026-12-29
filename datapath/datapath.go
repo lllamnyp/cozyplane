@@ -134,8 +134,6 @@ func (m *Manager) Load(vni uint32) error {
 		6: m.objs.CozyplaneNatReverse,
 		// Slot 7 is the VPCEndpoint program (docs/vpc-endpoints.md).
 		7: m.objs.CozyplaneEndpoint,
-		// Slot 8 judges a Port's packets from an address not its own
-		// (docs/vpc-egress.md §3.4).
 		8: m.objs.CozyplaneFromRouter,
 		9: m.objs.CozyplaneToRouter,
 	} {

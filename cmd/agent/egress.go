@@ -92,8 +92,7 @@ func canonicalCIDR(c string) string {
 // each table gets its VPC's local CIDR, the peer CIDRs, and its Routes. At equal
 // prefix, local wins over a Route, and a Route over a peer route. A Route the
 // controller has not resolved yet is programmed as unresolved, so its traffic
-// never falls to a shorter route; a Conflict loser is not programmed. A Route to
-// a PortClaim stays unresolved until one of ports is the claim's.
+// never falls to a shorter route; a Conflict loser is not programmed.
 func planRoutes(tables []*sdnv1alpha1.RouteTable, routes []*sdnv1alpha1.Route,
 	vpcs map[vpcKey]*sdnv1alpha1.VPC, peerCIDRs map[uint32][]string,
 	natgwID map[vpcKey]uint32, ports []*sdnv1alpha1.Port) []datapath.Route {
@@ -157,9 +156,8 @@ func planRoutes(tables []*sdnv1alpha1.RouteTable, routes []*sdnv1alpha1.Route,
 	return out
 }
 
-// claimPortIP returns the VPC address, of the family of CIDR dst, of the Port that
-// belongs to a PortClaim; "" when the claim has none in the VPC, which lives in the
-// claim's own namespace.
+// claimPortIP returns the address, of dst's family, of the Port of PortClaim
+// ns/claim in VPC ns/vpc, or "".
 func claimPortIP(ports []*sdnv1alpha1.Port, ns, claim, vpc, dst string) string {
 	p, err := netip.ParsePrefix(dst)
 	if err != nil {
@@ -177,12 +175,8 @@ func claimPortIP(ports []*sdnv1alpha1.Port, ns, claim, vpc, dst string) string {
 	return ""
 }
 
-// tablesFor returns the VPCs whose routes this node programs: those it hosts a Port
-// of, and for migrateFwdGrace those it no longer does. A node that lost a router to
-// a live migration needs its routes to pass on what other nodes still send here
-// (migrate_fwd). The grace period starts on the first call that finds the Ports
-// gone: the last one that saw them may be a whole sweep ago. leftAt is the caller's
-// memory between calls, zero for a VPC that is still hosted.
+// tablesFor returns the VPCs whose routes this node programs: those in hosted, and
+// for migrateFwdGrace those that left it. leftAt is its memory between calls.
 func tablesFor(hosted map[vpcKey]bool, leftAt map[vpcKey]time.Time, now time.Time) map[vpcKey]bool {
 	for k := range hosted {
 		leftAt[k] = time.Time{}
@@ -202,54 +196,43 @@ func tablesFor(hosted map[vpcKey]bool, leftAt map[vpcKey]time.Time, now time.Tim
 	return out
 }
 
-// planForwardSources derives fwd_src from the compiled routes (docs/vpc-egress.md
-// §3.4): a Port may forward from a prefix when some route of its VPC, in any of
-// the VPC's tables, sends a destination covering the prefix to that Port. netOf
-// maps a table id to its VPC's net. The datapath reads the longest prefix only, so
-// each one lists the Ports of the shorter ones too. A prefix with more Ports than
-// fit keeps the lowest addresses and is reported.
-func planForwardSources(routes []datapath.Route, netOf map[uint32]uint32) (want map[datapath.ForwardSource][]string, over []datapath.ForwardSource) {
-	type target struct {
-		dst  netip.Prefix
-		port netip.Addr
+// planForwardGrants returns what each host veth in veths may forward from: the
+// destinations that routes of its VPC send to its Port. netOf maps a table id to
+// its VPC's net, peerCIDRs a net to its peers' CIDRs.
+func planForwardGrants(routes []datapath.Route, netOf map[uint32]uint32, peerCIDRs map[uint32][]string,
+	veths []datapath.LocalPortVeth) []datapath.ForwardGrant {
+	byPort := map[datapath.PortTable][]int{}
+	for _, v := range veths {
+		for _, ip := range v.IPs {
+			k := datapath.PortTable{Net: v.Net, IP: ip.String()}
+			byPort[k] = append(byPort[k], v.Ifindex)
+		}
 	}
-	byNet := map[uint32][]target{}
+	var out []datapath.ForwardGrant
 	for _, r := range routes {
-		if r.Kind != datapath.RoutePort {
+		net := netOf[r.Table]
+		if r.Kind != datapath.RoutePort || net == 0 {
 			continue
 		}
-		dst, err1 := netip.ParsePrefix(r.CIDR)
-		port, err2 := netip.ParseAddr(r.Port)
-		if net := netOf[r.Table]; net != 0 && err1 == nil && err2 == nil {
-			byNet[net] = append(byNet[net], target{dst, port})
+		for _, ifindex := range byPort[datapath.PortTable{Net: net, IP: r.Port}] {
+			out = append(out, datapath.ForwardGrant{
+				Ifindex: ifindex, CIDR: r.CIDR, Net: net, Port: r.Port, InsidePeer: insideAny(r.CIDR, peerCIDRs[net]),
+			})
 		}
 	}
-	want = map[datapath.ForwardSource][]string{}
-	for net, targets := range byNet {
-		for _, t := range targets {
-			src := datapath.ForwardSource{Net: net, CIDR: t.dst.String()}
-			if _, done := want[src]; done {
-				continue
-			}
-			var ips []netip.Addr
-			for _, o := range targets {
-				if o.dst.Bits() <= t.dst.Bits() && o.dst.Contains(t.dst.Addr()) && !slices.Contains(ips, o.port) {
-					ips = append(ips, o.port)
-				}
-			}
-			slices.SortFunc(ips, netip.Addr.Compare)
-			if len(ips) > datapath.ForwardPorts {
-				ips = ips[:datapath.ForwardPorts]
-				over = append(over, src)
-			}
-			list := make([]string, len(ips))
-			for i, ip := range ips {
-				list[i] = ip.String()
-			}
-			want[src] = list
-		}
+	return out
+}
+
+// insideAny reports whether CIDR c lies within one of cidrs.
+func insideAny(c string, cidrs []string) bool {
+	p, err := netip.ParsePrefix(c)
+	if err != nil {
+		return false
 	}
-	return want, over
+	return slices.ContainsFunc(cidrs, func(o string) bool {
+		op, err := netip.ParsePrefix(o)
+		return err == nil && op.Bits() <= p.Bits() && op.Contains(p.Addr())
+	})
 }
 
 // portTableOf returns the route table id of a Port: the table its pod named,
@@ -504,8 +487,9 @@ type egressWatcher struct {
 	more        map[uint32]bool
 	idleSince   map[types.UID]time.Time
 	active      map[uint32]int
-	// leftAt is tablesFor's memory between calls. Only resync uses it.
-	leftAt map[vpcKey]time.Time
+	leftAt      map[vpcKey]time.Time // tablesFor's memory
+	// vethMissing is set while a route's target is a Port of this node with no veth yet.
+	vethMissing bool
 }
 
 // watchEgress starts the VPC egress watcher (docs/vpc-egress.md §6).
@@ -568,7 +552,7 @@ func watchEgress(ctx context.Context, sdn sdninformers.SharedInformerFactory, lo
 				w.sweep()
 				w.resync(ctx)
 			case <-pressure.C:
-				if w.checkPressure() {
+				if w.checkPressure() || w.vethMissing {
 					w.resync(ctx)
 				}
 			}
@@ -626,6 +610,7 @@ func (w *egressWatcher) resync(ctx context.Context) {
 	// The VPCs this node hosts a Port of, and their Ports' tables.
 	hosted := map[vpcKey]bool{}
 	portTables := map[datapath.PortTable]uint32{}
+	local := map[datapath.PortTable]bool{}
 	for _, p := range ports {
 		if p.Spec.Node != w.self || !p.DeletionTimestamp.IsZero() {
 			continue
@@ -636,6 +621,7 @@ func (w *egressWatcher) resync(ctx context.Context) {
 			continue
 		}
 		hosted[k] = true
+		local[datapath.PortTable{Net: uint32(vpc.Status.VNI), IP: p.Spec.IP}] = true
 		if t := portTableOf(p, tables); t != 0 {
 			portTables[datapath.PortTable{Net: uint32(vpc.Status.VNI), IP: p.Spec.IP}] = t
 		}
@@ -657,13 +643,7 @@ func (w *egressWatcher) resync(ctx context.Context) {
 			netOf[uint32(t.Status.ID)] = uint32(vpc.Status.VNI)
 		}
 	}
-	sources, over := planForwardSources(planned, netOf)
-	for _, s := range over {
-		w.log.Warn("too many Ports forward from one prefix; the rest are refused", "vni", s.Net, "cidr", s.CIDR, "max", datapath.ForwardPorts)
-	}
-	if err := w.mgr.SyncForwardSources(sources); err != nil {
-		w.log.Error("sync fwd_src", "err", err)
-	}
+	w.syncForwardGrants(planned, netOf, peerCIDRs, local)
 	if err := w.mgr.SyncPortTables(portTables); err != nil {
 		w.log.Error("sync port_rt", "err", err)
 	}
@@ -759,6 +739,36 @@ func (w *egressWatcher) resync(ctx context.Context) {
 		w.log.Info("released NAT port block", "lease", name)
 	}
 	w.publishMetrics(natgws, vpcList)
+}
+
+// syncForwardGrants programs fwd_src from the compiled routes. local holds this
+// node's Ports.
+func (w *egressWatcher) syncForwardGrants(routes []datapath.Route, netOf map[uint32]uint32,
+	peerCIDRs map[uint32][]string, local map[datapath.PortTable]bool) {
+	w.vethMissing = false
+	var veths []datapath.LocalPortVeth
+	if slices.ContainsFunc(routes, func(r datapath.Route) bool { return r.Kind == datapath.RoutePort }) {
+		var err error
+		if veths, err = datapath.ListLocalPortVeths(); err != nil {
+			w.log.Error("list pod veths for fwd_src", "err", err)
+			w.vethMissing = true
+			return
+		}
+	}
+	grants := planForwardGrants(routes, netOf, peerCIDRs, veths)
+	granted := map[datapath.PortTable]bool{}
+	for _, g := range grants {
+		granted[datapath.PortTable{Net: g.Net, IP: g.Port}] = true
+	}
+	for _, r := range routes {
+		k := datapath.PortTable{Net: netOf[r.Table], IP: r.Port}
+		if r.Kind == datapath.RoutePort && local[k] && !granted[k] {
+			w.vethMissing = true
+		}
+	}
+	if err := w.mgr.SyncForwardGrants(grants); err != nil {
+		w.log.Error("sync fwd_src", "err", err)
+	}
 }
 
 // leaseActive reports whether a lease is already marked active.

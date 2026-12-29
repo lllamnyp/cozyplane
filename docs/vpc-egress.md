@@ -326,7 +326,8 @@ address only when all of this holds:
 | check | why |
 |-------|-----|
 | some Active route of the VPC, in any of its tables, sends a destination that contains the source to this very Port | the Port forwards from where it was told to route, and no other Port does |
-| the source is not an address of the VPC, of a peer or of the cluster, and is not link-local, loopback or multicast | a `0.0.0.0/0` route contains them all; without this the router could pose as any pod and inherit its SecurityGroups |
+| the source is not an address of the VPC or of the cluster, not the VPC's resolver, and not link-local, loopback or multicast | a `0.0.0.0/0` route contains them all; without this the router could pose as any pod |
+| the source is not an address of a peer, unless the route's destination lies inside that peer's CIDR | with `10.50.0.0/16` peered, a route `10.50.10.0/24 → portClaim` takes that /24 from the peer (§3.1), so the router answers for it; `0.0.0.0/0` does not take the peer's range |
 | the destination is an address of the same VPC | a peer has not agreed to this route; two routers do not relay through the VPC |
 
 Any other packet is the spoofing it looks like: dropped, counted in
@@ -336,17 +337,18 @@ can create Routes (§2.6), so a tenant that merely attaches pods through a
 `VPCBinding` cannot give one of them the grant, and no route reaches into another
 tenant's VPC.
 
-At most 8 Ports may forward from one prefix of a VPC, counting the routes to shorter
-prefixes that contain it. A route that would add a ninth is `Unresolved` with the
-reason `TooManyForwardingPorts`. Older routes come first, so a new one never takes the
-grant from a router that works. Age is that of the Route, not of its destination:
-changing the destination of an old route can get the newest router refused.
-
 A longer route in the table does not narrow the grant. With `0.0.0.0/0` to a router
 and `203.0.113.0/24` to a blackhole or a NAT gateway, traffic to `203.0.113.0/24` does
 not go through the router, yet the router may still send from those addresses into the
 VPC. A blackhole stops what leaves the VPC, not what enters it; use SecurityGroups for
 that, or name the router's prefixes instead of `0.0.0.0/0`.
+
+**A firewall must NAT what it sends to the internet.** The router can pass on, with its
+source unchanged, only what comes from outside into the VPC. A pod's own packet keeps
+the pod's source, which the router may not use toward the fabric. So a firewall VM
+behind a `0.0.0.0/0` route rewrites the source to its own address, and its own table
+sends that on through `internet` or a `natGateway`. A tunnel does this by itself: the
+pod's packet travels inside one that carries the router's address.
 
 **SecurityGroups.** The router is a door of the VPC, so both ends are judged as
 north-south traffic:
@@ -368,7 +370,8 @@ north-south traffic:
 - A destination inside the cluster's own ranges is not routed (§3.1 step 2).
 - What the remote site sends to a ServiceVIP is dropped: it must address the pods.
 - A packet with IPv4 options or an IPv6 extension header, a v6 fragment included,
-  is dropped: the group checks read the port at a fixed offset.
+  is dropped and counted in `cozyplane_sg_drops_total`: the group checks read the
+  port at a fixed offset.
 - Live migration of the router interrupts its traffic. The new node programs the
   VPC's routes only once the Port is there, unless it already hosts a Port of the VPC.
   The old node keeps them for 15 s to pass on what other nodes still send to it.
@@ -559,7 +562,7 @@ path.
 | `port_rt` | HASH | `{net, Port IP}` → table id | agent, for local Ports |
 | `vpc_routes` | LPM | `{table id, prefix}` → `{kind, natgateway id}`; kind ∈ local, peer, nat, internet, blackhole, unresolved, port | agent; local and peer entries are copied into every table of the VPC |
 | `rt_port` | LPM | `{table id, prefix}` → the target Port's VPC IP, for `port` routes | agent |
-| `fwd_src` | LPM | `{net, prefix}` → up to 8 VPC IPs whose Ports may forward from the prefix (§3.4) | agent |
+| `fwd_src` | LPM | `{host veth ifindex, prefix}` → `{net, Port VPC IP, family, inside a peer}`: the router behind that veth may forward from the prefix (§3.4) | agent, this node's routers |
 | `nat_gw` | HASH | natgateway id → `{v4, v6, net, active blocks[8], count}` | agent, this node's blocks |
 | `nat_addrs` | HASH | address → `{natgateway id, net}` | agent, every node |
 | `nat_blk_owner` | HASH | `{natgateway id, block}` → node IP | agent, every node |
@@ -609,7 +612,13 @@ routes to a Port once every agent is updated, and delete them before a rollback.
 
 `from_pod` has no stack left for the source check, so its anti-spoof miss tail-calls
 `from_router` (slot 8), which admits the packet or drops it. An ordinary packet pays
-nothing for it.
+nothing for it. A grant counts only while its Port is the one delivered to that veth
+(`locals`), so the agent may write it for a router that is still migrating in, and it
+takes effect at the cutover.
+
+IPv4 addresses are stored inside `64:ff9b::/96`, which `::/0` contains. `vpc_routes` and
+`fwd_src` entries therefore record their family, and an IPv6 entry never matches an IPv4
+packet.
 
 The FloatingIP egress rewrite and the VPC SNAT move from `from_pod` into
 `vpc_egress`. Every off-VPC or peered packet of a VPC Port pays one tail call, and

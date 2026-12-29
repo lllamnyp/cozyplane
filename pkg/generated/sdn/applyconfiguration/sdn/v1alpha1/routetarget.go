@@ -35,10 +35,8 @@ type RouteTargetApplyConfiguration struct {
 	Internet *sdnv1alpha1.RouteInternetTarget `json:"internet,omitempty"`
 	// Blackhole drops the traffic.
 	Blackhole *sdnv1alpha1.RouteBlackholeTarget `json:"blackhole,omitempty"`
-	// PortClaim hands the traffic, addresses unchanged, to the Port of the named
-	// PortClaim: a VM of the same VPC that routes, such as a VPN gateway or a
-	// firewall. That Port may in turn send packets into the VPC whose source lies
-	// in the route's destination; no other Port may (docs/vpc-egress.md §3.4).
+	// PortClaim sends the traffic, addresses unchanged, to the Port of a PortClaim
+	// in the same VPC, and lets that Port send into the VPC from the destination.
 	PortClaim *LocalPortClaimRefApplyConfiguration `json:"portClaim,omitempty"`
 }
 
