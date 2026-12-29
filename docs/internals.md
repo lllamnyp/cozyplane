@@ -419,7 +419,7 @@ Like the route, the entry lives and dies with the veth.
 A VPC pod's `resolv.conf` points at the cluster DNS ClusterIP, which the
 isolation rule makes unreachable — so `from_pod` **steers** those queries to a
 node-local split-horizon resolver instead ([services-in-vpc.md](services-in-vpc.md)).
-Both halves are **stateless** (no ct entry, no port allocation):
+Neither half allocates a port; the only state is `dns_ct`, below:
 
 - **`dns_steer` (from_pod):** for a non-gateway VPC pod whose destination
   resolved off-VPC (`dstnet == 0` — so a tenant whose own CIDR covers the
@@ -576,13 +576,14 @@ external address (`docs/north-south.md`). The pieces:
   Before the SNAT, `from_pod` checks the destination against an `internal` LPM map
   (pod/service/node CIDRs, programmed by the agent). Only *non*-internal (internet)
   destinations egress from the public IP; a cluster-internal destination falls
-  through to the normal path — the VPC gateway, which proxies cluster DNS on `:53`
-  and denies the rest, exactly as for a non-floating pod. So a floating pod keeps
+  through to the normal path — the VPC gateway, which denies it, exactly as for a
+  non-floating pod. So a floating pod keeps
   the **same internal reachability** as any tenant pod (its own VPC and peers via
-  overlay delivery, cluster DNS via the gateway, other system services denied) and
+  overlay delivery, cluster DNS via the steering above, other system services
+  denied) and
   simply *also* egresses the internet from its public IP. A floating pod needs no
-  gateway to work; if the VPC has none, its internal/DNS traffic is dropped like
-  any gateway-less VPC's and it uses external DNS.
+  gateway to work, for DNS either; without one, its traffic to cluster-internal
+  destinations is dropped like any gateway-less VPC's.
 
 **Inbound walk (external client → floatingIP → tenant pod B in VPC-X), address
 attracted onto B's own node:** `client → floatingIP` arrives → `from_uplink`

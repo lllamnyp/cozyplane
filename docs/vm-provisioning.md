@@ -87,7 +87,12 @@ it's what every cloud does.
 
 ## Part 2 — The metadata endpoint (§10)
 
-`169.254.169.254:80` must answer the OpenStack/EC2 metadata routes with
+**Addresses.** Over IPv4 the endpoint is `169.254.169.254`, the address cloud
+images already look for. Over IPv6 it is an address in `fd43:5a50:4c4e::/48`, the
+prefix cozyplane reserves in every VPC for its own services. Which one is not
+decided. Below, "the metadata address" means either.
+
+The metadata address, port 80, must answer the OpenStack/EC2 metadata routes with
 per-instance data: `instance-id`, `hostname`, `public-keys`, and crucially
 `user-data` (cloud-init's payload).
 
@@ -96,14 +101,14 @@ per-instance data: `instance-id`, `hostname`, `public-keys`, and crucially
 - **Per-VPC gateway pod** (§10's literal text: "served at the gateway"). Simple,
   but requires egress to be enabled just to get metadata, and a VPC with no
   gateway (the common case) gets none.
-- **A per-node metadata pod** the datapath DNATs `169.254.169.254` to. One per
+- **A per-node metadata pod** the datapath DNATs the metadata address to. One per
   node, system-namespace, like the gateway image.
 - **In-datapath** — rejected: HTTP + a templating layer doesn't belong in eBPF.
 
 **Proposal: per-node responder, datapath-steered.** `to_pod`/`from_pod` DNAT
-`169.254.169.254:80` (and the v6 `fd00:ec2::/...` equivalent, TBD) from any VPC
-pod to a node-local metadata responder (hostNetwork, a `169.254.169.254` the
-node owns on a dummy iface, or a fixed fabric address). The responder:
+the metadata address, port 80, from any VPC pod to a node-local metadata
+responder (hostNetwork, a metadata address the node owns on a dummy iface, or a
+fixed fabric address). The responder:
 
 - identifies the caller by its **source** — the datapath rewrites the packet's
   source to a per-Port handle the responder resolves back to `(VPC, Port)` via
@@ -113,10 +118,9 @@ node owns on a dummy iface, or a fixed fabric address). The responder:
   already stores cloud-init `userData`/`networkData` in a Secret referenced by
   the VMI — the responder proxies it), so there's no new source of truth.
 
-**Isolation**: the metadata address is link-local and answered only for a pod's
-own instance; one tenant can never read another's user-data because the
-datapath keys the response on the *rewritten source*, not anything the guest
-sends.
+**Isolation**: the metadata address is answered only for a pod's own instance;
+one tenant can never read another's user-data because the datapath keys the
+response on the *rewritten source*, not anything the guest sends.
 
 This is the one part that genuinely wants a small userspace service (HTTP +
 KubeVirt Secret proxy). It is **not** the VPC gateway — decoupling metadata from

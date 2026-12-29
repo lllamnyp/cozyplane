@@ -47,7 +47,8 @@ We separate three things that kube-ovn/Cilium blur together:
   Services/Endpoints resolve, where kubelet probes land, where system pods talk.
   It satisfies the Kubernetes contract. **Tenant pods never see it inside their
   netns.**
-- **Tenant overlay.** Per-VPC encapsulated networks (Geneve). CIDRs may overlap
+- **Tenant overlay.** Per-VPC encapsulated networks (Geneve), with AWS's VPC as
+  prior art for much of the model. CIDRs may overlap
   across tenants. Carries the **stable identity** (MAC/IP) and is the only thing
   a tenant pod's processes can observe.
 - **The bridge.** A per-pod eBPF NAT/forwarding shim on the node that connects
@@ -126,6 +127,35 @@ migration the source and target pods of the claim both report it as
 This is exactly the cloud model: the hypervisor host injects itself into the
 tenant network as a hidden gateway; the tenant's "IP" is VPC-scoped and stable;
 the control plane reaches the guest through the host, never the reverse.
+
+### VPC address ranges
+
+A VPC's owner chooses its CIDRs. They may overlap another VPC's and the cluster's
+own ranges, because delivery is by network and address (tenet 3). A few ranges are
+reserved, and a VPC whose CIDR overlaps one of them is refused:
+
+| Range | Use |
+|---|---|
+| `169.254.0.0/16`, `fe80::/10` | Link-local. cozyplane uses it inside pods: the gateways `169.254.1.1` and `fe80::1`, the hairpin loopbacks `169.254.42.1` and `fe80::2a01`, and its IPv4 service addresses |
+| `fd43:5a50:4c4e::/48` | cozyplane's IPv6 service addresses |
+| `0.0.0.0/8`, `127.0.0.0/8`, `224.0.0.0/4`, `ff00::/8` | "This network", loopback, multicast: not usable as pod addresses |
+| `::/8` | Reserved by the IETF. Contains `64:ff9b::/96`, the form in which the datapath stores IPv4 addresses, so a VPC there would collide with IPv4 ones |
+
+A CIDR that contains a reserved range, such as `0.0.0.0/0`, is refused too. A VPC
+stored before the check exists can still be edited as long as its CIDRs do not
+change. *Not built: today any well-formed CIDR is accepted.*
+
+**Service addresses** are where cozyplane offers something to a pod inside its VPC,
+such as DNS. They are the same in every VPC and take nothing from the tenant's
+range. IPv4 ones are link-local. IPv6 ones come from `fd43:5a50:4c4e::/48`: `fd`,
+the prefix of self-assigned unique local addresses, then ASCII `CZPLN`, as in the
+gateway MAC `02:43:5a:50:4c:4e`.[^ula] They are not link-local because such an
+address needs a zone (`fe80::1%eth0`), which many clients and Kubernetes' own
+`dnsConfig` do not accept.
+
+[^ula]: RFC 4193 asks for a random global ID so that networks which later merge do
+    not collide. This one is a constant, identical in every cluster and never routed
+    between them, so randomness would gain nothing.
 
 ## 4. Datapath
 
@@ -325,8 +355,9 @@ The CNI natively understands **multiple attachments per pod**
 The VPC gateway address is the single, policy-controlled door between a tenant
 and anything outside its VPC:
 
-- **DNS**: `gateway:53` → a per-tenant CoreDNS view (tenant resolves its own
-  service names; cannot enumerate the cluster).
+- **DNS**: a per-node resolver answers with the tenant's own view (it resolves its
+  own service names; cannot enumerate the cluster), without going through the
+  gateway ([services-in-vpc.md](services-in-vpc.md)).
 - **Cluster API / Services**: not exposed to tenants by default; a `VPCEndpoint`
   gives one operator-offered Service an address inside a VPC when a managed
   workload genuinely needs it ([vpc-endpoints.md](vpc-endpoints.md)).
@@ -377,8 +408,8 @@ client-masquerade removed.
   reached on, which is exactly what external allow-listing needs. Both directions
   are the same stateless 1:1 map (inbound DNAT `public→vpc`, outbound SNAT
   `vpc→public`), no conntrack. Only *internet*-bound traffic takes the public IP;
-  cluster-internal destinations still fall through to the VPC gateway (which
-  proxies cluster DNS and denies the rest), so a floating workload keeps the same
+  cluster-internal destinations still fall through to the VPC gateway, which denies
+  them, and cluster DNS goes to the per-node resolver, so a floating workload keeps the same
   internal reachability as any tenant pod and simply *also* egresses the internet
   from its public IP.
 - **Not a Service `type=LoadBalancer`.** A floating IP is 1:1 (one workload, not
