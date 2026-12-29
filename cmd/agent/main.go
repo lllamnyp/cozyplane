@@ -354,7 +354,7 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 
 	// VPC DNS steering (docs/services-in-vpc.md): publish the cluster DNS
 	// address(es) and the node-local resolver port; dns_steer in from_pod
-	// re-addresses VPC pods' queries to the responder. Zero config disables.
+	// re-addresses VPC pods' queries to cozyplane-dns. Zero config disables.
 	var rdnss net.IP // v6 resolver address the RA responder advertises
 	if vpcDNS {
 		if err := mgr.SetVPCResolverPort(datapath.VPCResolverPort); err != nil {

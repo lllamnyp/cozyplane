@@ -57,6 +57,8 @@ most likely to set:
 - `crds.enabled` — the `local.sdn.cozystack.io` CRDs (default true; disable
   only if you install them out-of-band). It does not affect the tenant group,
   which has no CRDs.
+- `dns.upstreams` — DNS servers for names outside the cluster domain that VPC pods
+  look up (default: the node's own).
 - `egress.*` — cluster networking facts (pod/service CIDRs, cluster DNS) that
   drive node masquerade and the pool-less per-VPC egress gateway pod (a
   `VPCGateway` *with* a pool needs none -- its NAT is eBPF); add node/management networks to
@@ -66,18 +68,25 @@ most likely to set:
 
 - `cozyplane-agent` (DaemonSet, hostNetwork + privileged): the datapath manager
   and CNI binary installer, one per node.
+- `cozyplane-dns` (DaemonSet, hostNetwork, no capabilities): the DNS resolver for
+  VPC pods.
 - `cozyplane-controller` (Deployment): assigns VNIs, reaps Ports on VPCBinding
   revocation, and maintains VPCPeering status.
 - The `local.sdn.cozystack.io` CRDs: `fabricips` and `natportblocks`. The
   tenant kinds (`vpcs`, `ports`, `securitygroups`, …) are served by
   [cozyplane-apiserver](../cozyplane-apiserver), not by this chart.
-- RBAC for both components, the aggregated tenant roles (`cozyplane-tenant-edit` /
+- RBAC for these components, the aggregated tenant roles (`cozyplane-tenant-edit` /
   `-view`, docs/multitenancy.md), and the export
   ValidatingAdmissionPolicy.
 - `cozyplane-metrics-reader` (ClusterRole): the permission the agents' `/metrics`
   authorization checks for. Nothing is bound to it by this chart — see below.
 
 ## Upgrading
+
+**DNS for VPC pods moves from the agent pod to `cozyplane-dns`.** The upgrade
+starts the new DaemonSet and replaces the agents at the same time. On a node whose
+agent is replaced before `cozyplane-dns` has started there, DNS in VPCs stops until
+it has.
 
 **The agent's `/metrics` is authenticated and single-homed from this version on,
 and both halves can take an existing scrape away silently.**

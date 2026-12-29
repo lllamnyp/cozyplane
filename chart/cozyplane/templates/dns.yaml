@@ -1,0 +1,158 @@
+# cozyplane-dns, the per-node DNS resolver for VPC pods (docs/vpc-dns.md §5).
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cozyplane-dns
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cozyplane.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cozyplane-dns
+  labels:
+    {{- include "cozyplane.labels" . | nindent 4 }}
+rules:
+  # Which pod, and so which VPC, a query comes from.
+  - apiGroups: ["local.sdn.cozystack.io"]
+    resources: ["fabricips"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["sdn.cozystack.io"]
+    resources: ["ports"]
+    verbs: ["get", "list", "watch"]
+  # What that VPC may resolve.
+  - apiGroups: ["sdn.cozystack.io"]
+    resources: ["vpcpeerings", "servicevips"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cozyplane-dns
+  labels:
+    {{- include "cozyplane.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cozyplane-dns
+subjects:
+  - kind: ServiceAccount
+    name: cozyplane-dns
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cozyplane-dns
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "cozyplane.labels" . | nindent 4 }}
+data:
+  # 15353 takes queries to the cluster DNS address, 15354 those to the
+  # resolver's own address; the datapath sends both here.
+  Corefile: |
+    .:15353 .:15354 {
+      errors
+      bufsize 1232
+      cozyplane {
+          listen {$NODE_IPS}
+          ready /run/cozyplane-dns/ready.sock
+          {{- with .Values.clusterDomain }}
+          domain {{ . }}
+          {{- end }}
+      }
+      forward . {{ join " " .Values.dns.upstreams | default "/host/etc/resolv.conf" }} {
+          policy sequential
+      }
+    }
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: cozyplane-dns
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: cozyplane-dns
+    {{- include "cozyplane.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app: cozyplane-dns
+  # The new pod shares the node's ports with the old one until it is ready. This
+  # needs both to run as the same user and to declare no ports.
+  updateStrategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  minReadySeconds: 5
+  template:
+    metadata:
+      labels:
+        app: cozyplane-dns
+      annotations:
+        checksum/config: {{ list .Values.dns.upstreams .Values.clusterDomain | toJson | sha256sum }}
+    spec:
+      hostNetwork: true
+      dnsPolicy: Default
+      serviceAccountName: cozyplane-dns
+      priorityClassName: {{ .Values.dns.priorityClassName }}
+      tolerations:
+        - operator: Exists
+      {{- include "cozyplane.imagePullSecrets" . | nindent 6 }}
+      containers:
+        - name: dns
+          image: {{ .Values.image }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          command: ["/usr/local/bin/cozyplane-dns", "-conf", "/etc/cozyplane-dns/Corefile"]
+          env:
+            - name: NODE_IPS
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIPs
+            {{- if .Values.kubeApiServer.host }}
+            - name: KUBERNETES_SERVICE_HOST
+              value: {{ .Values.kubeApiServer.host | trimPrefix "[" | trimSuffix "]" | quote }}
+            - name: KUBERNETES_SERVICE_PORT
+              value: {{ .Values.kubeApiServer.port | quote }}
+            {{- end }}
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/cozyplane-dns", "probe", "/run/cozyplane-dns/ready.sock"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            {{- toYaml .Values.dns.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/cozyplane-dns
+            - name: run
+              mountPath: /run/cozyplane-dns
+            - name: host-resolv
+              mountPath: /host/etc/resolv.conf
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: cozyplane-dns
+        - name: run
+          emptyDir: {}
+        - name: host-resolv
+          hostPath:
+            path: /etc/resolv.conf
+            type: File

@@ -55,7 +55,7 @@ agent start there is *no* service proxy for 10.96.0.1.
 **Fix.** Point the agent at a *real* apiserver endpoint instead of the ClusterIP.
 On Talos that is **KubePrism**, a node-local apiserver load balancer at
 `localhost:7445`; the chart gained a `kubeApiServer.{host,port}` value wired into
-the agent and responder as `KUBERNETES_SERVICE_HOST/PORT` (empty default =
+the agent and `cozyplane-dns` as `KUBERNETES_SERVICE_HOST/PORT` (empty default =
 ClusterIP, unchanged for proxied clusters). Note this is *not* the same problem as
 #5: the apiserver's own ClusterIP resolves to **node** IPs (the apiservers are
 hostNetwork), so once kpr is up it rides the underlay fine — it was purely the

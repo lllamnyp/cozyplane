@@ -14,26 +14,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// cozyplane-responder is the per-node split-horizon DNS resolver for VPC pods
-// (docs/services-in-vpc.md). It binds the node address on a reserved port; the
-// datapath steers VPC pods' cluster-DNS queries here with the pod's fabric IP
-// as source. It is deliberately less privileged than the agent: no bpffs, no
-// netlink — informers and a DNS socket. The metadata endpoint
-// (docs/vm-provisioning.md) will join this process later.
-package main
+package responder
 
 import (
 	"context"
 	"fmt"
 	"log"
 	"net"
-	"os"
-	"strings"
-	"sync"
 
-	"github.com/miekg/dns"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -41,8 +32,6 @@ import (
 
 	localv1alpha1 "github.com/lllamnyp/cozyplane/api/localsdn/v1alpha1"
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
-	"github.com/lllamnyp/cozyplane/datapath"
-	"github.com/lllamnyp/cozyplane/internal/responder"
 	"github.com/lllamnyp/cozyplane/internal/retry"
 	localclient "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/clientset/versioned"
 	localinformers "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/informers/externalversions"
@@ -58,60 +47,34 @@ const (
 	localVPCIndex = "localVPC"
 )
 
-func main() {
-	if err := run(); err != nil {
-		log.Fatalf("responder: %v", err)
-	}
-}
-
-func run() error {
-	nodeName := os.Getenv("NODE_NAME")
-	if nodeName == "" {
-		return fmt.Errorf("NODE_NAME must be set (downward API)")
-	}
-	// The node's resolvers, forwarded to for non-cluster names.
-	resolvConf := os.Getenv("RESOLV_CONF")
-	if resolvConf == "" {
-		resolvConf = "/etc/resolv.conf"
-	}
-	upstreams, err := upstreamsFromResolvConf(resolvConf)
-	if err != nil {
-		return err
-	}
-	log.Printf("upstreams %v", upstreams)
-
-	cfg, err := rest.InClusterConfig()
-	if err != nil {
-		return fmt.Errorf("in-cluster config: %w", err)
-	}
+// TenantAPIAbsent reports whether the cluster has no sdn.cozystack.io API, and so no VPCs.
+func TenantAPIAbsent(cfg *rest.Config) (bool, error) {
 	kube, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
-		return err
+		return false, err
+	}
+	_, err = kube.Discovery().ServerResourcesForGroupVersion(sdnv1alpha1.SchemeGroupVersion.String())
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	return false, err
+}
+
+// Watch starts the informers, waits for them to sync, and returns the State they back with the cluster domain, detected when domain is empty.
+func Watch(ctx context.Context, cfg *rest.Config, domain string) (State, string, error) {
+	stop := ctx.Done()
+	kube, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return nil, "", err
 	}
 	local, err := localclient.NewForConfig(cfg)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	sdn, err := sdnclient.NewForConfig(cfg)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-
-	// Bind exactly the node InternalIPs the agent programs into the datapath
-	// (dns_steer's rewrite targets); same source of truth, no drift.
-	node, err := retry.GetNode(context.Background(), kube, nodeName, retry.Backoff, func(err error) {
-		log.Printf("waiting for the kube-apiserver at %s: %v", cfg.Host, err)
-	})
-	if err != nil {
-		return err
-	}
-	nodeIP, nodeIP6 := nodeInternalIPs(node)
-	if nodeIP == "" && nodeIP6 == "" {
-		return fmt.Errorf("node %q has no InternalIP", nodeName)
-	}
-
-	stop := make(chan struct{})
-	defer close(stop)
 
 	sdnFactory := sdninformers.NewSharedInformerFactory(sdn, 0)
 	peeringInf := sdnFactory.Sdn().V1alpha1().VPCPeerings().Informer()
@@ -124,7 +87,7 @@ func run() error {
 			return []string{p.Namespace + "/" + p.Spec.VPCRef.Name}, nil
 		},
 	}); err != nil {
-		return err
+		return nil, "", err
 	}
 	svipInf := sdnFactory.Sdn().V1alpha1().ServiceVIPs().Informer()
 	if err := svipInf.AddIndexers(cache.Indexers{
@@ -136,7 +99,7 @@ func run() error {
 			return []string{sv.Spec.ServiceRef.Namespace + "/" + sv.Spec.ServiceRef.Name}, nil
 		},
 	}); err != nil {
-		return err
+		return nil, "", err
 	}
 	portInf := sdnFactory.Sdn().V1alpha1().Ports().Informer()
 	if err := portInf.AddIndexers(cache.Indexers{
@@ -158,7 +121,7 @@ func run() error {
 			return []string{p.Spec.PodNamespace + "/" + p.Spec.PodName}, nil
 		},
 	}); err != nil {
-		return err
+		return nil, "", err
 	}
 
 	kubeFactory := informers.NewSharedInformerFactory(kube, 0)
@@ -177,7 +140,7 @@ func run() error {
 			return []string{s.Namespace + "/" + svc}, nil
 		},
 	}); err != nil {
-		return err
+		return nil, "", err
 	}
 
 	// The querying pod is identified by its UNDERLAY address (the source of the
@@ -194,96 +157,35 @@ func run() error {
 			return []string{canonIP(f.Spec.Address)}, nil
 		},
 	}); err != nil {
-		return err
+		return nil, "", err
 	}
 
 	sdnFactory.Start(stop)
 	localFactory.Start(stop)
 	kubeFactory.Start(stop)
 	if !cache.WaitForCacheSync(stop, portInf.HasSynced, svcInf.HasSynced, epsInf.HasSynced, peeringInf.HasSynced, svipInf.HasSynced, fipInf.HasSynced) {
-		return fmt.Errorf("informer caches did not sync")
+		return nil, "", fmt.Errorf("informer caches did not sync")
 	}
 
 	// Detected after the sync, which waits for the aggregated apiserver to
 	// serve sdn.cozystack.io; the cluster DNS is up well before that.
-	domain := os.Getenv("CLUSTER_DOMAIN")
 	if domain == "" {
 		svcIPs := func(ns, name string) []net.IP { return serviceClusterIPs(svcInf.GetIndexer(), ns, name) }
-		if err := retry.Until(context.Background(), retry.Backoff, func(ctx context.Context) (err error) {
-			domain, err = responder.DetectClusterDomain(ctx, svcIPs, "53")
+		if err := retry.Until(ctx, retry.Backoff, func(ctx context.Context) (err error) {
+			domain, err = DetectClusterDomain(ctx, svcIPs, "53")
 			return err
 		}, func(err error) {
-			log.Printf("detecting the cluster domain (PTR of the kubernetes Service via kube-dns; set CLUSTER_DOMAIN to skip): %v", err)
+			log.Printf("detecting the cluster domain (PTR of the kubernetes Service via kube-dns; set it in the Corefile to skip): %v", err)
 		}); err != nil {
-			return err
+			return nil, "", err
 		}
 	}
 	log.Printf("cluster domain %q", domain)
 
-	state := &informerState{ports: portInf.GetIndexer(), svcs: svcInf.GetIndexer(), eps: epsInf.GetIndexer(), peerings: peeringInf.GetIndexer(), svips: svipInf.GetIndexer(), fips: fipInf.GetIndexer()}
-	res := &responder.Resolver{Domain: domain, Upstreams: upstreams, State: state}
-
-	var wg sync.WaitGroup
-	errc := make(chan error, 8)
-	for _, ip := range []string{nodeIP, nodeIP6} {
-		if ip == "" {
-			continue
-		}
-		for _, port := range []int{datapath.ResolverPort, datapath.VPCResolverPort} {
-			addr := net.JoinHostPort(ip, fmt.Sprint(port))
-			for _, proto := range []string{"udp", "tcp"} {
-				srv := &dns.Server{Addr: addr, Net: proto, Handler: res, ReusePort: true}
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					log.Printf("listening on %s/%s", addr, proto)
-					if err := srv.ListenAndServe(); err != nil {
-						errc <- fmt.Errorf("listen %s/%s: %w", addr, proto, err)
-					}
-				}()
-			}
-		}
-	}
-	return <-errc
+	return &informerState{ports: portInf.GetIndexer(), svcs: svcInf.GetIndexer(), eps: epsInf.GetIndexer(), peerings: peeringInf.GetIndexer(), svips: svipInf.GetIndexer(), fips: fipInf.GetIndexer()}, domain, nil
 }
 
-// nodeInternalIPs returns the node's InternalIP per family.
-func nodeInternalIPs(node *corev1.Node) (v4, v6 string) {
-	for _, a := range node.Status.Addresses {
-		if a.Type != corev1.NodeInternalIP {
-			continue
-		}
-		ip := net.ParseIP(a.Address)
-		if ip == nil {
-			continue
-		}
-		if ip.To4() != nil && v4 == "" {
-			v4 = a.Address
-		} else if ip.To4() == nil && v6 == "" {
-			v6 = a.Address
-		}
-	}
-	return v4, v6
-}
-
-// upstreamsFromResolvConf reads the node's forwarders — the same upstreams
-// kube-dns itself uses.
-func upstreamsFromResolvConf(path string) ([]string, error) {
-	cc, err := dns.ClientConfigFromFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
-	}
-	var ups []string
-	for _, s := range cc.Servers {
-		ups = append(ups, net.JoinHostPort(s, cc.Port))
-	}
-	if len(ups) == 0 {
-		return nil, fmt.Errorf("no upstream nameservers in %s", path)
-	}
-	return ups, nil
-}
-
-// informerState implements responder.State over the shared informer indexes.
+// informerState implements State over the shared informer indexes.
 type informerState struct {
 	fips     cache.Indexer
 	ports    cache.Indexer
@@ -401,12 +303,12 @@ func (s *informerState) Service(ns, name string) *corev1.Service {
 	return svc
 }
 
-func (s *informerState) Endpoints(ns, svcName string, vpc sdnv1alpha1.VPCRef) []responder.Endpoint {
+func (s *informerState) Endpoints(ns, svcName string, vpc sdnv1alpha1.VPCRef) []Endpoint {
 	objs, err := s.eps.ByIndex(svcIndex, ns+"/"+svcName)
 	if err != nil {
 		return nil
 	}
-	var out []responder.Endpoint
+	var out []Endpoint
 	seen := map[string]bool{} // a pod may appear in more than one slice
 	for _, obj := range objs {
 		slice, ok := obj.(*discoveryv1.EndpointSlice)
@@ -440,16 +342,9 @@ func (s *informerState) Endpoints(ns, svcName string, vpc sdnv1alpha1.VPCRef) []
 					hostname = *ep.Hostname
 				}
 				ready := ep.Conditions.Ready == nil || *ep.Conditions.Ready
-				out = append(out, responder.Endpoint{Hostname: hostname, IP: ip, Ready: ready})
+				out = append(out, Endpoint{Hostname: hostname, IP: ip, Ready: ready})
 			}
 		}
 	}
 	return out
-}
-
-func canonIP(s string) string {
-	if ip := net.ParseIP(strings.TrimSpace(s)); ip != nil {
-		return ip.String()
-	}
-	return s
 }

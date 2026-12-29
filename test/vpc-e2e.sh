@@ -225,11 +225,11 @@ refused a1 "http://$B1:8080/" && pass "deleting the peering re-isolates the VPCs
 
 # ---------------------------------------------------------------------------
 phase "VPC DNS: the split-horizon resolver identifies the client"
-# The responder identifies the querying pod from its UNDERLAY source address:
+# The resolver identifies the querying pod from its UNDERLAY source address:
 # FabricIP -> pod -> Port. That join replaced Port.spec.fabricIP.
 $K -n "$NS" exec a1 -- nslookup -timeout=4 example.com >/dev/null 2>&1 \
-  && pass "VPC pod resolves an external name (responder reached; upstream forwarded)" \
-  || fail "VPC pod DNS is broken (the responder's FabricIP->Port join?)"
+  && pass "VPC pod resolves an external name (resolver reached; upstream forwarded)" \
+  || fail "VPC pod DNS is broken (the resolver's FabricIP->Port join?)"
 $K -n "$NS" exec a1 -- nslookup -timeout=4 kubernetes.default >/dev/null 2>&1 \
   && fail "VPC pod resolved a cluster name it is not attached to (split-horizon leaked)" \
   || pass "VPC pod gets NXDOMAIN for cluster names it is not attached to (sovereignty)"

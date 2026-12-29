@@ -69,7 +69,7 @@ Two images, and they are **not** built the same way.
 Built and pushed by [`.github/workflows/release.yml`](../.github/workflows/release.yml)
 on every push to `main` (and on `v*` tags), for `linux/amd64` and `linux/arm64`,
 from the repository root `Dockerfile`. It carries the agent, the CNI plugin, the
-controller, the aggregated apiserver, the gateway and the responder — one image,
+controller, the aggregated apiserver, the gateway and `cozyplane-dns` — one image,
 six binaries. Tags: `main`, `main-<short-sha>`, and semver on tags. The workflow
 prints the resulting digest into the run's job summary.
 

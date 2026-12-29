@@ -565,6 +565,16 @@ check "a VPC covering the cluster DNS address resolves its own Service at $R4" "
 check_fail "the same VPC gets no answer at the cluster DNS address" \
   bash -c "$K -n team-a exec wide -- nslookup $WIDE >/dev/null 2>&1"
 
+phase "VPC DNS: the resolver and the agent roll without an outage (vpc-dns.md §5)"
+$K -n team-a exec a1 -- sh -c 'rm -f /tmp/stop; n=0; bad=0; while [ ! -e /tmp/stop ]; do n=$((n+1)); nslookup '"dns1.$WEB $R4"' >/dev/null 2>&1 || bad=$((bad+1)); sleep 0.05; done; echo "$n $bad"' >/tmp/dns-roll.txt &
+ROLL=$!
+$K -n kube-system rollout restart ds/cozyplane-dns ds/cozyplane-agent >/dev/null
+check_ok "cozyplane-dns rolled" $K -n kube-system rollout status ds/cozyplane-dns --timeout=180s
+$K -n kube-system rollout status ds/cozyplane-agent --timeout=180s >/dev/null 2>&1
+$K -n team-a exec a1 -- touch /tmp/stop; wait "$ROLL"
+echo "  queries, failures: $(cat /tmp/dns-roll.txt)"
+check "a1 lost no lookup meanwhile" "ok" bash -c 'read -r n bad </tmp/dns-roll.txt; [ "$n" -gt 50 ] && [ "$bad" = 0 ] && echo ok'
+
 phase "ServiceVIP: ClusterIP-equivalent inside a VPC (services-in-vpc.md, increment 2)"
 # An attached non-headless Service gets a VIP from the VPC's OWN space (never
 # the cluster ClusterIP): the controller materializes a ServiceVIP (allocated
