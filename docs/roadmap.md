@@ -259,7 +259,7 @@ split-horizon resolver already gives).
 - [x] **Reserved VPC address ranges** — [design.md](design.md) §3 "VPC address ranges". The apiserver refuses a new VPC that overlaps one. Prerequisite of VPC DNS below
 - [ ] **VPC DNS on an address of its own** — **design: [vpc-dns.md](vpc-dns.md)**. VPC pods use `169.254.169.253` instead of the cluster DNS address
   - [x] The address in the datapath, answered by the resolver in the agent pod. Tested on the compiled object and, for IPv4, on a real cluster with a socket load balancer
-  - [ ] `cozyplane-dns`: CoreDNS with our plugin in a DaemonSet of its own, a cache and a query limit per VPC, bounded reply size, operator-set upstreams. Built; awaiting a run on a real cluster
+  - [x] `cozyplane-dns`: CoreDNS with our plugin in a DaemonSet of its own, a cache and a query limit per VPC, bounded reply size, operator-set upstreams. **dev4-validated** (IPv4): no lookup lost while it and the agent rolled
   - [ ] Refusal of a VPC on `hostNetwork`
   - [ ] Default: a `MutatingAdmissionPolicy` points new VPC pods at it
   - [ ] Webhook, soon after: the same for pods that name only a PortClaim, and for Kubernetes before 1.36

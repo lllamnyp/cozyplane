@@ -86,7 +86,8 @@ most likely to set:
 **DNS for VPC pods moves from the agent pod to `cozyplane-dns`.** The upgrade
 starts the new DaemonSet and replaces the agents at the same time. On a node whose
 agent is replaced before `cozyplane-dns` has started there, DNS in VPCs stops until
-it has.
+it has: 18 seconds on the first of three nodes when this was tried, none on the
+others. Later upgrades of either do not interrupt DNS.
 
 **The agent's `/metrics` is authenticated and single-homed from this version on,
 and both halves can take an existing scrape away silently.**
