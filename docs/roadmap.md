@@ -258,7 +258,7 @@ split-horizon resolver already gives).
   - [x] Increment 3 — v6 guest autoconfiguration: userspace RA (M=1) + per-veth DHCPv6 server in the agent handing out the exact pinned `/128` (Linux ignores a /128 PIO — vm-provisioning.md Q2 answered empirically), closes [#8](../../issues/8) for addresses; the v6-VPC-on-v4-cluster *DNS transport* still waits on cross-family (e2e: RA route received + the stock DHCPv6 client leased the pinned address)
 - [x] **Reserved VPC address ranges** — [design.md](design.md) §3 "VPC address ranges". The apiserver refuses a new VPC that overlaps one. Prerequisite of VPC DNS below
 - [ ] **VPC DNS on an address of its own** — **design: [vpc-dns.md](vpc-dns.md)**. VPC pods use `169.254.169.253` instead of the cluster DNS address
-  - [x] The address in the datapath, answered by the resolver in the agent pod. Tested on the compiled object; not yet run on a cluster
+  - [x] The address in the datapath, answered by the resolver in the agent pod. Tested on the compiled object and, for IPv4, on a real cluster with a socket load balancer
   - [ ] The `cozyplane-dns` DaemonSet
   - [ ] Resolver hardening: cache, limits, reply size, operator-set upstreams
   - [ ] Refusal of a VPC on `hostNetwork`
