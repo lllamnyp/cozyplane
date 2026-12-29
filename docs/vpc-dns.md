@@ -34,8 +34,7 @@ A fixed address that is not a Service has none of these problems.
 | Question | Decision |
 |---|---|
 | Resolver address | `169.254.169.253`, and `fd43:5a50:4c4e::53` for IPv6, the same in every VPC |
-| VPC ranges | A VPC cannot overlap a short list of reserved ranges (§3) |
-| How pods learn it | A `MutatingAdmissionPolicy` sets it on new pods. It is a default: an explicit `dnsPolicy` wins |
+| How pods learn it | A `MutatingAdmissionPolicy` sets it on new pods, soon followed by a webhook that covers the rest (§4). It is a default: an explicit `dnsPolicy` wins |
 | Cluster DNS interception | Legacy: on by default at first, then off, then deleted (§7) |
 | Names outside the cluster domain | Upstreams set by the operator; if none are set, the node's DNS servers |
 | DNS servers chosen per VPC | No. A tenant that wants its own server sets `dnsPolicy: None` |
@@ -45,36 +44,16 @@ A fixed address that is not a Service has none of these problems.
 
 ## 3. Address and datapath
 
-`169.254.169.253` is one of the addresses at which AWS serves its VPC resolver;
-the other IPv4 one is the VPC's base address plus two. A link-local address is
-the same in every VPC and takes nothing from the tenant's range. It does not
-collide with `169.254.20.10`, the usual node-local-dns address.
+The resolver answers on port 53 at the same two addresses in every VPC:
 
-The IPv6 address comes from `fd43:5a50:4c4e::/48`: `fd`, then ASCII `CZPLN` as
-the 40-bit global ID, like the gateway MAC `02:43:5a:50:4c:4e`. RFC 4193 asks for
-a random global ID, so that networks which later merge do not collide. This
-prefix is the same in every cluster by design and is never routed between them,
-so a random one would gain nothing. A link-local address (`fe80::/10`) would be
-the closer counterpart, but a pod cannot use one as its DNS server:
+- `169.254.169.253`, a link-local address. The `253` is a reminder of port 53.[^1]
+- `fd43:5a50:4c4e::53`, from the prefix set aside for cozyplane's own services.
 
-- a link-local address needs a zone (`fe80::53%eth0`), and Kubernetes rejects a
-  zone in `dnsConfig.nameservers`;
-- without the zone Linux refuses to `connect()` to it (`EINVAL`), and that is how
-  glibc and Go resolvers open their socket.
+Neither can be inside a VPC's range ([design.md](design.md) §3, "VPC address
+ranges"), so no pod can hold them.
 
-**Reserved ranges.** VPC validation refuses a CIDR that overlaps any of these:
-
-| Range | Why |
-|---|---|
-| `169.254.0.0/16`, `fe80::/10` | Link-local. Also holds the IPv4 resolver, the pod gateways (`169.254.1.1`, `fe80::1`) and the hairpin loopbacks (`169.254.42.1`, `fe80::2a01`) |
-| `fd43:5a50:4c4e::/48` | Holds the IPv6 resolver. The rest is kept for other services cozyplane may offer inside a VPC |
-| `0.0.0.0/8`, `127.0.0.0/8`, `224.0.0.0/4`, `ff00::/8` | "This network", loopback and multicast: not usable as pod addresses |
-| `::/8` | Reserved by the IETF. Holds the unspecified and loopback addresses, IPv4-mapped addresses, and `64:ff9b::/96`, the form in which the datapath stores IPv4 addresses, so a VPC there would collide with IPv4 ones |
-
-AWS refuses the same four IPv4 ranges. The check also refuses a CIDR that
-contains a reserved range, such as `0.0.0.0/0`. A VPC already stored with such a
-CIDR can still be edited as long as its CIDRs do not change, as with the existing
-checks.
+[^1]: AWS's VPC resolver answers at the same address. node-local-dns usually takes
+    `169.254.20.10`, so the two do not collide.
 
 **Forward, in `from_pod`.** After the source check and before the destination's
 VPC is looked up:
@@ -86,7 +65,8 @@ VPC is looked up:
   default route would send it out through its NAT gateway. This includes a query
   from a secondary interface, which has no fabric address.
 
-Matching before the lookup means that no VPC range can shadow the resolver.
+Matching before the lookup means that not even a VPC created before the ranges
+were reserved can shadow the resolver.
 
 **Return, in `to_pod`.** A packet from the node address and port 15354 gets the
 resolver address and port 53 as its source and the pod's VPC IP as its
@@ -186,19 +166,17 @@ spec:
 - **The cluster domain must be set.** The resolver can detect it, a policy
   cannot. The chart renders the policy only when `clusterDomain` is set.
 
-Why a policy and not a webhook: a webhook is one more service that pod creation
-depends on, with certificates to manage. The policy runs in the apiserver.
-
-`MutatingAdmissionPolicy` is on by default from Kubernetes 1.36. The charts
-support 1.30 and later, so on an older cluster the chart leaves the policy out
-and pods depend on the interception.
+The policy comes first because it runs in the apiserver and needs nothing
+deployed. `MutatingAdmissionPolicy` is on by default from Kubernetes 1.36. The
+charts support 1.30 and later, so on an older cluster the chart leaves the policy
+out and pods depend on the interception until the webhook below exists.
 
 **What the policy does not reach:**
 
 - *A pod that names its VPC only through `sdn.cozystack.io/port-claim`.* The
   claim may be for a VPC or for the default network, and a policy cannot look it
-  up. Such a pod should carry the `vpc` annotation too. The CNI already refuses
-  a pod whose annotation and claim disagree.
+  up. The webhook can. Until then such a pod can carry the `vpc` annotation too;
+  the CNI already refuses a pod whose annotation and claim disagree.
 - *A pod whose VPC interfaces are all secondary.* This is intended: its primary
   network is the default one, where the cluster DNS works.
 - *Existing pods.* DNS settings of a pod are immutable, so it has to be
@@ -216,6 +194,21 @@ the rollout (§7), the agent's Router Advertisements and DHCPv6 replies announce
 it in place of the cluster DNS address. A v6-only VPC on a v4-only cluster still
 has no DNS, because its pods have no IPv6 fabric address
 ([cross-family.md](cross-family.md)).
+
+### Next: a webhook
+
+A mutating webhook follows soon after the policy. It applies the same rules, and
+covers the two cases the policy cannot:
+
+- it reads the PortClaim, so it knows whether a pod that names only a claim joins
+  a VPC;
+- it works on every Kubernetes version the charts support.
+
+It costs a service that pod creation depends on, with a certificate. It should
+therefore be called only for pods that carry one of cozyplane's annotations, so
+that an outage cannot stop any other pod. Its own design has to settle where it
+runs, whether those pods are refused or admitted unchanged while it is down, and
+whether the policy stays once it exists.
 
 ### No VPC on the host network
 
@@ -250,13 +243,12 @@ spec:
 
 ### What was tested
 
-Both policies, with a binding each and the IPv4 resolver address, were run against
-a local kube-apiserver 1.37.0 with 13 pod shapes: with and without the
+Both policies, with a binding each and the IPv4 resolver address, were run
+against a local kube-apiserver 1.37.0 with 13 pod shapes: with and without the
 annotation, own `dnsConfig`, `None`, `Default`, claim-only, secondary-only and
-`hostNetwork`. The results are the ones described above. The `hostNetwork` policy
-was also run on 1.35.0.
-Neither was tested on 1.36 or 1.30, or with kubelet or KubeVirt. The rejection
-of an IPv6 zone (§3) was checked on 1.37.0 too.
+`hostNetwork`. The results are the ones described above. The `hostNetwork`
+policy was also run on 1.35.0. Neither was tested on 1.36 or 1.30, or with
+kubelet or KubeVirt.
 
 ## 5. The resolver
 
@@ -267,8 +259,8 @@ pod, so replacing the agent stops DNS on that node, and a VPC pod has no other
 resolver to fall back to.
 
 - It rolls with `maxSurge: 1, maxUnavailable: 0`. Old and new listen together,
-  which `SO_REUSEPORT` allows between processes of the same user. On SIGTERM a pod stops accepting,
-  finishes the queries it has and exits.
+  which `SO_REUSEPORT` allows between processes of the same user. On SIGTERM a
+  pod stops accepting, finishes the queries it has and exits.
 - It declares no container ports. For a `hostNetwork` pod these become host
   ports, and the scheduler would never place the second pod. Readiness is an
   exec probe, since a probe over the shared port could reach the other pod.
@@ -309,16 +301,17 @@ with no way out. An operator who does not want that sets the value.
 The address must work on every node before pods are pointed at it: a pod with the
 new setting on a node with an old agent has no DNS.
 
-1. **Serve.** Resolver address, reserved ranges, the `cozyplane-dns` DaemonSet,
-   the hardening, and the `hostNetwork` policy. That policy can stop an existing
-   workload with the combination from being recreated. The DNS policy is in the chart
-   but off; an operator can turn it on once every agent is updated.
-   `cozyplane-dns` and the container in the agent pod may listen side by side,
-   so the container goes away only after the DaemonSet is ready everywhere.
+1. **Serve.** Resolver address, the `cozyplane-dns` DaemonSet, the hardening,
+   and the `hostNetwork` policy. That policy can stop an existing workload with
+   the combination from being recreated. The DNS policy is in the chart but off;
+   an operator can turn it on once every agent is updated. `cozyplane-dns` and
+   the container in the agent pod may listen side by side, so the container goes
+   away only after the DaemonSet is ready everywhere.
 2. **Default.** The DNS policy is on by default. This is a later release than
    step 1, and an upgrade must not skip step 1.
-3. **Legacy off by default.** A chart value turns the interception back on.
-4. **Delete** the interception: the cluster DNS match in `dns_steer`, `dns_ct`,
+3. **Webhook.** It closes the policy's gaps (§4).
+4. **Legacy off by default.** A chart value turns the interception back on.
+5. **Delete** the interception: the cluster DNS match in `dns_steer`, `dns_ct`,
    `dns_ips` and port 15353. The DNS door of the legacy gateway pod
    ([north-south.md](north-south.md) §7) should be decided at the same time.
 
@@ -330,14 +323,11 @@ legacy port. Where the DNS policy is installed, the CNI also records a warning
 event on a pod that joins a VPC with `ClusterFirst`. It resolves the PortClaim,
 so it catches the pods the policy cannot. It needs RBAC to create events.
 
-**What blocks step 4:**
+**What still blocks step 5 once the webhook exists:** pods
+that have not been recreated, and guests that have not restarted, since they were
+covered; and guests that have the cluster DNS address configured by hand.
 
-- supported Kubernetes versions older than 1.36;
-- pods that name only a PortClaim;
-- guests that have the cluster DNS address configured by hand, or have not
-  restarted since step 2.
-
-After step 4 a query to the cluster DNS address is dropped like any other packet
+After step 5 a query to the cluster DNS address is dropped like any other packet
 to a cluster address, unless the VPC still has a legacy gateway pod and its DNS
 door was kept.
 
@@ -347,8 +337,6 @@ door was kept.
   fit, it becomes a tail call.
 - Guests that treat `169.254.0.0/16` as on-link send ARP for the resolver
   address instead of using their gateway. The host side of the veth must answer.
-- The reserved-range check must not mistake `::ffff:0:0/96` for IPv4, as Go's
-  `net.IPNet` does.
 - End to end on kind: a VPC whose range covers the cluster DNS address, two VPCs
   with the same range, TCP and UDP, both families, and queries sent continuously
   while `cozyplane-dns` rolls.
