@@ -97,7 +97,10 @@ change is — resolve that first, in writing.
 
 ## Repo workflow
 
-- This is a private repo; commit to `main` directly. `--signoff` on every commit
-  (see the global notes); no `Co-Authored-By` (use `Assisted-By` for agent work).
+- This is a public repo: a pushed branch is visible to everyone, so ask before
+  pushing a fix for an undisclosed vulnerability. Code goes through a PR; image
+  pins and small doc edits may go to `main` directly.
+- `--signoff` on every commit (see the global notes); no `Co-Authored-By` (use
+  `Assisted-By` for agent work).
 - The aggregated apiserver is the direction; the CRD-served API is the prototype
   scaffold. New API surface targets the aggregated server. (control-plane.md)
