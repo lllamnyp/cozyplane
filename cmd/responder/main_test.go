@@ -39,7 +39,11 @@ func TestPortByFabricIPReturnsThePrimaryInterface(t *testing.T) {
 		}
 		return p
 	}
-	ports := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{podUIDIndex: portPodUID})
+	ports := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
+		podUIDIndex: func(obj any) ([]string, error) {
+			return []string{obj.(*sdnv1alpha1.Port).Labels[sdnv1alpha1.LabelPodUID]}, nil
+		},
+	})
 	fips := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
 		fabricIPIndex: func(obj any) ([]string, error) {
 			return []string{obj.(*localv1alpha1.FabricIP).Spec.Address}, nil

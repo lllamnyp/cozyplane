@@ -140,7 +140,16 @@ func run() error {
 	}
 	portInf := sdnFactory.Sdn().V1alpha1().Ports().Informer()
 	if err := portInf.AddIndexers(cache.Indexers{
-		podUIDIndex: portPodUID,
+		podUIDIndex: func(obj any) ([]string, error) {
+			p, ok := obj.(*sdnv1alpha1.Port)
+			if !ok {
+				return nil, nil
+			}
+			if uid := p.Labels[sdnv1alpha1.LabelPodUID]; uid != "" {
+				return []string{uid}, nil
+			}
+			return nil, nil
+		},
 		podIndex: func(obj any) ([]string, error) {
 			p, ok := obj.(*sdnv1alpha1.Port)
 			if !ok || p.Spec.PodName == "" {
@@ -234,15 +243,6 @@ func run() error {
 		}
 	}
 	return <-errc
-}
-
-// portPodUID indexes the Port of a pod's primary interface, the one whose DNS is steered, by the pod's UID.
-func portPodUID(obj any) ([]string, error) {
-	p, ok := obj.(*sdnv1alpha1.Port)
-	if !ok || p.Labels[sdnv1alpha1.LabelPodInterface] != "" || p.Labels[sdnv1alpha1.LabelPodUID] == "" {
-		return nil, nil
-	}
-	return []string{p.Labels[sdnv1alpha1.LabelPodUID]}, nil
 }
 
 // nodeInternalIPs returns the node's InternalIP per family.
@@ -375,14 +375,16 @@ func (s *informerState) PortByFabricIP(ip string) *sdnv1alpha1.Port {
 		return nil
 	}
 	objs, err := s.ports.ByIndex(podUIDIndex, fip.Spec.PodUID)
-	if err != nil || len(objs) == 0 {
+	if err != nil {
 		return nil
 	}
-	p, ok := objs[0].(*sdnv1alpha1.Port)
-	if !ok {
-		return nil
+	// A pod has a Port per interface, possibly in different VPCs; only the primary one's DNS is steered.
+	for _, obj := range objs {
+		if p, ok := obj.(*sdnv1alpha1.Port); ok && p.Labels[sdnv1alpha1.LabelPodInterface] == "" {
+			return p
+		}
 	}
-	return p
+	return nil
 }
 
 func (s *informerState) Service(ns, name string) *corev1.Service {
