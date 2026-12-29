@@ -37,11 +37,6 @@ type VPCSpec struct {
 	// overlap with other VPCs; isolation is by overlay, not address space.
 	// +optional
 	CIDRs []string `json:"cidrs,omitempty"`
-
-	// MTU is the MTU advertised to ports in this VPC. Zero selects the
-	// controller default.
-	// +optional
-	MTU int32 `json:"mtu,omitempty"`
 }
 
 // A VPC's way OUT (and in) is not declared here: it is a VPCGateway, which is a

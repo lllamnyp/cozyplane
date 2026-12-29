@@ -430,10 +430,16 @@ client-masquerade removed.
 
 ## 11. Open questions, answered
 
-- **Jumbo frames — lean in.** Run the **underlay at 9000 MTU** so Geneve
-  overhead (~50 B) doesn't force tenant fragmentation; expose clean tenant MTUs
-  (1500, or 8950 for jumbo-aware tenants). MTU is per-VPC and advertised via DHCP
-  or the gateway.
+- **Jumbo frames — one MTU per cluster.** The pod MTU is a property of the
+  underlay, not of a tenant network: it is the smallest MTU of any path between
+  two nodes, minus the Geneve overhead (50 B over IPv4). The operator sets it
+  once for the whole installation (the chart's `mtu`, 1450 by default; 8950 on
+  a 9000-byte underlay) and every pod in every VPC gets it. There is no per-VPC
+  MTU. A VPC cannot carry more than the underlay does, and the overlay never
+  answers an oversize packet with "packet too big": between two pods with
+  different MTUs TCP adapts through the MSS, and larger UDP and ICMP packets are
+  dropped silently. The same holds across nodes, so the value must be uniform:
+  a VM keeps its MTU when it live-migrates.
 - **IPv6 — dual-stack capable from day one.** The model is L3-agnostic; VPCs may
   be v4, v6, or dual-stack with overlapping v4 and global v6. Underlay can be v6.
   NAT64 at gateway nodes for v6-only tenants reaching v4 internet.

@@ -369,10 +369,7 @@ func addDefault(ctx context.Context, args *skel.CmdArgs, conf *NetConf, claim *s
 	if err != nil {
 		return nil, err
 	}
-	mtu := conf.MTU
-	if mtu == 0 {
-		mtu = state.MTU
-	}
+	mtu := cmp.Or(conf.MTU, state.MTU)
 
 	podNS, podName, podUID, err := podIdentity(args)
 	if err != nil {
@@ -495,13 +492,7 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 	if err != nil {
 		return nil, err
 	}
-	mtu := conf.MTU
-	if mtu == 0 {
-		mtu = int(vpc.Spec.MTU)
-	}
-	if mtu == 0 {
-		mtu = state.MTU
-	}
+	mtu := cmp.Or(conf.MTU, state.MTU)
 
 	// Fabric IP (status.podIP): the pod's underlay identity, claimed as a
 	// FabricIP exactly like a default-network pod's — the underlay address is
@@ -679,13 +670,7 @@ func addGatewayLeg(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS
 		}
 	}()
 
-	mtu := conf.MTU
-	if mtu == 0 {
-		mtu = int(vpc.Spec.MTU)
-	}
-	if mtu == 0 {
-		mtu = state.MTU
-	}
+	mtu := cmp.Or(conf.MTU, state.MTU)
 
 	hostNS, err := ns.GetCurrentNS()
 	if err != nil {

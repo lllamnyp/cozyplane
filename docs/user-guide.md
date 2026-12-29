@@ -90,8 +90,10 @@ Or as Helm charts — note these are **two** charts, and you need both:
 ```bash
 helm install cozyplane ./chart/cozyplane \
   --namespace cozy-cozyplane --create-namespace
-# override e.g. the CNI conf precedence and MTU:
-#   --set cniConfName=00-cozyplane.conflist --set mtu=1450
+# override e.g. the CNI conf precedence and the pod MTU:
+#   --set cniConfName=00-cozyplane.conflist --set mtu=8950
+# mtu is the one pod MTU of the cluster, for every pod in every VPC: the
+# smallest MTU between any two nodes minus 50. Pods keep the MTU they started with.
 
 helm install cozyplane-apiserver ./chart/cozyplane-apiserver \
   --namespace cozy-cozyplane          # serves sdn.cozystack.io; needs cert-manager
@@ -128,7 +130,6 @@ metadata:
   namespace: team-a
 spec:
   cidrs: ["10.10.0.0/24"]   # IPv4; may overlap other VPCs (see Limitations)
-  mtu: 1450
 ```
 
 ```bash

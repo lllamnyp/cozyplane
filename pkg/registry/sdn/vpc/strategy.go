@@ -127,13 +127,6 @@ func validateVPCSpec(vpc *sdn.VPC) field.ErrorList {
 				"must be in canonical form (the network address and prefix, e.g. "+ipnet.String()+")"))
 		}
 	}
-
-	// The MTU is handed to the CNI verbatim; a nonsensical one produces a pod
-	// interface nothing can talk through. Zero means "take the default".
-	if m := vpc.Spec.MTU; m != 0 && (m < 576 || m > 65535) {
-		errs = append(errs, field.Invalid(field.NewPath("spec", "mtu"), m,
-			"must be 0 (the controller default) or between 576 and 65535"))
-	}
 	return errs
 }
 
@@ -159,7 +152,7 @@ func (vpcStrategy) Canonicalize(obj runtime.Object) {
 func (vpcStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
 	newVPC := obj.(*sdn.VPC)
 	oldVPC := old.(*sdn.VPC)
-	if slices.Equal(newVPC.Spec.CIDRs, oldVPC.Spec.CIDRs) && newVPC.Spec.MTU == oldVPC.Spec.MTU {
+	if slices.Equal(newVPC.Spec.CIDRs, oldVPC.Spec.CIDRs) {
 		return field.ErrorList{}
 	}
 	return validateVPCSpec(newVPC)
