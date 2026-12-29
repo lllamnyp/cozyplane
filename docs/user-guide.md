@@ -24,7 +24,9 @@ where it's headed.
   VPC pod via its fabric IP (north-south). A VPC pod itself cannot initiate to
   anything outside its VPC — the default network, the node, other VPCs, the
   internet are all dropped — unless the owner opens a path: a `VPCPeering` to
-  another VPC, or a `VPCGateway` for the internet. DNS works without either.
+  another VPC, a `VPCEndpoint` to one platform Service, or a `Route` to the
+  internet through a `NATGateway` or the pod's `FloatingIP`. DNS works without
+  any of them.
 - **Tenancy.** The VPC owner controls who may use it: a `VPCBinding` is created
   by someone holding both `create vpcbindings` in the consumer namespace and the
   `export` verb on the VPC. Deleting the binding **revokes** access and severs
