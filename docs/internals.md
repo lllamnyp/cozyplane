@@ -847,7 +847,10 @@ one informer factory):
   (host route and `locals`, from the veth's alias record), and every other node
   drops any local route for it, so a staged migration target receives nothing
   until cutover ([live-migration.md](live-migration.md) § "The default network").
-- **VPCs** → `networks[vpc.cidr] = vpc.vni` when the VNI is assigned.
+- **VPCs** → `networks[vpc.cidr] = vpc.vni` when the VNI is assigned. Once the VPC
+  cache has synced, and on every VPC event, the agent makes these entries exactly
+  those of the VPCs that exist: VNIs are reused, so a leftover would become part of
+  the next VPC with that VNI.
 - **Ports** → `remotes[port.ip/32] = port.nodeIP` for ports on other nodes. VPC
   pod reachability. (`Port.spec.nodeIP` is filled by the plugin from the agent
   state, so no node-name→IP lookup is needed.) A **local** port turning

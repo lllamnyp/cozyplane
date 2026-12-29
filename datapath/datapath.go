@@ -382,27 +382,63 @@ func (m *Manager) DelNodeRemote(addr net.IP) error {
 	return nil
 }
 
-// SetNetwork maps a CIDR, as seen from a scope network, to a destination net
-// id. A VPC's own CIDR is stored at its own scope; a peering stores each side's
-// CIDR under the other's scope.
-func (m *Manager) SetNetwork(scope uint32, cidr string, id uint32) error {
-	key, err := lpmKey(scope, cidr)
-	if err != nil {
-		return err
-	}
-	return m.objs.Networks.Put(key, id)
+// OwnNet is a VPC's own range: within net VNI, CIDR resolves to VNI.
+type OwnNet struct {
+	VNI  uint32
+	CIDR string
 }
 
-// DelNetwork removes a (scope, CIDR) entry from the networks map.
-func (m *Manager) DelNetwork(scope uint32, cidr string) error {
-	key, err := lpmKey(scope, cidr)
-	if err != nil {
-		return err
+// SyncOwnNetworks makes the networks map's own-range entries exactly desired and
+// leaves peer entries alone. It returns how many entries it added and removed.
+func (m *Manager) SyncOwnNetworks(desired []OwnNet) (added, removed int, err error) {
+	want := map[overlayLpmKey]uint32{}
+	for _, d := range desired {
+		key, err := lpmKey(d.VNI, d.CIDR)
+		if err != nil {
+			return 0, 0, err
+		}
+		want[key] = d.VNI
 	}
-	if err := m.objs.Networks.Delete(key); err != nil && !isNotExist(err) {
-		return err
+	return m.syncNetworks(want, true)
+}
+
+// syncNetworks makes the own-range (own) or the peer (!own) entries of the networks
+// map exactly want. An own-range entry maps to its own scope net.
+func (m *Manager) syncNetworks(want map[overlayLpmKey]uint32, own bool) (added, removed int, err error) {
+	have := map[overlayLpmKey]bool{}
+	var stale []overlayLpmKey
+	var key overlayLpmKey
+	var val uint32
+	it := m.objs.Networks.Iterate()
+	for it.Next(&key, &val) {
+		if (val == key.ScopeNet) != own {
+			continue
+		}
+		if v, ok := want[key]; !ok {
+			stale = append(stale, key)
+		} else if v == val {
+			have[key] = true
+		}
 	}
-	return nil
+	if err := it.Err(); err != nil {
+		return 0, 0, fmt.Errorf("iterate networks: %w", err)
+	}
+	for _, k := range stale {
+		if err := m.objs.Networks.Delete(k); err != nil && !isNotExist(err) {
+			return added, removed, err
+		}
+		removed++
+	}
+	for k, v := range want {
+		if have[k] {
+			continue
+		}
+		if err := m.objs.Networks.Put(k, v); err != nil {
+			return added, removed, err
+		}
+		added++
+	}
+	return added, removed, nil
 }
 
 // PeerNet is a peering delivery entry: within Scope, CIDR resolves to Net (the
@@ -413,12 +449,8 @@ type PeerNet struct {
 	Net   uint32
 }
 
-// SyncPeerNetworks makes the networks map's cross-scope (peer) entries exactly
-// `desired`, leaving own-CIDR entries untouched. A peer entry is identifiable
-// because its value differs from its scope (an own entry maps a VPC's CIDR to
-// its own id); enumerating the pinned map lets a restarted agent prune
-// peerings deleted while it was down. Mirrors the diff-against-pinned-map
-// pattern used for the peers and gateways maps.
+// SyncPeerNetworks makes the networks map's peer entries exactly desired and leaves
+// own-range entries alone.
 func (m *Manager) SyncPeerNetworks(desired []PeerNet) error {
 	want := map[overlayLpmKey]uint32{}
 	for _, d := range desired {
@@ -428,33 +460,8 @@ func (m *Manager) SyncPeerNetworks(desired []PeerNet) error {
 		}
 		want[key] = d.Net
 	}
-
-	var key overlayLpmKey
-	var val uint32
-	var stale []overlayLpmKey
-	it := m.objs.Networks.Iterate()
-	for it.Next(&key, &val) {
-		if val == key.ScopeNet {
-			continue // own-CIDR entry, not ours to touch
-		}
-		if _, ok := want[key]; !ok {
-			stale = append(stale, key)
-		}
-	}
-	if err := it.Err(); err != nil {
-		return fmt.Errorf("iterate networks: %w", err)
-	}
-	for _, k := range stale {
-		if err := m.objs.Networks.Delete(k); err != nil && !isNotExist(err) {
-			return err
-		}
-	}
-	for k, v := range want {
-		if err := m.objs.Networks.Put(k, v); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, _, err := m.syncNetworks(want, false)
+	return err
 }
 
 // DelRemote removes a (scope, CIDR) entry from the remotes map.
