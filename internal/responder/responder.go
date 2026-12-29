@@ -89,9 +89,6 @@ func (r *Resolver) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 		r.reply(w, req, r.refused(req))
 		return
 	}
-	q := req.Question[0]
-	qname := strings.ToLower(q.Name)
-
 	host, _, err := net.SplitHostPort(w.RemoteAddr().String())
 	if err != nil {
 		r.reply(w, req, r.refused(req))
@@ -105,12 +102,21 @@ func (r *Resolver) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 		return
 	}
 
-	zone := dns.Fqdn(r.Domain)
-	if dns.IsSubDomain(zone, qname) {
-		r.reply(w, req, r.authoritative(req, q, qname, port))
+	if m := r.Answer(req, port); m != nil {
+		r.reply(w, req, m)
 		return
 	}
 	r.forward(w, req)
+}
+
+// Answer returns the reply to a cluster-domain question from port's VPC, or nil for any other name.
+func (r *Resolver) Answer(req *dns.Msg, port *sdnv1alpha1.Port) *dns.Msg {
+	q := req.Question[0]
+	qname := strings.ToLower(q.Name)
+	if !dns.IsSubDomain(dns.Fqdn(r.Domain), qname) {
+		return nil
+	}
+	return r.authoritative(req, q, qname, port)
 }
 
 // authoritative answers a cluster-domain name for the querying Port's VPC.

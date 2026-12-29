@@ -1,0 +1,9 @@
+# 15353 takes the intercepted cluster DNS address, 15354 the resolver's own address.
+.:15353 .:15354 {
+    bind {$NODE_IP}
+    metadata
+    bufsize 1232
+    errors
+    cozyplane {$CLUSTER_DOMAIN}
+    forward . /etc/resolv.conf
+}
