@@ -210,6 +210,7 @@ split-horizon resolver already gives).
 - [x] eBPF tc datapath: `from_pod` / `to_pod` / `from_overlay` / `from_uplink`
 - [x] Geneve overlay delivery (collect-metadata, per-node device)
 - [x] Per-pod dual-address bridge (fabric IP ↔ VPC IP), unique fabric IP per pod
+- [ ] A VPC pod connects to itself by its own hostname (`/etc/hosts` maps it to the fabric IP): the CNI plugin adds a local route for the address, no interface carries it ([internals.md](internals.md) § "The dual-address bridge"). Built; `test/vpc-e2e.sh` checks it, not yet run on a cluster
 - [x] Overlapping VPC CIDRs: net-scoped (VNI-keyed) delivery, no collision
 - [x] **A VPC range that overlaps the cluster's own addresses stays inside the VPC** — a packet to an in-range address no endpoint had left the VPC for the default network; `from_pod` now drops it ([internals.md](internals.md) § `cozyplane_from_pod`, step 5). Tested on the compiled object and, for IPv4, on a real cluster: before the fix packets reached default-network pods, another tenant's pod and a node, and with it none do
 - [x] eBPF bridge NAT for cozyplane north-south (VPC gateways, floating IPs) — no iptables, no fwmark, no policy routing

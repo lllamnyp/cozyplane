@@ -38,6 +38,12 @@ jobs:
           go test -c -o "$RUNNER_TEMP/datapath.test" ./datapath
           sudo "$RUNNER_TEMP/datapath.test" -test.v -test.count=1
 
+      # The CNI tests that wire a pod network namespace need root as well.
+      - name: go test ./cmd/cni (root)
+        run: |
+          go test -c -o "$RUNNER_TEMP/cni.test" ./cmd/cni
+          sudo "$RUNNER_TEMP/cni.test" -test.v -test.count=1
+
       - name: codegen drift
         run: |
           make generate

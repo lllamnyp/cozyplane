@@ -232,6 +232,11 @@ VPC pods support `httpGet`/`tcpSocket` probes (kubelet reaches them via the
 fabric IP through the bridge), and a `Service` whose selector matches VPC pods
 works for traffic *into* them (Endpoints use the fabric IP).
 
+A pod can connect to itself by its own hostname, which `/etc/hosts` maps to
+`status.podIP`, if the process listens on all addresses. Other pods in the VPC
+reach it on its VPC IP. The one exception is a VPC whose range covers the pod's
+fabric IP: there the hostname does not lead back to the pod.
+
 To remove a pod from the VPC, delete the pod; its `Port` (and IP) is released
 automatically.
 

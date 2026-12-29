@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -288,7 +289,7 @@ func cmdAdd(args *skel.CmdArgs) error {
 
 	var result *current.Result
 	if vpcName != "" {
-		result, err = addVPC(ctx, args, conf, vpcNS, vpcName, podNS, podName, podUID, claim, podGroups, routeTable)
+		result, err = addVPC(ctx, args, conf, vpcNS, vpcName, podNS, podName, podUID, claim, podGroups, routeTable, secondaries)
 	} else {
 		result, err = addDefault(ctx, args, conf, claim)
 		if err == nil && gwAnno != "" {
@@ -464,7 +465,7 @@ func hostIPNet(ip net.IP) *net.IPNet {
 // addVPC attaches the pod to a VPC using the dual-address bridge: the pod's
 // interface gets the VPC (tenant) IP, while status.podIP is a unique fabric IP
 // from the node pod CIDR that the bridge DNATs to the VPC IP.
-func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcName, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim, podGroups, routeTable string) (_ *current.Result, err error) {
+func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcName, podNS, podName, podUID string, claim *sdnv1alpha1.PortClaim, podGroups, routeTable string, secondaries []secondaryAttachment) (_ *current.Result, err error) {
 	client, err := sdnClient()
 	if err != nil {
 		return nil, fmt.Errorf("sdn client: %w", err)
@@ -546,6 +547,14 @@ func addVPC(ctx context.Context, args *skel.CmdArgs, conf *NetConf, vpcNS, vpcNa
 	// tag the veth with the VPC net id.
 	result, podMAC, err := setupVeth(args, conf.CNIVersion, []net.IP{vpcIP}, pinnedMAC, mtu, uint32(vpc.Status.VNI))
 	if err != nil {
+		return nil, err
+	}
+
+	cidrs := slices.Clone(vpc.Spec.CIDRs)
+	for _, sec := range secondaries {
+		cidrs = append(cidrs, sec.vpc.Spec.CIDRs...)
+	}
+	if err = addFabricLocalRoute(args.Netns, fabricIP, cidrs); err != nil {
 		return nil, err
 	}
 
@@ -1205,6 +1214,45 @@ func addPodAddrRoute(link netlink.Link, podIP net.IP) error {
 		return fmt.Errorf("add default route: %w", err)
 	}
 	return nil
+}
+
+// addFabricLocalRoute lets a VPC pod connect to itself by its own name: kubelet
+// maps the pod's hostname to status.podIP in /etc/hosts, and that is the fabric
+// IP, which the pod's interface does not carry. The route makes the address
+// local to the pod without configuring it anywhere, so nothing that lists
+// interface addresses sees or advertises it (docs/internals.md, "The
+// dual-address bridge").
+//
+// A fabric IP inside cidrs, the ranges of the pod's VPCs, gets no route: there
+// the address belongs to the VPC, and may be another pod's.
+func addFabricLocalRoute(netns string, fabricIP net.IP, cidrs []string) error {
+	if sdnv1alpha1.CIDRsOverlap([]string{hostIPNet(fabricIP).String()}, cidrs) {
+		return nil
+	}
+	return ns.WithNetNSPath(netns, func(ns.NetNS) error {
+		lo, err := netlink.LinkByName("lo")
+		if err != nil {
+			return fmt.Errorf("look up lo: %w", err)
+		}
+		// The runtime may bring lo up only after this plugin has run.
+		if err := netlink.LinkSetUp(lo); err != nil {
+			return fmt.Errorf("set lo up: %w", err)
+		}
+		route := &netlink.Route{
+			LinkIndex: lo.Attrs().Index,
+			Table:     unix.RT_TABLE_LOCAL,
+			Type:      unix.RTN_LOCAL,
+			Scope:     netlink.SCOPE_HOST,
+			Dst:       hostIPNet(fabricIP),
+		}
+		if isV6(fabricIP) {
+			_ = datapath.WriteProcSys("net/ipv6/conf/lo/disable_ipv6", "0")
+		}
+		if err := netlink.RouteAdd(route); err != nil && !isExist(err) {
+			return fmt.Errorf("add local route for the fabric IP %s: %w", fabricIP, err)
+		}
+		return nil
+	})
 }
 
 // configureHostVeth brings up the host-side veth, enables proxy_arp and
