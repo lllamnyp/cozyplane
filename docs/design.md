@@ -142,8 +142,8 @@ reserved, and a VPC whose CIDR overlaps one of them is refused:
 | `::/8` | Reserved by the IETF. Contains `64:ff9b::/96`, the form in which the datapath stores IPv4 addresses, so a VPC there would collide with IPv4 ones |
 
 A CIDR that contains a reserved range, such as `0.0.0.0/0`, is refused too. A VPC
-stored before the check exists can still be edited as long as its CIDRs do not
-change. *Not built: today any well-formed CIDR is accepted.*
+stored before the check existed keeps working, and can be edited as long as its
+CIDRs do not change.
 
 **Service addresses** are where cozyplane offers something to a pod inside its VPC,
 such as DNS. They are the same in every VPC and take nothing from the tenant's

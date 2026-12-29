@@ -61,6 +61,28 @@ func TestValidateVPCSpec(t *testing.T) {
 
 		// Non-canonical: silently means 10.10.0.0/16 to everything downstream.
 		{"host bits set", vpcWith([]string{"10.10.0.5/16"}), true},
+
+		{"inside IPv4 link-local", vpcWith([]string{"169.254.169.0/24"}), true},
+		{"inside IPv6 link-local", vpcWith([]string{"fe80:1::/64"}), true},
+		{"service prefix", vpcWith([]string{"fd43:5a50:4c4e::/48"}), true},
+		{"inside the service prefix", vpcWith([]string{"fd43:5a50:4c4e:1::/64"}), true},
+		{"this network", vpcWith([]string{"0.1.0.0/16"}), true},
+		{"loopback", vpcWith([]string{"127.0.1.0/24"}), true},
+		{"IPv4 multicast", vpcWith([]string{"239.0.0.0/8"}), true},
+		{"IPv6 multicast", vpcWith([]string{"ff02::/64"}), true},
+		{"stored form of IPv4", vpcWith([]string{"64:ff9b::a00:0/104"}), true},
+		{"IPv4-mapped", vpcWith([]string{"::ffff:0:0/96"}), true},
+		{"IPv4-mapped, inside", vpcWith([]string{"::ffff:a0a:0/112"}), true},
+		{"contains reserved IPv4 ranges", vpcWith([]string{"0.0.0.0/0"}), true},
+		{"contains 169.254.0.0/16", vpcWith([]string{"168.0.0.0/7"}), true},
+		{"contains the service prefix", vpcWith([]string{"fd00::/8"}), true},
+		{"all of IPv6", vpcWith([]string{"::/0"}), true},
+		{"second CIDR reserved", vpcWith([]string{"10.10.0.0/16", "fe80::/64"}), true},
+
+		{"next to IPv4 link-local", vpcWith([]string{"169.253.0.0/16"}), false},
+		{"next to the service prefix", vpcWith([]string{"fd43:5a50:4c4f::/48"}), false},
+		{"below multicast", vpcWith([]string{"223.255.255.0/24"}), false},
+		{"global IPv6", vpcWith([]string{"2001:db8::/64"}), false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -72,6 +94,23 @@ func TestValidateVPCSpec(t *testing.T) {
 				t.Fatalf("want accepted, got %v", errs)
 			}
 		})
+	}
+}
+
+func TestValidateUpdateRatchetsReservedRanges(t *testing.T) {
+	s := newStrategyForTest(t)
+	legacy := vpcWith([]string{"169.254.0.0/16"})
+
+	unchanged := legacy.DeepCopy()
+	unchanged.Labels = map[string]string{"team": "a"}
+	if errs := s.ValidateUpdate(context.Background(), unchanged, legacy); len(errs) != 0 {
+		t.Fatalf("editing a label on a stored VPC should be allowed, got %v", errs)
+	}
+
+	grown := legacy.DeepCopy()
+	grown.Spec.CIDRs = append(grown.Spec.CIDRs, "fd00:a::/64")
+	if errs := s.ValidateUpdate(context.Background(), grown, legacy); len(errs) == 0 {
+		t.Fatal("changing the CIDRs while keeping a reserved one should be rejected")
 	}
 }
 
