@@ -220,7 +220,7 @@ Two tiers: **declarative** (authored by tenants/operators, desired state) and
 
 ### Declarative
 
-- **`VPC`** — `{ cidrs[v4,v6], mtu }`. Server allocates a unique **VNI** on create
+- **`VPC`** — `{ cidrs[v4,v6] }`. Server allocates a unique **VNI** on create
   (validation rejects exhaustion/collision). (`routingMode` and `encryption` were
   sketched here and never built.) `spec.egress` is **gone** — the boundary is a
   `VPCGateway`, because a bool on an object the tenant owns lets a tenant grant
@@ -313,7 +313,7 @@ What happens when a tenant pod is scheduled to node N:
    Either way the agent ends with `{ vpcIP, mac, identity, dnsName, fabricIP }`.
 5. Agent programs the datapath:
    - veth into the netns; configure **VPC IP + MAC**, default route to the subnet
-     gateway, per-VPC MTU;
+     gateway, the cluster's pod MTU;
    - eBPF maps: the bridge (`fabricIP ↔ vpcIP`, source-masquerade to gateway),
      the port identity, and the overlay location (this `vpcIP/mac` lives on N);
    - publish DNS records in **both views** (VPC view → vpcIP, system view →

@@ -197,7 +197,11 @@ no pod depends on the kernel's proxy ARP. For each IPv4 packet:
 4. else if **remote** (`remotes[dst]` hit): rewrite the inner dst MAC to the
    shared overlay MAC, set the Geneve tunnel key (`tunnel_id` = source net id,
    remote = node IP), `bpf_redirect` to the Geneve device;
-5. else `TC_ACT_OK` (off-cluster / node / fabric-bridge — the kernel handles it,
+5. else, from a VPC pod (`srcnet != 0`): **drop**. The address is in the VPC's
+   range (or a peer's) and no endpoint has it. A VPC's range may cover the
+   cluster's pod, Service or node addresses, and the steps below would resolve
+   it there;
+6. else `TC_ACT_OK` (off-cluster / node / fabric-bridge — the kernel handles it,
    including the conntrack bridge DNAT for VPC fabric IPs).
 
 **`cozyplane_to_pod`** — the ingress hook. Attached at the **egress of every
@@ -416,10 +420,21 @@ Like the route, the entry lives and dies with the veth.
 
 ### VPC DNS steering (split-horizon resolver)
 
+The resolver has an address of its own in every VPC, `169.254.169.253` and
+`fd43:5a50:4c4e::53` ([vpc-dns.md](vpc-dns.md)). `from_pod` matches it right after
+the source check, before the destination's VPC is looked up
+(`vpc_resolver_steer`): a TCP or UDP query to port 53 is rewritten to
+`fabricIP → nodeIP:15354` (`CFG_VPC_RESOLVER_PORT`), and any other packet to the
+address is dropped. `dns_return` recognizes port 15354 and restores the address,
+so this path keeps no state.
+
+The rest of this section is the older path, interception of the cluster DNS
+address, which pods use by default.
+
 A VPC pod's `resolv.conf` points at the cluster DNS ClusterIP, which the
 isolation rule makes unreachable — so `from_pod` **steers** those queries to a
 node-local split-horizon resolver instead ([services-in-vpc.md](services-in-vpc.md)).
-Both halves are **stateless** (no ct entry, no port allocation):
+Neither half allocates a port; the only state is `dns_ct`, below:
 
 - **`dns_steer` (from_pod):** for a non-gateway VPC pod whose destination
   resolved off-VPC (`dstnet == 0` — so a tenant whose own CIDR covers the
@@ -576,13 +591,14 @@ external address (`docs/north-south.md`). The pieces:
   Before the SNAT, `from_pod` checks the destination against an `internal` LPM map
   (pod/service/node CIDRs, programmed by the agent). Only *non*-internal (internet)
   destinations egress from the public IP; a cluster-internal destination falls
-  through to the normal path — the VPC gateway, which proxies cluster DNS on `:53`
-  and denies the rest, exactly as for a non-floating pod. So a floating pod keeps
+  through to the normal path — the VPC gateway, which denies it, exactly as for a
+  non-floating pod. So a floating pod keeps
   the **same internal reachability** as any tenant pod (its own VPC and peers via
-  overlay delivery, cluster DNS via the gateway, other system services denied) and
+  overlay delivery, cluster DNS via the steering above, other system services
+  denied) and
   simply *also* egresses the internet from its public IP. A floating pod needs no
-  gateway to work; if the VPC has none, its internal/DNS traffic is dropped like
-  any gateway-less VPC's and it uses external DNS.
+  gateway to work, for DNS either; without one, its traffic to cluster-internal
+  destinations is dropped like any gateway-less VPC's.
 
 **Inbound walk (external client → floatingIP → tenant pod B in VPC-X), address
 attracted onto B's own node:** `client → floatingIP` arrives → `from_uplink`

@@ -24,8 +24,9 @@ where it's headed.
   VPC pod via its fabric IP (north-south). A VPC pod itself cannot initiate to
   anything outside its VPC — the default network, the node, other VPCs, the
   internet are all dropped — unless the owner opens a path: a `VPCPeering` to
-  another VPC, or a `VPCGateway` for internet + DNS via a per-VPC
-  gateway.
+  another VPC, a `VPCEndpoint` to one platform Service, or a `Route` to the
+  internet through a `NATGateway` or the pod's `FloatingIP`. DNS works without
+  any of them.
 - **Tenancy.** The VPC owner controls who may use it: a `VPCBinding` is created
   by someone holding both `create vpcbindings` in the consumer namespace and the
   `export` verb on the VPC. Deleting the binding **revokes** access and severs
@@ -89,8 +90,10 @@ Or as Helm charts — note these are **two** charts, and you need both:
 ```bash
 helm install cozyplane ./chart/cozyplane \
   --namespace cozy-cozyplane --create-namespace
-# override e.g. the CNI conf precedence and MTU:
-#   --set cniConfName=00-cozyplane.conflist --set mtu=1450
+# override e.g. the CNI conf precedence and the pod MTU:
+#   --set cniConfName=00-cozyplane.conflist --set mtu=8950
+# mtu is the one pod MTU of the cluster, for every pod in every VPC: the
+# smallest MTU between any two nodes minus 50. Pods keep the MTU they started with.
 
 helm install cozyplane-apiserver ./chart/cozyplane-apiserver \
   --namespace cozy-cozyplane          # serves sdn.cozystack.io; needs cert-manager
@@ -127,8 +130,11 @@ metadata:
   namespace: team-a
 spec:
   cidrs: ["10.10.0.0/24"]   # IPv4; may overlap other VPCs (see Limitations)
-  mtu: 1450
 ```
+
+A few ranges are reserved, such as link-local and multicast, and a VPC that
+overlaps one is refused. The error names the range; the full list is in
+[design.md](design.md) §3, "VPC address ranges".
 
 ```bash
 kubectl apply -f vpc.yaml
@@ -409,7 +415,7 @@ wire. Run an LB implementation.
 
 ```bash
 kubectl exec app-1 -- ping -c2 1.1.1.1          # works
-kubectl exec app-1 -- nslookup example.com       # resolves (via the gateway)
+kubectl exec app-1 -- nslookup example.com       # resolves (node-local resolver, not the gateway)
 kubectl exec app-1 -- wget -qO- http://<any-cluster-pod-ip>   # still blocked
 ```
 

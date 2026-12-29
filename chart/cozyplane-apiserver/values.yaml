@@ -1,7 +1,7 @@
 # Container image (shared with the cozyplane chart — the apiserver binary lives
 # in the same image). Digest-pinned (no floating tag); keep it equal to
 # chart/cozyplane/values.yaml's pin. See docs/packaging.md.
-image: ghcr.io/lllamnyp/cozyplane@sha256:7ac910e670a2d093d1a6428ed0b37fb626d891b55d568a0d3271ec81de6190e5
+image: ghcr.io/lllamnyp/cozyplane@sha256:05e038ad9b1198c53cc6eb06205870c84cf79198cec14f79dfdd2299921cf5b8
 imagePullPolicy: IfNotPresent
 imagePullSecrets: []
 

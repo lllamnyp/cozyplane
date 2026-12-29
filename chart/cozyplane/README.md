@@ -48,7 +48,8 @@ most likely to set:
 
 - `image` — the cozyplane container image (digest-pinned by the release
   pipeline).
-- `mtu` — pod MTU (underlay MTU minus ~50 bytes of Geneve overhead).
+- `mtu` — pod MTU of the whole cluster, every VPC included: the smallest MTU
+  between any two nodes minus 50 bytes of Geneve overhead.
 - `cniConfName` — the CNI conflist filename; use a low prefix such as
   `00-cozyplane.conflist` to sort ahead of a co-installed CNI (e.g. Cilium).
 - `genevePort` — override only to avoid a clash with another overlay on 6081.

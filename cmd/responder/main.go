@@ -229,17 +229,19 @@ func run() error {
 		if ip == "" {
 			continue
 		}
-		addr := net.JoinHostPort(ip, fmt.Sprint(datapath.ResolverPort))
-		for _, proto := range []string{"udp", "tcp"} {
-			srv := &dns.Server{Addr: addr, Net: proto, Handler: res, ReusePort: true}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				log.Printf("listening on %s/%s", addr, proto)
-				if err := srv.ListenAndServe(); err != nil {
-					errc <- fmt.Errorf("listen %s/%s: %w", addr, proto, err)
-				}
-			}()
+		for _, port := range []int{datapath.ResolverPort, datapath.VPCResolverPort} {
+			addr := net.JoinHostPort(ip, fmt.Sprint(port))
+			for _, proto := range []string{"udp", "tcp"} {
+				srv := &dns.Server{Addr: addr, Net: proto, Handler: res, ReusePort: true}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					log.Printf("listening on %s/%s", addr, proto)
+					if err := srv.ListenAndServe(); err != nil {
+						errc <- fmt.Errorf("listen %s/%s: %w", addr, proto, err)
+					}
+				}()
+			}
 		}
 	}
 	return <-errc
@@ -375,14 +377,16 @@ func (s *informerState) PortByFabricIP(ip string) *sdnv1alpha1.Port {
 		return nil
 	}
 	objs, err := s.ports.ByIndex(podUIDIndex, fip.Spec.PodUID)
-	if err != nil || len(objs) == 0 {
+	if err != nil {
 		return nil
 	}
-	p, ok := objs[0].(*sdnv1alpha1.Port)
-	if !ok {
-		return nil
+	// A pod has a Port per interface, possibly in different VPCs; only the primary one's DNS is steered.
+	for _, obj := range objs {
+		if p, ok := obj.(*sdnv1alpha1.Port); ok && p.Labels[sdnv1alpha1.LabelPodInterface] == "" {
+			return p
+		}
 	}
-	return p
+	return nil
 }
 
 func (s *informerState) Service(ns, name string) *corev1.Service {

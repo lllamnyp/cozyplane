@@ -155,6 +155,10 @@ metadata:
 
 ### DNS — split-horizon resolver
 
+*This section describes what is built. The resolver also answers at an address
+of its own, `169.254.169.253`. [vpc-dns.md](vpc-dns.md) is the design for making
+that the default and for deleting the interception of the cluster DNS address.*
+
 A per-node responder, **the same process as the metadata responder** in
 [vm-provisioning.md](vm-provisioning.md) (decided in review): one node-local,
 less-privileged-than-the-agent service with two listeners (DNS + metadata

@@ -123,7 +123,7 @@ func TestGeneration(t *testing.T) {
 			func(o runtime.Object) { o.(*sdn.ServiceVIP).Spec.SessionAffinity = "ClientIP" },
 			func(o runtime.Object) { o.(*sdn.ServiceVIP).Status.Conditions = cond }},
 		{"VPC", v, vpc.NewStatusStrategy(v), &sdn.VPC{},
-			func(o runtime.Object) { o.(*sdn.VPC).Spec.MTU = 1400 },
+			func(o runtime.Object) { o.(*sdn.VPC).Spec.CIDRs = []string{"10.99.0.0/16"} },
 			func(o runtime.Object) { o.(*sdn.VPC).Status.Conditions = cond }},
 		{"VPCBinding", vpcbinding.NewStrategy(scheme, nil), nil, &sdn.VPCBinding{},
 			func(o runtime.Object) { o.(*sdn.VPCBinding).Spec.VPCRef.Name = "vpc-b" },

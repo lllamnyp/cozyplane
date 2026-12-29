@@ -3634,13 +3634,6 @@ func schema_cozyplane_api_sdn_v1alpha1_VPCSpec(ref common.ReferenceCallback) com
 							},
 						},
 					},
-					"mtu": {
-						SchemaProps: spec.SchemaProps{
-							Description: "MTU is the MTU advertised to ports in this VPC. Zero selects the controller default.",
-							Type:        []string{"integer"},
-							Format:      "int32",
-						},
-					},
 				},
 			},
 		},

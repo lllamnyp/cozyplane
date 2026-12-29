@@ -538,6 +538,33 @@ check "a1(vpc-a) -> peersvc (attached to peered vpc-c) resolves and delivers" "c
 check_fail "bw1(vpc-b, unpeered) cannot resolve vpc-c's peersvc" \
   bash -c "$K -n team-b exec bw1 -- nslookup peersvc.team-a.svc.cluster.local >/dev/null 2>&1"
 
+phase "VPC DNS: the resolver's own address (vpc-dns.md)"
+R4=169.254.169.253; R6=fd43:5a50:4c4e::53
+check "a1 resolves dns1.$WEB at $R4" "ok" \
+  bash -c "$K -n team-a exec a1 -- nslookup dns1.$WEB $R4 2>/dev/null | grep -q '$(vpcip dns1)' && echo ok"
+check_ok "a1 resolves example.com at $R4" $K -n team-a exec a1 -- nslookup example.com $R4
+check_fail "bw1(vpc-b) cannot resolve vpc-a's $WEB at $R4" \
+  bash -c "$K -n team-b exec bw1 -- nslookup $WEB $R4 >/dev/null 2>&1"
+check_ok "v6a1 resolves example.com at $R6" $K -n team-a exec v6a1 -- nslookup example.com $R6
+check_fail "nothing but DNS answers at $R4" $K -n team-a exec a1 -- nc -z -w2 $R4 80
+# This VPC's range covers the cluster DNS address and every pod address.
+vpc team-a vpc-wide 10.0.0.0/8; binding team-a vpc-wide
+idpod team-a wide "$W" vpc-wide
+$K -n team-a label pod wide app=widesvc >/dev/null
+$K apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: widesvc, namespace: team-a, annotations: {sdn.cozystack.io/vpc: vpc-wide}}
+spec: {clusterIP: None, selector: {app: widesvc}, ports: [{name: http, port: 80}]}
+EOF
+$K -n team-a wait --for=condition=Ready pod/wide --timeout=120s >/dev/null
+sleep 3
+WIDE=widesvc.team-a.svc.cluster.local
+check "a VPC covering the cluster DNS address resolves its own Service at $R4" "ok" \
+  bash -c "$K -n team-a exec wide -- nslookup $WIDE $R4 2>/dev/null | grep -q '$(vpcip wide)' && echo ok"
+check_fail "the same VPC gets no answer at the cluster DNS address" \
+  bash -c "$K -n team-a exec wide -- nslookup $WIDE >/dev/null 2>&1"
+
 phase "ServiceVIP: ClusterIP-equivalent inside a VPC (services-in-vpc.md, increment 2)"
 # An attached non-headless Service gets a VIP from the VPC's OWN space (never
 # the cluster ClusterIP): the controller materializes a ServiceVIP (allocated
@@ -1630,17 +1657,19 @@ kind: SecurityGroup
 metadata: {name: lbvpc-fwd, namespace: team-a}
 spec:
   vpcRef: {name: vpc-a}
-  podSelector: {matchLabels: {app: lbvpc}}
   ingress: [{from: {cidr: $1}, ports: [{protocol: TCP, port: 8080}]}]
 EOF
   sleep 5
 }
+sgattach lbvpc lbvpc-fwd
 lbvpc_sg "$W2IP/32"
 check_fail "forwarded into a VPC: a from.cidr rule naming the receiving node does not admit the client" \
   docker exec lbcli curl -s -m3 "http://$LBIP4/"
 lbvpc_sg "$LBCLIP/32"
 check "forwarded into a VPC: a from.cidr rule naming the client admits it" "saw$LBCLIP" \
   docker exec lbcli curl -s -m3 "http://$LBIP4/"
+# Detached first: a group that does not exist closes the pod to everyone.
+$K -n team-a annotate pod lbvpc sdn.cozystack.io/security-groups- >/dev/null
 $K -n team-a delete securitygroup lbvpc-fwd >/dev/null
 $K -n team-a patch vpcgateway vpc-a --type=merge -p '{"spec":{"ingress":{"loadBalancer":false}}}' >/dev/null
 sleep 5

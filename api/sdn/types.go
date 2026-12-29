@@ -46,10 +46,6 @@ type VPCSpec struct {
 	// CIDRs are the address ranges (IPv4 and/or IPv6) of the VPC. These may
 	// overlap with other VPCs; isolation is by overlay, not address space.
 	CIDRs []string
-
-	// MTU is the MTU advertised to ports in this VPC. Zero selects the
-	// controller default.
-	MTU int32
 }
 
 // VPCGatewayPhase is the lifecycle phase of a VPCGateway.

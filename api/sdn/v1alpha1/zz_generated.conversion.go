@@ -2904,7 +2904,6 @@ func Convert_sdn_VPCRef_To_v1alpha1_VPCRef(in *sdn.VPCRef, out *VPCRef, s conver
 
 func autoConvert_v1alpha1_VPCSpec_To_sdn_VPCSpec(in *VPCSpec, out *sdn.VPCSpec, s conversion.Scope) error {
 	out.CIDRs = *(*[]string)(unsafe.Pointer(&in.CIDRs))
-	out.MTU = in.MTU
 	return nil
 }
 
@@ -2915,7 +2914,6 @@ func Convert_v1alpha1_VPCSpec_To_sdn_VPCSpec(in *VPCSpec, out *sdn.VPCSpec, s co
 
 func autoConvert_sdn_VPCSpec_To_v1alpha1_VPCSpec(in *sdn.VPCSpec, out *VPCSpec, s conversion.Scope) error {
 	out.CIDRs = *(*[]string)(unsafe.Pointer(&in.CIDRs))
-	out.MTU = in.MTU
 	return nil
 }
 
