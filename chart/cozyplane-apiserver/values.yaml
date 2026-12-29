@@ -13,6 +13,18 @@ resources:
   limits:
     memory: 256Mi
 
+nodeSelector: {}
+affinity: {}
+tolerations: []
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app: cozyplane-apiserver
+    matchLabelKeys: [pod-template-hash]
+
 etcd:
   # Operator-managed etcd (the aenix-io etcd-operator; Cozystack ships it):
   # replicated, PVC-backed, TLS end to end. The production path, and the default
@@ -36,6 +48,16 @@ etcd:
     # a member's data survives losing the node it was scheduled on. Cozystack's
     # storage layers (linstor, blockstor) both provide a "replicated" class.
     storageClass: "replicated"
+    affinity: {}
+    tolerations: []
+    # One member per node while some node has none.
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/instance: cozyplane-etcd
   # Built-in single-pod etcd (dev/evaluation only).
   image: registry.k8s.io/etcd:3.5.16-0
   # Storage for the built-in single-pod etcd. Default is a PVC: an emptyDir

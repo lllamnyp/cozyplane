@@ -83,9 +83,20 @@ member certificates from the chart's cert-manager issuers.
 | `etcd.operator.storageClass` | `replicated` | StorageClass of the member PVCs; `""` is the cluster default |
 | `etcd.operator.size` | `4Gi` | PVC size per member, or the tmpfs cap |
 | `etcd.operator.version` | `3.6.11` | etcd version the operator runs |
+| `etcd.operator.topologySpreadConstraints` | hard spread over nodes | member spread |
+| `etcd.operator.affinity`, `etcd.operator.tolerations` | empty | member scheduling |
 
 The storage medium and StorageClass cannot change after the `EtcdCluster` is
 created. Set them before the first install.
+
+Placement changes apply only to new members; to move one, see
+[Broken member](https://github.com/cozystack/etcd-operator/blob/v0.6.0/docs/operations.md#broken-member)
+and first check that an eligible node has no member. With node-local volumes,
+members that started out sharing a node can stay Pending after a drain once the
+cluster has grown.
+
+The apiserver takes `nodeSelector`, `affinity`, `tolerations` and
+`topologySpreadConstraints` (default: a soft spread over nodes).
 
 ### Built-in single-pod etcd
 
