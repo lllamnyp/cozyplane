@@ -848,6 +848,8 @@ struct {
                              // are default-deny (node->node and node->local-pod
                              // stay exempt; docs/host-firewall.md).
 #define CFG_NET0_DIRECT   12 // 1: from_overlay redirects net-0 traffic to local pods
+#define CFG_VPC_RESOLVER_PORT 13 // host order; the node port serving the VPC
+                             // resolver address, 0 when nothing does
 
 // bpf-masquerade port range for cluster-egress SNAT (#10): disjoint from the
 // host ephemeral range (32768+) so a reverse lookup can never capture the
@@ -4879,6 +4881,73 @@ static __always_inline int addr128_zero(const struct addr128 *a)
 	return (a0 | a1) == 0;
 }
 
+// The resolver's address in every VPC (docs/vpc-dns.md): 169.254.169.253 and
+// fd43:5a50:4c4e::53. No VPC range may contain either (docs/design.md §3).
+#define VPC_RESOLVER4 { { 0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 169, 254, 169, 253 } }
+#define VPC_RESOLVER6 { { 0xfd, 0x43, 0x5a, 0x50, 0x4c, 0x4e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53 } }
+
+static __always_inline void vpc_resolver(struct addr128 *a, __u8 is_v6)
+{
+	struct addr128 v4 = VPC_RESOLVER4, v6 = VPC_RESOLVER6;
+	*a = is_v6 ? v6 : v4;
+}
+
+// dns_ports reads the ports of a TCP or UDP packet whose header the fixed NAT
+// offsets fit; 0 on success.
+static __always_inline int dns_ports(struct __sk_buff *skb, struct pkt *p, __u16 *sport, __u16 *dport)
+{
+	if (p->proto != IPPROTO_UDP && p->proto != IPPROTO_TCP)
+		return -1;
+	if (p->is_v6)
+		return l4_ports6(skb, sport, dport);
+	struct iphdr *ip;
+	if (parse_ipv4(skb, &ip) < 0 || ip->ihl != 5)
+		return -1;
+	return l4_ports(skb, sport, dport);
+}
+
+// dns_to_node rewrites a query to fabric IP -> node:rport and hands it to the
+// host stack, or returns DNS_MISS if the node has no address of the family.
+static __always_inline int dns_to_node(struct __sk_buff *skb, struct pkt *p, struct addr128 *fabp, __u16 rport)
+{
+	if (p->is_v6) {
+		__u32 zero = 0;
+		struct addr128 *n6 = bpf_map_lookup_elem(&node_ip6, &zero);
+		if (!n6 || addr128_zero(n6))
+			return DNS_MISS;
+		struct addr128 fab = *fabp, node = *n6;
+		nat_addr6(skb, p->proto, IP6_SADDR_OFF, &p->src, &fab);
+		nat_addr6(skb, p->proto, IP6_DADDR_OFF, &p->dst, &node);
+		nat_port6(skb, p->proto, L4_DPORT_OFF6, bpf_htons(53), bpf_htons(rport));
+		return TC_ACT_OK; // up the host stack to the resolver socket
+	}
+
+	__u32 node4 = cfg(CFG_NODE_IP);
+	if (!node4)
+		return DNS_MISS;
+	__u32 fab4 = v4_of_128(fabp);
+	nat_addr(skb, p->proto, IP_SADDR_OFF, v4_of_128(&p->src), fab4);
+	nat_addr(skb, p->proto, IP_DADDR_OFF, v4_of_128(&p->dst), node4);
+	nat_port(skb, p->proto, L4_DPORT_OFF, bpf_htons(53), bpf_htons(rport));
+	return TC_ACT_OK;
+}
+
+// vpc_resolver_steer: a VPC pod's packet to the resolver address. A query goes
+// to the node's resolver; anything else is dropped, for the address is not
+// routable and a default route would send it out of the VPC.
+static __always_inline int vpc_resolver_steer(struct __sk_buff *skb, struct pkt *p, __u32 srcnet)
+{
+	__u16 rport = (__u16)cfg(CFG_VPC_RESOLVER_PORT);
+	__u16 sport, dport;
+	if (!rport || dns_ports(skb, p, &sport, &dport) < 0 || dport != bpf_htons(53))
+		return TC_ACT_SHOT;
+	struct local_key fk = { .net = srcnet, .ip = p->src };
+	struct addr128 *fabp = bpf_map_lookup_elem(&fabric_of, &fk);
+	if (!fabp)
+		return TC_ACT_SHOT; // a secondary interface, or no same-family fabric IP
+	return dns_to_node(skb, p, fabp, rport) == DNS_MISS ? TC_ACT_SHOT : TC_ACT_OK;
+}
+
 // dns_steer: from_pod's forward half. Called only for a non-gateway VPC pod
 // whose destination resolved off-VPC (dstnet == 0) — so a tenant whose own
 // CIDR covers the cluster service range keeps its :53 traffic to itself, and
@@ -4888,18 +4957,8 @@ static __always_inline int dns_steer(struct __sk_buff *skb, struct pkt *p, __u32
 	__u16 rport = (__u16)cfg(CFG_RESOLVER_PORT);
 	if (!rport)
 		return DNS_MISS;
-	if (p->proto != IPPROTO_UDP && p->proto != IPPROTO_TCP)
-		return DNS_MISS;
-	if (!p->is_v6) {
-		// The fixed offsets below assume an options-free v4 header,
-		// like the rest of the bridge NAT.
-		struct iphdr *ip;
-		if (parse_ipv4(skb, &ip) < 0 || ip->ihl != 5)
-			return DNS_MISS;
-	}
 	__u16 sport, dport;
-	if (p->is_v6 ? l4_ports6(skb, &sport, &dport) < 0
-		     : l4_ports(skb, &sport, &dport) < 0)
+	if (dns_ports(skb, p, &sport, &dport) < 0)
 		return DNS_MISS;
 	if (dport != bpf_htons(53))
 		return DNS_MISS;
@@ -4928,52 +4987,23 @@ static __always_inline int dns_steer(struct __sk_buff *skb, struct pkt *p, __u32
 	struct dns_ct_key ck = { .proto = p->proto, .sport = sport, .fabric = *fabp };
 	bpf_map_update_elem(&dns_ct, &ck, &p->dst, BPF_ANY);
 
-	if (p->is_v6) {
-		__u32 zero = 0;
-		struct addr128 *n6 = bpf_map_lookup_elem(&node_ip6, &zero);
-		if (!n6 || addr128_zero(n6))
-			return DNS_MISS;
-		struct addr128 fab = *fabp, node = *n6;
-		nat_addr6(skb, p->proto, IP6_SADDR_OFF, &p->src, &fab);
-		nat_addr6(skb, p->proto, IP6_DADDR_OFF, &p->dst, &node);
-		nat_port6(skb, p->proto, L4_DPORT_OFF6, bpf_htons(53), bpf_htons(rport));
-		return TC_ACT_OK; // up the host stack to the resolver socket
-	}
-
-	__u32 node4 = cfg(CFG_NODE_IP);
-	if (!node4)
-		return DNS_MISS;
-	__u32 fab4 = v4_of_128(fabp);
-	nat_addr(skb, p->proto, IP_SADDR_OFF, v4_of_128(&p->src), fab4);
-	nat_addr(skb, p->proto, IP_DADDR_OFF, v4_of_128(&p->dst), node4);
-	nat_port(skb, p->proto, L4_DPORT_OFF, bpf_htons(53), bpf_htons(rport));
-	return TC_ACT_OK;
+	return dns_to_node(skb, p, fabp, rport);
 }
 
 // dns_return: to_pod's reverse half. The resolver's reply —
 // node:resolver_port -> fabric:sport, routed here by the fabric /32 — is
-// rewritten back to clusterDNS:53 -> VPC IP before delivery, so the pod's stub
-// resolver sees the answer come from the address it queried. Sanctioned path:
-// on a hit the packet is delivered without the ingress isolation check, like
-// the bridge. Kubelet probes to the same fabric IP never match: their source
-// port is ephemeral, not the reserved resolver port.
+// rewritten back to queried address:53 -> VPC IP before delivery. The source
+// port tells which address that was: the VPC resolver's or the cluster DNS's.
+// Sanctioned path: on a hit the packet is delivered without the ingress
+// isolation check, like the bridge. Kubelet probes to the same fabric IP never
+// match: their source port is ephemeral, not a reserved resolver port.
 static __always_inline int dns_return(struct __sk_buff *skb, struct pkt *p)
 {
-	__u16 rport = (__u16)cfg(CFG_RESOLVER_PORT);
-	if (!rport)
-		return DNS_MISS;
-	if (p->proto != IPPROTO_UDP && p->proto != IPPROTO_TCP)
-		return DNS_MISS;
-	if (!p->is_v6) {
-		struct iphdr *ip;
-		if (parse_ipv4(skb, &ip) < 0 || ip->ihl != 5)
-			return DNS_MISS;
-	}
 	__u16 sport, dport;
-	if (p->is_v6 ? l4_ports6(skb, &sport, &dport) < 0
-		     : l4_ports(skb, &sport, &dport) < 0)
+	if (dns_ports(skb, p, &sport, &dport) < 0 || !sport)
 		return DNS_MISS;
-	if (sport != bpf_htons(rport))
+	int fixed = sport == bpf_htons((__u16)cfg(CFG_VPC_RESOLVER_PORT));
+	if (!fixed && sport != bpf_htons((__u16)cfg(CFG_RESOLVER_PORT)))
 		return DNS_MISS;
 
 	// Source must be this node (the resolver binds the node address).
@@ -4991,34 +5021,38 @@ static __always_inline int dns_return(struct __sk_buff *skb, struct pkt *p)
 	if (!be)
 		return DNS_MISS;
 
-	// Restore the query's original wire destination as the reply source (the
+	// A cluster DNS query's original wire destination becomes the source (the
 	// ClusterIP, or the backend a socket-LB KPR had translated it to). On an
 	// LRU eviction fall back to the cluster DNS address — correct for every
 	// non-socket-LB deployment.
 	struct addr128 orig;
-	struct dns_ct_key ck = { .proto = p->proto, .sport = dport, .fabric = p->dst };
-	struct addr128 *op = bpf_map_lookup_elem(&dns_ct, &ck);
-	if (op) {
-		orig = *op;
+	if (fixed) {
+		vpc_resolver(&orig, p->is_v6);
 	} else {
-		__u32 fam = p->is_v6 ? 1 : 0;
-		struct addr128 *dns = bpf_map_lookup_elem(&dns_ips, &fam);
-		if (!dns || addr128_zero(dns))
-			return DNS_MISS;
-		orig = *dns;
+		struct dns_ct_key ck = { .proto = p->proto, .sport = dport, .fabric = p->dst };
+		struct addr128 *op = bpf_map_lookup_elem(&dns_ct, &ck);
+		if (op) {
+			orig = *op;
+		} else {
+			__u32 fam = p->is_v6 ? 1 : 0;
+			struct addr128 *dns = bpf_map_lookup_elem(&dns_ips, &fam);
+			if (!dns || addr128_zero(dns))
+				return DNS_MISS;
+			orig = *dns;
+		}
 	}
 
 	if (p->is_v6) {
 		struct addr128 vpc = be->vpc_ip;
 		nat_addr6(skb, p->proto, IP6_SADDR_OFF, &p->src, &orig);
 		nat_addr6(skb, p->proto, IP6_DADDR_OFF, &p->dst, &vpc);
-		nat_port6(skb, p->proto, L4_SPORT_OFF6, bpf_htons(rport), bpf_htons(53));
+		nat_port6(skb, p->proto, L4_SPORT_OFF6, sport, bpf_htons(53));
 		return TC_ACT_OK;
 	}
 	__u32 vpc4 = v4_of_128(&be->vpc_ip);
 	nat_addr(skb, p->proto, IP_SADDR_OFF, v4_of_128(&p->src), v4_of_128(&orig));
 	nat_addr(skb, p->proto, IP_DADDR_OFF, v4_of_128(&p->dst), vpc4);
-	nat_port(skb, p->proto, L4_SPORT_OFF, bpf_htons(rport), bpf_htons(53));
+	nat_port(skb, p->proto, L4_SPORT_OFF, sport, bpf_htons(53));
 	return TC_ACT_OK;
 }
 
@@ -5752,6 +5786,14 @@ int cozyplane_from_pod(struct __sk_buff *skb)
 				(*d)++;
 			return TC_ACT_SHOT;
 		}
+	}
+
+	// The VPC resolver's address belongs to no VPC, whatever its range covers.
+	if (srcnet && !is_gw) {
+		struct addr128 resolver;
+		vpc_resolver(&resolver, p.is_v6);
+		if (addr128_eq(&p.dst, &resolver))
+			return vpc_resolver_steer(skb, &p, srcnet);
 	}
 
 	// The destination's network, resolved within the source's scope: its own

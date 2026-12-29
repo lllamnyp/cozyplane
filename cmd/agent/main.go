@@ -357,6 +357,9 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	// re-addresses VPC pods' queries to the responder. Zero config disables.
 	var rdnss net.IP // v6 resolver address the RA responder advertises
 	if vpcDNS {
+		if err := mgr.SetVPCResolverPort(datapath.VPCResolverPort); err != nil {
+			return err
+		}
 		dns4, dns6 := parseDNSIPs(clusterDNSIPs)
 		if dns4 == nil && dns6 == nil {
 			dns4, dns6 = discoverClusterDNS(ctx, client)
@@ -376,6 +379,9 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	} else {
 		if err := mgr.SetResolverPort(0); err != nil {
 			log.Warn("clear resolver port", "err", err)
+		}
+		if err := mgr.SetVPCResolverPort(0); err != nil {
+			log.Warn("clear VPC resolver port", "err", err)
 		}
 	}
 

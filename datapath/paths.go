@@ -98,6 +98,8 @@ const (
 	cfgHFEgEnabled = uint32(10)
 	// cfgNet0Direct is 1 when from_overlay redirects default-network traffic to local pods.
 	cfgNet0Direct = uint32(12)
+	// cfgVPCResolverPort is the node port serving the VPC resolver address (host order); 0 when nothing does.
+	cfgVPCResolverPort = uint32(13)
 )
 
 // ResolverPort is the port the split-horizon resolver binds on the node
@@ -106,6 +108,9 @@ const (
 // flow toward a pod's fabric IP can carry it as a source port by accident —
 // dns_return in bpf/overlay.c keys the reply rewrite on it.
 const ResolverPort = 15353
+
+// VPCResolverPort is ResolverPort's counterpart for queries to the VPC resolver address (docs/vpc-dns.md).
+const VPCResolverPort = 15354
 
 // DefaultVNI is the VNI used for the default (flat) pod network in M0.
 const DefaultVNI uint32 = 1

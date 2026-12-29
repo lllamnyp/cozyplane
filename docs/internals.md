@@ -420,6 +420,17 @@ Like the route, the entry lives and dies with the veth.
 
 ### VPC DNS steering (split-horizon resolver)
 
+The resolver has an address of its own in every VPC, `169.254.169.253` and
+`fd43:5a50:4c4e::53` ([vpc-dns.md](vpc-dns.md)). `from_pod` matches it right after
+the source check, before the destination's VPC is looked up
+(`vpc_resolver_steer`): a TCP or UDP query to port 53 is rewritten to
+`fabricIP → nodeIP:15354` (`CFG_VPC_RESOLVER_PORT`), and any other packet to the
+address is dropped. `dns_return` recognizes port 15354 and restores the address,
+so this path keeps no state.
+
+The rest of this section is the older path, interception of the cluster DNS
+address, which pods use by default.
+
 A VPC pod's `resolv.conf` points at the cluster DNS ClusterIP, which the
 isolation rule makes unreachable — so `from_pod` **steers** those queries to a
 node-local split-horizon resolver instead ([services-in-vpc.md](services-in-vpc.md)).
