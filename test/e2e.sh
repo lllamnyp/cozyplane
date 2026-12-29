@@ -1630,17 +1630,19 @@ kind: SecurityGroup
 metadata: {name: lbvpc-fwd, namespace: team-a}
 spec:
   vpcRef: {name: vpc-a}
-  podSelector: {matchLabels: {app: lbvpc}}
   ingress: [{from: {cidr: $1}, ports: [{protocol: TCP, port: 8080}]}]
 EOF
   sleep 5
 }
+sgattach lbvpc lbvpc-fwd
 lbvpc_sg "$W2IP/32"
 check_fail "forwarded into a VPC: a from.cidr rule naming the receiving node does not admit the client" \
   docker exec lbcli curl -s -m3 "http://$LBIP4/"
 lbvpc_sg "$LBCLIP/32"
 check "forwarded into a VPC: a from.cidr rule naming the client admits it" "saw$LBCLIP" \
   docker exec lbcli curl -s -m3 "http://$LBIP4/"
+# Detached first: a group that does not exist closes the pod to everyone.
+$K -n team-a annotate pod lbvpc sdn.cozystack.io/security-groups- >/dev/null
 $K -n team-a delete securitygroup lbvpc-fwd >/dev/null
 $K -n team-a patch vpcgateway vpc-a --type=merge -p '{"spec":{"ingress":{"loadBalancer":false}}}' >/dev/null
 sleep 5
