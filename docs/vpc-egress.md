@@ -372,7 +372,8 @@ north-south traffic:
 - A packet with IPv4 options or an IPv6 extension header, a v6 fragment included,
   is dropped and counted in `cozyplane_sg_drops_total`: the group checks read the
   port at a fixed offset.
-- Live migration of the router interrupts its traffic. The new node programs the
+- Live migration of the router interrupts its traffic, for 0.2–0.3 s when measured
+  on nodes that already hosted Ports of the VPC. The new node programs the
   VPC's routes only once the Port is there, unless it already hosts a Port of the VPC.
   The old node keeps them for 15 s to pass on what other nodes still send to it.
 - The return path is not automatic. The remote site needs its own route to the
