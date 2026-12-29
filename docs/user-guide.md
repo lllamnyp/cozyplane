@@ -95,7 +95,7 @@ helm install cozyplane ./chart/cozyplane \
 # mtu is the one pod MTU of the cluster, for every pod in every VPC: the
 # smallest MTU between any two nodes minus 50. Pods keep the MTU they started with.
 # Keep it at 1280 or more if any pod or VPC uses IPv6: the kernel refuses an
-# IPv6 address on a smaller link, so such a pod fails to start. Nothing checks this.
+# IPv6 address on a smaller link, so such a pod fails to start. The agent warns about it at startup and runs anyway.
 
 helm install cozyplane-apiserver ./chart/cozyplane-apiserver \
   --namespace cozy-cozyplane          # serves sdn.cozystack.io; needs cert-manager
