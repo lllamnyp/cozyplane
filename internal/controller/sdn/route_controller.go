@@ -172,6 +172,8 @@ func (r *RouteTableReconciler) mapSiblings(ctx context.Context, obj client.Objec
 // RouteReconciler sets each Route's state (docs/vpc-egress.md §3.3).
 type RouteReconciler struct {
 	client.Client
+	// InternalCIDRs are the cluster's own networks, as the agents have them.
+	InternalCIDRs []string
 }
 
 // routeVerdict is a Route's state and why.
@@ -183,9 +185,10 @@ type routeVerdict struct {
 
 // ResolveRoute decides a Route's state from the objects it depends on. tables,
 // natgws, claims and routes are the namespace's; vpc is the table's VPC (nil when the
-// table or the VPC is missing).
+// table or the VPC is missing); internal is the cluster's own networks.
 func resolveRoute(rt *sdnv1alpha1.Route, table *sdnv1alpha1.RouteTable, vpc *sdnv1alpha1.VPC,
-	natgws []sdnv1alpha1.NATGateway, claims []sdnv1alpha1.PortClaim, routes []sdnv1alpha1.Route) routeVerdict {
+	natgws []sdnv1alpha1.NATGateway, claims []sdnv1alpha1.PortClaim, routes []sdnv1alpha1.Route,
+	internal []string) routeVerdict {
 	dst, err := netip.ParsePrefix(rt.Spec.Destination)
 	if err != nil {
 		return routeVerdict{sdnv1alpha1.RouteStateUnresolved, "InvalidDestination", err.Error()}
@@ -211,11 +214,9 @@ func resolveRoute(rt *sdnv1alpha1.Route, table *sdnv1alpha1.RouteTable, vpc *sdn
 	// A route inside the VPC's own CIDR would capture traffic within the VPC.
 	// A shorter prefix that contains it (0.0.0.0/0) is fine: the local route is
 	// longer, so in-VPC destinations still match it.
-	for _, c := range vpc.Spec.CIDRs {
-		if p, err := netip.ParsePrefix(c); err == nil && dst.Bits() >= p.Bits() && p.Contains(dst.Addr()) {
-			return routeVerdict{sdnv1alpha1.RouteStateUnresolved, "InsideVPC",
-				fmt.Sprintf("the destination lies inside the VPC's own CIDR %s", c)}
-		}
+	if c := containing(vpc.Spec.CIDRs, dst); c != "" {
+		return routeVerdict{sdnv1alpha1.RouteStateUnresolved, "InsideVPC",
+			fmt.Sprintf("the destination lies inside the VPC's own CIDR %s", c)}
 	}
 	if ng := rt.Spec.Target.NATGateway; ng != nil {
 		var gw *sdnv1alpha1.NATGateway
@@ -243,11 +244,25 @@ func resolveRoute(rt *sdnv1alpha1.Route, table *sdnv1alpha1.RouteTable, vpc *sdn
 		}
 	}
 	if pc := rt.Spec.Target.PortClaim; pc != nil {
+		if containing(internal, dst) != "" {
+			return routeVerdict{sdnv1alpha1.RouteStateUnresolved, "ClusterInternal",
+				"the destination lies inside the cluster's own networks, which are never routed"}
+		}
 		if v, ok := resolvePortClaimTarget(pc.Name, dst, table, claims); !ok {
 			return v
 		}
 	}
 	return routeVerdict{sdnv1alpha1.RouteStateActive, "Resolved", "the route is programmed as declared"}
+}
+
+// containing returns the first of cidrs that holds all of dst, or "".
+func containing(cidrs []string, dst netip.Prefix) string {
+	for _, c := range cidrs {
+		if p, err := netip.ParsePrefix(c); err == nil && dst.Bits() >= p.Bits() && p.Contains(dst.Addr()) {
+			return c
+		}
+	}
+	return ""
 }
 
 // resolvePortClaimTarget checks the PortClaim a route points at. If !ok, v is the
@@ -325,7 +340,7 @@ func (r *RouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		}
 	}
 
-	v := resolveRoute(rt, table, vpc, natgws.Items, claims.Items, routes.Items)
+	v := resolveRoute(rt, table, vpc, natgws.Items, claims.Items, routes.Items, r.InternalCIDRs)
 	status := sdnv1alpha1.RouteStatus{
 		State:      v.state,
 		Conditions: append([]metav1.Condition(nil), rt.Status.Conditions...),

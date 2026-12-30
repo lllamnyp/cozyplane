@@ -22,6 +22,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
@@ -92,7 +93,7 @@ func main() {
 	flag.StringVar(&gatewayNamespace, "gateway-namespace", os.Getenv("POD_NAMESPACE"),
 		"system namespace for gateway Deployments (must match the agents' namespace; defaults to POD_NAMESPACE)")
 	flag.StringVar(&internalCIDRs, "internal-cidrs", "",
-		"comma-separated cluster-internal CIDRs gateways must not forward tenant traffic to (pod, service, node networks)")
+		"comma-separated cluster-internal CIDRs (pod, service, node networks) gateways must not forward tenant traffic to and VPC routes do not lead to; the same list as the agents'")
 	flag.StringVar(&clusterDNS, "cluster-dns", "",
 		"cluster DNS ClusterIP gateways allow on :53")
 	flag.IntVar(&natBlockSize, "nat-block-size", sdncontroller.DefaultNATBlockSize,
@@ -345,7 +346,8 @@ func setupSDNControllers(mgr manager.Manager, cfg sdnControllerConfig) error {
 	}
 
 	if err := (&sdncontroller.RouteReconciler{
-		Client: c,
+		Client:        c,
+		InternalCIDRs: strings.Split(cfg.internalCIDRs, ","),
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to create controller %s: %w", "Route", err)
 	}

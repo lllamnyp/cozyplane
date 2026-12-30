@@ -307,7 +307,7 @@ The controller sets each Route's `state`:
 | state | when | datapath |
 |-------|------|----------|
 | `Active` | the table is this VPC's and the target resolves | programmed |
-| `Unresolved` | the table is missing or another VPC's; the destination lies inside the VPC's own CIDR; the NAT gateway or the PortClaim is missing, in another VPC, or has no address of the destination's family; the PortClaim is a secondary address | programmed as blackhole |
+| `Unresolved` | the table is missing or another VPC's; the destination lies inside the VPC's own CIDR; a `portClaim` route's destination lies inside a cluster range (`ClusterInternal`, §3.4); the NAT gateway or the PortClaim is missing, in another VPC, or has no address of the destination's family; the PortClaim is a secondary address | programmed as blackhole |
 | `Conflict` | an older Route in the same table has the same destination | not programmed |
 
 An `Unresolved` route drops its traffic rather than letting it fall to a shorter
@@ -381,7 +381,17 @@ north-south traffic:
 - The router's table should send the tunnel's outer packets elsewhere, usually
   `0.0.0.0/0 → internet`. It may be the same table: the router's own packet to a
   destination routed to it is dropped (`no_port`), not looped back.
-- A destination inside the cluster's own ranges is not routed (§3.1 step 2).
+- A destination inside the cluster's own ranges is not routed (§3.1 step 2). A
+  `portClaim` route that lies entirely inside one of them is `Unresolved` with the reason
+  `ClusterInternal`. The controller knows them from `--internal-cidrs`, the same list the
+  agents get: the chart's `egress.clusterCIDR`, `egress.serviceCIDR` and
+  `egress.internalCIDRs`. Its traffic and the router's grant are the same either way.
+
+  Cases the status does not show:
+  - a route wider than such a range is `Active` but does not carry the part inside it;
+  - the node network is not in the list by default. A route inside it is `Active` and
+    its traffic reaches the router, but the router may not answer from a node's address;
+  - a `natGateway` or `internet` route inside such a range is `Active` but carries nothing.
 - What the remote site sends to a ServiceVIP is dropped (`no_port`): it must address
   the pods.
 - A NAT64 router can be the target of `64:ff9b::/96` or `::/0` only in a table with no
