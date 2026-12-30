@@ -246,6 +246,20 @@ For a packet from a VPC Port:
 A Port with no table has only the local and peer routes. A route applies in one
 direction; the peer needs its own route back.
 
+**Limitation: IPv4 and IPv6 routes are not fully separate.** IPv4 addresses are stored
+inside `64:ff9b::/96`, so:
+
+- a `natGateway`, `internet` or `blackhole` route to an IPv6 prefix that contains
+  `64:ff9b::/96`, such as `::/0`, also takes the IPv4 traffic that no longer route
+  matches. Add a `0.0.0.0/0` route to treat IPv4 differently;
+- in the same way, an IPv4 route to one of these targets takes IPv6 traffic to the
+  matching `64:ff9b::` addresses;
+- a `portClaim` route takes only its own family. When it is the longest match for a
+  packet of the other family, the packet has no route; a shorter one is not tried;
+- an IPv4 prefix and its `64:ff9b::` form, such as `0.0.0.0/0` and `64:ff9b::/96`, are
+  one entry of a table. The IPv4 route is programmed, and the agent logs an error. The
+  other one still shows `Active`.
+
 ### 3.2 Targets
 
 - **`natGateway`** — SNAT to the NAT gateway's address of the packet's family, for
@@ -370,9 +384,9 @@ north-south traffic:
 - A destination inside the cluster's own ranges is not routed (§3.1 step 2).
 - What the remote site sends to a ServiceVIP is dropped (`no_port`): it must address
   the pods.
-- An IPv6 destination inside `64:ff9b::/96` follows the IPv6 routes, so a NAT64 router
-  can be the target of that prefix. It cannot serve the IPv4 addresses of the VPC, of a
-  peer or in `egress.internalCIDRs`: those ranges are compared without the family.
+- A NAT64 router can be the target of `64:ff9b::/96` or `::/0` only in a table with no
+  IPv4 `Route` that covers the same addresses (§3.1). It cannot serve the IPv4 addresses
+  of the VPC, of a peer or in `egress.internalCIDRs`.
 - A packet with IPv4 options or an IPv6 extension header, a v6 fragment included,
   is dropped and counted in `cozyplane_sg_drops_total`: the group checks read the
   port at a fixed offset.
@@ -621,10 +635,10 @@ nothing for it. A grant counts only while its Port is the one delivered to that 
 (`locals`), so the agent may write it for a router that is still migrating in, and it
 takes effect at the cutover.
 
-IPv4 addresses are stored inside `64:ff9b::/96`, which `::/0` contains and which can be
-an IPv6 destination itself. In `vpc_routes`, `rt_port` and `fwd_src` the top bit of the
-key's first word (table id or ifindex) therefore tells the family, and a packet matches
-entries of its own family only.
+A grant must not cross families: IPv4 addresses are stored inside `64:ff9b::/96`, which
+`::/0` contains. In `rt_port` and `fwd_src` the top bit of the key's first word (table id
+or ifindex) therefore tells the family, and a `portClaim` entry of `vpc_routes` records
+the family of its prefix. `vpc_routes` keys and the other targets do not (§3.1).
 
 The FloatingIP egress rewrite and the VPC SNAT move from `from_pod` into
 `vpc_egress`. Every off-VPC or peered packet of a VPC Port pays one tail call, and

@@ -48,47 +48,58 @@ type Route struct {
 // routeScopeV6 is RT_V6 in bpf/overlay.c.
 const routeScopeV6 = 1 << 31
 
-// routeKey is the key of cidr in vpc_routes, rt_port (scope: the table id) and
-// fwd_src (scope: the ifindex).
-func routeKey(scope uint32, cidr string) (overlayLpmKey, error) {
+// familyKey is the key of cidr in rt_port (scope: the table id) and fwd_src (scope:
+// the ifindex).
+func familyKey(scope uint32, cidr string) (overlayLpmKey, error) {
 	key, err := lpmKey(scope, cidr)
-	if err != nil {
-		return key, err
-	}
-	if p, err := netip.ParsePrefix(cidr); err == nil && p.Addr().Is6() {
+	if err == nil && isV6CIDR(cidr) {
 		key.ScopeNet |= routeScopeV6
 	}
-	return key, nil
+	return key, err
 }
 
-// SyncRoutes makes vpc_routes and rt_port exactly want. It drops the traffic of a
-// destination it cannot program, and still programs the others.
+func isV6CIDR(cidr string) bool {
+	p, err := netip.ParsePrefix(cidr)
+	return err == nil && p.Addr().Is6()
+}
+
+// SyncRoutes makes vpc_routes and rt_port exactly want. An entry it cannot program
+// does not hold up the others. An IPv4 prefix and its 64:ff9b::/96 form have one key,
+// which the IPv4 route gets.
 func (m *Manager) SyncRoutes(want []Route) error {
 	w := map[overlayLpmKey]overlayRtVal{}
+	owner := map[overlayLpmKey]string{}
 	hops := map[overlayLpmKey]overlayAddr128{}
 	var errs []error
 	for _, r := range want {
-		key, err := routeKey(r.Table, r.CIDR)
+		key, err := lpmKey(r.Table, r.CIDR)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("route table %d: %w", r.Table, err))
 			continue
 		}
-		if _, dup := w[key]; dup {
-			errs = append(errs, fmt.Errorf("route table %d: two entries for %s", r.Table, r.CIDR))
-			w[key] = overlayRtVal{Kind: uint8(RouteUnresolved)}
-			delete(hops, key)
-			continue
-		}
-		w[key] = overlayRtVal{Kind: uint8(r.Kind), Natgw: r.NATGateway}
-		if r.Kind == RoutePort {
-			hop, err := addr128Str(r.Port)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("route table %d: %s: %w", r.Table, r.CIDR, err))
-				w[key] = overlayRtVal{Kind: uint8(RouteUnresolved)}
+		v6 := isV6CIDR(r.CIDR)
+		if other, dup := owner[key]; dup {
+			errs = append(errs, fmt.Errorf("route table %d: %s and %s are one entry", r.Table, other, r.CIDR))
+			if v6 || !isV6CIDR(other) {
 				continue
 			}
-			hops[key] = hop
 		}
+		owner[key] = r.CIDR
+		v := overlayRtVal{Kind: uint8(r.Kind), Natgw: r.NATGateway}
+		if r.Kind == RoutePort {
+			hop, err := addr128Str(r.Port)
+			hopKey, keyErr := familyKey(r.Table, r.CIDR)
+			if err = errors.Join(err, keyErr); err != nil {
+				errs = append(errs, fmt.Errorf("route table %d: %s: %w", r.Table, r.CIDR, err))
+				v.Kind = uint8(RouteUnresolved)
+			} else {
+				hops[hopKey] = hop
+				if v6 {
+					v.V6 = 1
+				}
+			}
+		}
+		w[key] = v
 	}
 	errs = append(errs, syncMap(m.objs.RtPort, hops), syncMap(m.objs.VpcRoutes, w))
 	return errors.Join(errs...)
@@ -108,7 +119,7 @@ type ForwardGrant struct {
 func (m *Manager) SyncForwardGrants(want []ForwardGrant) error {
 	w := map[overlayLpmKey]overlayFwdGrant{}
 	for _, g := range want {
-		key, err := routeKey(uint32(g.Ifindex), g.CIDR)
+		key, err := familyKey(uint32(g.Ifindex), g.CIDR)
 		if err != nil {
 			return err
 		}

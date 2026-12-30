@@ -304,7 +304,7 @@ type overlayRouteDropKey struct {
 type overlayRtVal struct {
 	_     structs.HostLayout
 	Kind  uint8
-	Pad   uint8
+	V6    uint8
 	Natgw uint16
 }
 

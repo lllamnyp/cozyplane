@@ -521,12 +521,12 @@ struct {
 
 struct rt_val {
 	__u8 kind;
-	__u8 pad;
+	__u8 v6;     // set on an RT_PORT route to an IPv6 prefix
 	__u16 natgw; // NAT gateway id, for RT_NAT
 };
 
-// RT_V6 marks the scope_net of an IPv6 prefix in vpc_routes, rt_port and fwd_src:
-// IPv4 is stored inside 64:ff9b::/96, so the address does not tell the family.
+// RT_V6 marks the scope_net of an IPv6 prefix in rt_port and fwd_src: IPv4 is stored
+// inside 64:ff9b::/96, so the address does not tell the family.
 #define RT_V6 0x80000000
 
 static __always_inline __u32 rt_scope(__u32 id, int is_v6)
@@ -5714,8 +5714,10 @@ int cozyplane_vpc_egress(struct __sk_buff *skb)
 	__u32 *tbl = bpf_map_lookup_elem(&port_rt, &pk);
 	if (!tbl)
 		return rt_back(skb); // no table: local and peer routes only
-	struct lpm_key rk = { .prefixlen = LPM_FULL, .scope_net = rt_scope(*tbl, p.is_v6), .addr = p.dst };
+	struct lpm_key rk = { .prefixlen = LPM_FULL, .scope_net = *tbl, .addr = p.dst };
 	struct rt_val *r = bpf_map_lookup_elem(&vpc_routes, &rk);
+	if (r && r->kind == RT_PORT && !r->v6 != !p.is_v6)
+		r = NULL; // only a Port's route is of one family (§5.2)
 	if (!r) {
 		// Local and peer CIDRs are in every table; a miss on one of them
 		// is the agent catching up, so let from_pod deliver it.
