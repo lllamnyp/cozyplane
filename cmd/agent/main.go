@@ -66,6 +66,9 @@ import (
 	sdnv1alpha1listers "github.com/lllamnyp/cozyplane/pkg/generated/sdn/listers/sdn/v1alpha1"
 )
 
+// ipv6MinMTU is the smallest link MTU on which the kernel runs IPv6.
+const ipv6MinMTU = 1280
+
 const (
 	cniConfDir         = "/etc/cni/net.d"
 	defaultCNIConfFile = "10-cozyplane.conflist"
@@ -150,6 +153,10 @@ func main() {
 func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort uint16, clusterCIDR, internalCIDRs, masqMode string, vpcDNS bool, clusterDNSIPs, metricsAddr string, metricsSecure bool, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	if mtu < ipv6MinMTU {
+		log.Warn("pod MTU is below the IPv6 minimum: IPv6 and dual-stack pods will not start on this node", "mtu", mtu, "minimum", ipv6MinMTU)
+	}
 
 	if err := datapath.WriteProcSys("net/ipv4/ip_forward", "1"); err != nil {
 		log.Warn("set sysctl", "path", "net/ipv4/ip_forward", "err", err)
