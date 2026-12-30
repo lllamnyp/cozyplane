@@ -2,7 +2,7 @@
 # Digest-pinned (no floating tag). Built and published by .github/workflows/
 # release.yml on every push to main; see docs/packaging.md for how the digest is
 # refreshed and why pinning it does not change it.
-image: ghcr.io/lllamnyp/cozyplane@sha256:05e038ad9b1198c53cc6eb06205870c84cf79198cec14f79dfdd2299921cf5b8
+image: ghcr.io/lllamnyp/cozyplane@sha256:3591af42485b958b0dc6a27222cb107035ff4729eaf6bed4b4122727b369c3e0
 imagePullPolicy: IfNotPresent
 imagePullSecrets: []
 
