@@ -150,7 +150,7 @@ pkg/apiserver/  aggregated apiserver framework
 pkg/registry/   REST storage for the apiserver
 pkg/generated/  generated clientset/informers/listers/openapi
 config/crd/     generated CRDs (the prototype serving path, alongside the aggregated server)
-deploy/         DaemonSet, controller Deployment, RBAC
+deploy/         agent and cozyplane-dns DaemonSets, controller, apiserver, RBAC
 chart/          four Helm charts: cozyplane, -kpr, -apiserver, -cilium-crds (docs/packaging.md)
 packages/packagesources/  Cozystack PackageSource manifests that serve chart/ straight from git
 test/           kind cluster config + e2e suite

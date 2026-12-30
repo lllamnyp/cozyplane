@@ -566,14 +566,27 @@ check_fail "the same VPC gets no answer at the cluster DNS address" \
   bash -c "$K -n team-a exec wide -- nslookup $WIDE >/dev/null 2>&1"
 
 phase "VPC DNS: the resolver and the agent roll without an outage (vpc-dns.md §5)"
-$K -n team-a exec a1 -- sh -c 'rm -f /tmp/stop; n=0; bad=0; while [ ! -e /tmp/stop ]; do n=$((n+1)); nslookup '"dns1.$WEB $R4"' >/dev/null 2>&1 || bad=$((bad+1)); sleep 0.05; done; echo "$n $bad"' >/tmp/dns-roll.txt &
+# dig sends each query once. busybox nslookup retries for 5 s, which hides an outage.
+$K apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: digger, namespace: team-a, annotations: {sdn.cozystack.io/vpc: vpc-a}}
+spec:
+  nodeName: $W
+  terminationGracePeriodSeconds: 1
+  containers: [{name: c, image: nicolaka/netshoot, command: [sleep, infinity]}]
+EOF
+$K -n team-a wait --for=condition=Ready pod/digger --timeout=180s >/dev/null
+$K -n team-a exec digger -- sh -c 'n=0; lost=0; while [ ! -e /tmp/stop ]; do n=$((n+1)); dig +short +tries=1 +time=1 '"@$R4 dns1.$WEB"' | grep -q "^[0-9]" || lost=$((lost+1)); sleep 0.05; done; echo "$n $lost"' >/tmp/dns-roll.txt &
 ROLL=$!
 $K -n kube-system rollout restart ds/cozyplane-dns ds/cozyplane-agent >/dev/null
 check_ok "cozyplane-dns rolled" $K -n kube-system rollout status ds/cozyplane-dns --timeout=180s
 $K -n kube-system rollout status ds/cozyplane-agent --timeout=180s >/dev/null 2>&1
-$K -n team-a exec a1 -- touch /tmp/stop; wait "$ROLL"
-echo "  queries, failures: $(cat /tmp/dns-roll.txt)"
-check "a1 lost no lookup meanwhile" "ok" bash -c 'read -r n bad </tmp/dns-roll.txt; [ "$n" -gt 50 ] && [ "$bad" = 0 ] && echo ok'
+$K -n team-a exec digger -- touch /tmp/stop; wait "$ROLL"
+echo "  queries, lost: $(cat /tmp/dns-roll.txt)"
+# One may be lost: a packet still queued on the old pod's socket when it closes.
+check "VPC DNS kept answering meanwhile" "ok" bash -c 'read -r n lost </tmp/dns-roll.txt; [ "$n" -gt 50 ] && [ "$lost" -le 1 ] && echo ok'
+$K -n team-a delete pod digger --wait=false >/dev/null
 
 phase "ServiceVIP: ClusterIP-equivalent inside a VPC (services-in-vpc.md, increment 2)"
 # An attached non-headless Service gets a VIP from the VPC's OWN space (never

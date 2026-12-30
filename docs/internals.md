@@ -54,6 +54,9 @@ shared address would be ambiguous).
   map, `Port` → remote VPC pod /32s, `VPCPeering` → the peers map. It depends
   only on the **core** API for the default network, so it can bootstrap before
   the VPC API exists.
+- **`cozyplane-dns`** (`dns/`, DaemonSet, `hostNetwork`, no capabilities). The DNS
+  resolver for VPC pods: CoreDNS with a plugin that answers from the querying
+  VPC's point of view ([vpc-dns.md](vpc-dns.md) §5).
 - **`cozyplane` CNI plugin** (`cmd/cni`, invoked by kubelet per pod). Sets up the
   pod's veth, allocates the IP, programs the per-veth network id, and attaches
   the classifier. Two paths: default (host-local IPAM) and VPC (claim a `Port`).
@@ -1152,6 +1155,7 @@ datapath/                  Go wrapper around the eBPF datapath
 
 cmd/cni/main.go            CNI plugin (ADD/DEL/CHECK), default/VPC/gateway paths
 cmd/agent/main.go          node agent: datapath bring-up + sdn API watches
+dns/                       cozyplane-dns: CoreDNS with our plugin, a Go module of its own
 cmd/gateway/main.go        per-VPC egress gateway (forward + filter + SNAT)
 cmd/sdn-controller/main.go controller-runtime manager
 cmd/apiserver/main.go      aggregated API server entrypoint (scaffolded)
@@ -1159,6 +1163,8 @@ cmd/apiserver/main.go      aggregated API server entrypoint (scaffolded)
 internal/controller/sdn/   VPCReconciler (VNI assignment), VPCBindingReconciler
                            (revocation reap), VPCPeeringReconciler (status),
                            GatewayReconciler (egress gateway Deployments)
+internal/responder/        what a VPC may resolve, and which VPC is asking (used by dns/)
+internal/nodeaddr/         the node addresses the agent and cozyplane-dns agree on
 internal/retry/            retry a startup step (first API call) with backoff
 internal/cmd/server/       aggregated apiserver options/wiring (start.go)
 internal/setup/            apiserver group registration + openapi merge
@@ -1170,7 +1176,7 @@ pkg/registry/               REST storage (vpc, vpcbinding, vpcpeering, port)
 pkg/generated/sdn/          generated clientset/informers/listers/openapi
 
 config/crd/                 generated CRDs (how VPC/Port are served today)
-deploy/                     agent DaemonSet, controller Deployment, RBAC
+deploy/                     agent and cozyplane-dns DaemonSets, controller, apiserver, RBAC
 hack/                       codegen scripts; Makefile drives generate/build
 ```
 

@@ -71,7 +71,7 @@ were reserved can shadow the resolver.
 **Return, in `to_pod`.** A packet from the node address and port 15354 gets the
 resolver address and port 53 as its source and the pod's VPC IP as its
 destination. The original address is a constant, so there is no `dns_ct` lookup.
-The separate port keeps the two paths apart while both exist, and lets the
+The separate port keeps the two paths apart while both exist, and will let the
 resolver count legacy queries per VPC (§7) without a new map.
 
 The rewrite to the fabric IP remains necessary. VPC addresses overlap between
@@ -265,9 +265,12 @@ each query the plugin:
 alone, so one shared instance would give a VPC the answers of another. The
 plugin keeps an unmodified instance for each VPC instead.
 
-- It holds 1024 positive and 1024 negative answers of at most 1232 bytes each. A
-  larger answer is passed on but not kept. A full cache takes about 0.5 MB with
-  ordinary answers and 7 MB at worst.
+- It holds 1024 positive and 1024 negative answers of at most 4096 bytes each,
+  measured in memory: a crafted answer can take 16 times as much there as on the
+  wire. A larger answer is passed on but not kept. A full cache takes about 1 MB
+  with ordinary answers and 10 MB at worst.
+- A node keeps the caches of the 32 VPCs that queried last, so at most 320 MB. A
+  VPC without a cache loses nothing but speed: its lookups go upstream.
 - It is dropped when the VPC has not queried for an hour.
 - Cluster names are not cached; they come from informers.
 - The node's DNS server may have a cache of its own, as Talos's does, which all
@@ -279,11 +282,22 @@ next gets SERVFAIL. A UDP reply is at most 1232 bytes, even if the client
 advertises a larger buffer; a longer one is truncated and the client retries over
 TCP.
 
+The garbage collector works harder from 90% of the container's memory limit.
+
+**Known limitation.** Answers on their way from an upstream to a pod are limited
+in number, not in bytes. An answer can be 64 kB on the wire and, if crafted, 1 MB
+in memory, so a tenant that fetches enough of those at once can exhaust the
+memory of a node's resolver. It then restarts, and VPC DNS on the node stops
+meanwhile.
+
 **Upstreams.** The chart value `dns.upstreams` lists the servers for names
 outside the cluster domain, tried in order. Empty, the default, means the node's
 DNS servers. If those serve private zones, tenants can resolve the names in them,
 including from a VPC with no way out. An operator who does not want that sets the
 value.
+
+**Addresses.** It listens only on the node's first InternalIP of each family, the
+addresses the agent programs into the datapath.
 
 **Its own DaemonSet.** A VPC pod has no other resolver to fall back to, so
 replacing the agent must not stop DNS.
@@ -332,7 +346,8 @@ new setting on a node with an old agent has no DNS.
    an operator can turn it on once every agent is updated.
    `cozyplane-dns` replaces the resolver container of the agent pod in one
    upgrade, so on a node whose agent is replaced first, DNS in VPCs stops until
-   `cozyplane-dns` has started there.
+   `cozyplane-dns` has started there. Until this change, every replacement of an
+   agent stopped it.
 2. **Default.** The DNS policy is on by default. This is a later release than
    step 1, and an upgrade must not skip step 1.
 3. **Webhook.** It closes the policy's gaps (§4).
@@ -344,9 +359,9 @@ new setting on a node with an old agent has no DNS.
 To roll back past step 1, turn the policy off first and recreate the pods it
 changed.
 
-**Seeing who still depends on it.** The resolver counts queries per VPC on the
-legacy port. Where the DNS policy is installed, the CNI also records a warning
-event on a pod that joins a VPC with `ClusterFirst`. It resolves the PortClaim,
+**Seeing who still depends on it** (not built). The resolver will count queries
+per VPC on the legacy port. Where the DNS policy is installed, the CNI will also
+record a warning event on a pod that joins a VPC with `ClusterFirst`. It resolves the PortClaim,
 so it catches the pods the policy cannot. It needs RBAC to create events.
 
 **What still blocks step 5 once the webhook exists:** pods
