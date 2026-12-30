@@ -17,9 +17,12 @@ limitations under the License.
 package responder
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 
 	localv1alpha1 "github.com/lllamnyp/cozyplane/api/localsdn/v1alpha1"
@@ -71,5 +74,29 @@ func TestPortByFabricIPReturnsThePrimaryInterface(t *testing.T) {
 	}
 	if got := s.PortByFabricIP(addr); got == nil || got.Spec.VPCRef.Name != "a" {
 		t.Fatalf("PortByFabricIP = %v, want the Port of the primary interface in VPC a", got)
+	}
+}
+
+func TestTenantAPIAbsent(t *testing.T) {
+	for status, want := range map[int]struct{ absent, fails bool }{
+		http.StatusOK:                  {false, false},
+		http.StatusNotFound:            {true, false},
+		http.StatusServiceUnavailable:  {false, true}, // its API server is down, which says nothing about VPCs
+		http.StatusForbidden:           {false, true},
+		http.StatusInternalServerError: {false, true},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/apis/sdn.cozystack.io/v1alpha1" {
+				t.Errorf("asked for %s", r.URL.Path)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"sdn.cozystack.io/v1alpha1","resources":[]}`))
+		}))
+		absent, err := TenantAPIAbsent(&rest.Config{Host: srv.URL})
+		srv.Close()
+		if absent != want.absent || (err != nil) != want.fails {
+			t.Errorf("%d: absent %v, error %v; want %+v", status, absent, err, want)
+		}
 	}
 }

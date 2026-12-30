@@ -15,6 +15,10 @@ metadata:
   labels:
     {{- include "cozyplane.labels" . | nindent 4 }}
 rules:
+  # The addresses to listen on: the InternalIPs the agent programs into the datapath.
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
   # Which pod, and so which VPC, a query comes from.
   - apiGroups: ["local.sdn.cozystack.io"]
     resources: ["fabricips"]
@@ -63,7 +67,7 @@ data:
       errors
       bufsize 1232
       cozyplane {
-          listen {$NODE_IPS}
+          node {$NODE_NAME}
           ready /run/cozyplane-dns/ready.sock
           {{- with .Values.clusterDomain }}
           domain {{ . }}
@@ -113,10 +117,14 @@ spec:
           imagePullPolicy: {{ .Values.imagePullPolicy }}
           command: ["/usr/local/bin/cozyplane-dns", "-conf", "/etc/cozyplane-dns/Corefile"]
           env:
-            - name: NODE_IPS
+            - name: NODE_NAME
               valueFrom:
                 fieldRef:
-                  fieldPath: status.hostIPs
+                  fieldPath: spec.nodeName
+            - name: MEMORY_LIMIT
+              valueFrom:
+                resourceFieldRef:
+                  resource: limits.memory
             {{- if .Values.kubeApiServer.host }}
             - name: KUBERNETES_SERVICE_HOST
               value: {{ .Values.kubeApiServer.host | trimPrefix "[" | trimSuffix "]" | quote }}

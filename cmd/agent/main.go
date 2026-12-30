@@ -57,6 +57,7 @@ import (
 	localv1alpha1 "github.com/lllamnyp/cozyplane/api/localsdn/v1alpha1"
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
 	"github.com/lllamnyp/cozyplane/datapath"
+	"github.com/lllamnyp/cozyplane/internal/nodeaddr"
 	"github.com/lllamnyp/cozyplane/internal/retry"
 	localclientset "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/clientset/versioned"
 	localinformers "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/informers/externalversions"
@@ -311,7 +312,7 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	// The node addresses are programmed unconditionally: the bpf masquerade
 	// (gated separately on masq_srcs) SNATs to them, and the DNS steer
 	// re-addresses VPC pods' resolver queries to them (dns_steer/dns_return).
-	if v4 := internalIPv4(self); v4 != "" {
+	if v4 := nodeaddr.InternalV4(self); v4 != "" {
 		if err := mgr.SetNodeIP(net.ParseIP(v4)); err != nil {
 			return fmt.Errorf("program node IP: %w", err)
 		}
@@ -319,7 +320,7 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 	// Without a node v6 address the v6 masquerade and v6 DNS steering stay
 	// off — pod v6 egress has no off-cluster return path (matching v4-only
 	// nodes), and a v6 cluster-DNS query has no resolver to be steered to.
-	nodeV6 := internalIPv6(self)
+	nodeV6 := nodeaddr.InternalV6(self)
 	if nodeV6 != "" {
 		if err := mgr.SetNodeIP6(net.ParseIP(nodeV6)); err != nil {
 			return fmt.Errorf("program node IPv6: %w", err)
@@ -1518,18 +1519,6 @@ func firstV4CIDR(cidrs string) string {
 	return ""
 }
 
-// internalIPv4 returns the node's v4 InternalIP, if it has one.
-func internalIPv4(node *corev1.Node) string {
-	for _, a := range node.Status.Addresses {
-		if a.Type == corev1.NodeInternalIP {
-			if ip := net.ParseIP(a.Address); ip != nil && ip.To4() != nil {
-				return a.Address
-			}
-		}
-	}
-	return ""
-}
-
 // parseDNSIPs splits an explicit --cluster-dns list into per-family addresses.
 func parseDNSIPs(s string) (v4, v6 net.IP) {
 	for _, part := range strings.Split(s, ",") {
@@ -1558,18 +1547,6 @@ func discoverClusterDNS(ctx context.Context, client kubernetes.Interface) (v4, v
 		ips = []string{svc.Spec.ClusterIP}
 	}
 	return parseDNSIPs(strings.Join(ips, ","))
-}
-
-// internalIPv6 returns the node's v6 InternalIP, if it has one (dual-stack).
-func internalIPv6(node *corev1.Node) string {
-	for _, a := range node.Status.Addresses {
-		if a.Type == corev1.NodeInternalIP {
-			if ip := net.ParseIP(a.Address); ip != nil && ip.To4() == nil {
-				return a.Address
-			}
-		}
-	}
-	return ""
 }
 
 // watchServiceVIPs projects every ServiceVIP into the svc_vips datapath map

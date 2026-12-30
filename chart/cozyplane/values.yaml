@@ -101,7 +101,7 @@ dns:
       cpu: 10m
       memory: 64Mi
     limits:
-      # Each VPC with pods on the node has a cache of its own.
+      # The caches of up to 32 VPCs take at most 320 MB of this (docs/vpc-dns.md §5).
       memory: 512Mi
 
 controller:

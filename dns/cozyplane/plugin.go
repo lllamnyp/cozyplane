@@ -29,8 +29,10 @@ const (
 	maxInflight = 256
 	// cacheEntries bounds a VPC's positive answers, and separately its negative ones.
 	cacheEntries = 1024
-	// maxCached is the largest answer kept, in bytes on the wire.
-	maxCached = 1232
+	// maxCached is the largest answer kept, in bytes of memory.
+	maxCached = 4096
+	// maxCaches bounds the VPCs that have a cache at one time.
+	maxCaches = 32
 	// idleAfter is how long an unused VPC keeps its cache; no entry lives longer.
 	idleAfter = time.Hour
 )
@@ -46,7 +48,8 @@ type Cozyplane struct {
 
 // tenant is what one VPC does not share with the others.
 type tenant struct {
-	handler  plugin.Handler
+	limiter  *limiter
+	cache    plugin.Handler // in front of limiter; nil after eviction
 	lastUsed time.Time
 }
 
@@ -80,15 +83,37 @@ func (c *Cozyplane) tenant(vpc sdnv1alpha1.VPCRef, now time.Time) (plugin.Handle
 	defer c.mu.Unlock()
 	t := c.vpcs[vpc]
 	if t == nil {
-		h, err := newCache(&limiter{next: c.Next})
-		if err != nil {
-			return nil, plugin.Error(name, err)
-		}
-		t = &tenant{handler: h}
+		t = &tenant{limiter: &limiter{next: c.Next}}
 		c.vpcs[vpc] = t
 	}
 	t.lastUsed = now
-	return t.handler, nil
+	if t.cache == nil {
+		h, err := newCache(t.limiter)
+		if err != nil {
+			return nil, plugin.Error(name, err)
+		}
+		c.evict()
+		t.cache = h
+	}
+	return t.cache, nil
+}
+
+// evict makes room for one more cache by dropping the least recently used one. The VPC's limiter stays, so its queries in flight still count.
+func (c *Cozyplane) evict() {
+	var oldest *tenant
+	n := 0
+	for _, t := range c.vpcs {
+		if t.cache == nil {
+			continue
+		}
+		n++
+		if oldest == nil || t.lastUsed.Before(oldest.lastUsed) {
+			oldest = t
+		}
+	}
+	if n >= maxCaches {
+		oldest.cache = nil
+	}
 }
 
 // expire drops the caches of VPCs that have not queried for idleAfter.
@@ -148,7 +173,7 @@ type smallOnly struct {
 }
 
 func (w *smallOnly) WriteMsg(m *dns.Msg) error {
-	if m.Len() > maxCached {
+	if memSize(m) > maxCached {
 		return w.client.WriteMsg(m)
 	}
 	return w.ResponseWriter.WriteMsg(m)

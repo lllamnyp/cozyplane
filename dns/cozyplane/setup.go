@@ -19,6 +19,13 @@ func init() { plugin.Register(name, setup) }
 
 // Replaced in tests.
 var (
+	nodeAddresses = func(node string) ([]string, error) {
+		cfg, err := rest.InClusterConfig()
+		if err != nil {
+			return nil, err
+		}
+		return responder.NodeAddresses(context.Background(), cfg, node)
+	}
 	watch = func(ctx context.Context, domain string) (responder.State, string, error) {
 		cfg, err := rest.InClusterConfig()
 		if err != nil {
@@ -37,7 +44,8 @@ var (
 )
 
 type config struct {
-	listen []string // node addresses to serve on
+	listen []string // addresses to serve on
+	node   string   // node on whose InternalIPs to serve instead
 	domain string   // cluster domain, detected if empty
 	ready  string   // path of the readiness socket
 }
@@ -45,7 +53,7 @@ type config struct {
 // parse reads
 //
 //	cozyplane {
-//	    listen ADDRESS[,ADDRESS]
+//	    node NAME | listen ADDRESS[,ADDRESS]
 //	    domain CLUSTER-DOMAIN
 //	    ready SOCKET
 //	}
@@ -68,6 +76,8 @@ func parse(c *caddy.Controller) (config, error) {
 					}
 					cfg.listen = append(cfg.listen, a)
 				}
+			case "node":
+				cfg.node = args[0]
 			case "domain":
 				cfg.domain = args[0]
 			case "ready":
@@ -77,8 +87,8 @@ func parse(c *caddy.Controller) (config, error) {
 			}
 		}
 	}
-	if len(cfg.listen) == 0 {
-		return cfg, c.Err("listen is required")
+	if (len(cfg.listen) == 0) == (cfg.node == "") {
+		return cfg, c.Err("one of node and listen is required")
 	}
 	return cfg, nil
 }
@@ -87,6 +97,12 @@ func setup(c *caddy.Controller) error {
 	cfg, err := parse(c)
 	if err != nil {
 		return plugin.Error(name, err)
+	}
+
+	if cfg.node != "" {
+		if cfg.listen, err = nodeAddresses(cfg.node); err != nil {
+			return plugin.Error(name, err)
+		}
 	}
 
 	p := &Cozyplane{vpcs: map[sdnv1alpha1.VPCRef]*tenant{}}

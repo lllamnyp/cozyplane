@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -62,7 +63,7 @@ func (fakeState) ServiceVIPFor(string, string, sdnv1alpha1.VPCRef) net.IP {
 
 func (fakeState) EndpointVIPFor(string, string, sdnv1alpha1.VPCRef) net.IP { return nil }
 
-// upstream numbers its answers, holds slow* until release is closed, and answers big. with 3 kB.
+// upstream numbers its answers, holds slow* until release is closed, and answers big. with 3 kB and mid. with 1.6 kB.
 type upstream struct {
 	addr    string
 	queries atomic.Int64
@@ -87,8 +88,8 @@ func newUpstream(t *testing.T) *upstream {
 			<-u.release
 		}
 		hdr := dns.RR_Header{Name: q.Name, Rrtype: q.Qtype, Class: dns.ClassINET, Ttl: 300}
-		if strings.HasPrefix(q.Name, "big.") {
-			for i := range 15 {
+		if records := map[string]int{"big.example.": 15, "mid.example.": 8}[q.Name]; records > 0 {
+			for i := range records {
 				m.Answer = append(m.Answer, &dns.TXT{Hdr: hdr, Txt: []string{fmt.Sprint(i, strings.Repeat("x", 200))}})
 			}
 			size := dns.MinMsgSize
@@ -103,11 +104,11 @@ func newUpstream(t *testing.T) *upstream {
 		}
 		_ = w.WriteMsg(m)
 	})
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	u.addr = freeAddr(t)
+	pc, err := net.ListenPacket("udp", u.addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	u.addr = pc.LocalAddr().String()
 	l, err := net.Listen("tcp", u.addr)
 	if err != nil {
 		t.Fatal(err)
@@ -119,6 +120,25 @@ func newUpstream(t *testing.T) *upstream {
 	return u
 }
 
+// freeAddr returns a loopback address whose port is free for both TCP and UDP.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	for range 100 {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pc, err := net.ListenPacket("udp", l.Addr().String())
+		_ = l.Close()
+		if err == nil {
+			_ = pc.Close()
+			return l.Addr().String()
+		}
+	}
+	t.Fatal("no free port")
+	return ""
+}
+
 // serve starts CoreDNS on two ports, with extra directives added to the block.
 func serve(t *testing.T, u *upstream, extra string) (addrs [2]string) {
 	t.Helper()
@@ -128,17 +148,7 @@ func serve(t *testing.T, u *upstream, extra string) (addrs [2]string) {
 	dnsserver.Directives = append([]string{"cache"}, Directives...)
 	dnsserver.Quiet = true
 	for i := range addrs {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		addrs[i] = l.Addr().String()
-		if pc, err := net.ListenPacket("udp", addrs[i]); err == nil {
-			_ = pc.Close()
-		} else {
-			t.Fatal(err)
-		}
-		_ = l.Close()
+		addrs[i] = freeAddr(t)
 	}
 	_, p0, _ := net.SplitHostPort(addrs[0])
 	_, p1, _ := net.SplitHostPort(addrs[1])
@@ -303,6 +313,33 @@ func TestIPv6(t *testing.T) {
 	}
 }
 
+func TestCachedAnswerIsTruncatedForUDP(t *testing.T) {
+	u := newUpstream(t)
+	s := serve(t, u, "")
+	if m := ask(t, podA, s[0], "tcp", "mid.example.", dns.TypeTXT, 0); len(m.Answer) != 8 {
+		t.Fatalf("%d answers, want 8", len(m.Answer))
+	}
+	if m := ask(t, podA, s[0], "udp", "mid.example.", dns.TypeTXT, 4096); !m.Truncated || m.Len() > 1232 {
+		t.Errorf("%d bytes, truncated %v; want at most 1232, truncated", m.Len(), m.Truncated)
+	}
+	if n := u.queries.Load(); n != 1 {
+		t.Errorf("%d upstream queries, want 1", n)
+	}
+}
+
+func TestNodeAddressesAreServed(t *testing.T) {
+	old := nodeAddresses
+	t.Cleanup(func() { nodeAddresses = old })
+	nodeAddresses = func(node string) ([]string, error) { return []string{"192.0.2.1", node}, nil }
+	c := caddy.NewTestController("dns", "cozyplane {\n node fd00::1\n}")
+	if err := setup(c); err != nil {
+		t.Fatal(err)
+	}
+	if got := dnsserver.GetConfig(c).ListenHosts; len(got) != 2 || got[0] != "192.0.2.1" || got[1] != "fd00::1" {
+		t.Errorf("listens on %v", got)
+	}
+}
+
 func TestLargeAnswersAreNotCached(t *testing.T) {
 	u := newUpstream(t)
 	s := serve(t, u, "")
@@ -343,6 +380,90 @@ func TestCacheIsBounded(t *testing.T) {
 	}
 }
 
+// A TXT record of empty strings takes 16 times as much memory as space on the wire.
+func TestMemoryOfAFullCache(t *testing.T) {
+	const documented = 10 << 20 // docs/vpc-dns.md §5
+	for _, strs := range []int{1100, (maxCached - 300) / 16} {
+		lim := &limiter{next: plugin.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
+			m := new(dns.Msg)
+			m.SetReply(r)
+			hdr := dns.RR_Header{Name: r.Question[0].Name, Rrtype: r.Question[0].Qtype, Class: dns.ClassINET, Ttl: 300}
+			if r.Question[0].Qtype == dns.TypeTXT {
+				m.Answer = []dns.RR{&dns.TXT{Hdr: hdr, Txt: make([]string, strs)}}
+			} else {
+				// A negative answer whose SOA is followed by padding.
+				hdr.Rrtype = dns.TypeSOA
+				m.Rcode = dns.RcodeNameError
+				m.Ns = []dns.RR{&dns.SOA{Hdr: hdr, Ns: "ns.", Mbox: "m.", Minttl: 300}}
+				hdr.Rrtype = dns.TypeTXT
+				m.Ns = append(m.Ns, &dns.TXT{Hdr: hdr, Txt: make([]string, max(0, strs-20))})
+			}
+			return dns.RcodeSuccess, w.WriteMsg(m)
+		})}
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		h, err := newCache(lim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 8 * cacheEntries {
+			for _, qtype := range []uint16{dns.TypeTXT, dns.TypeA} {
+				r := new(dns.Msg)
+				r.SetQuestion(fmt.Sprintf("n%d.example.", i), qtype)
+				w := &test.ResponseWriter{}
+				if _, err := h.ServeDNS(context.WithValue(t.Context(), clientKey{}, dns.ResponseWriter(w)), w, r); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		runtime.GC()
+		runtime.ReadMemStats(&after)
+		used := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+		t.Logf("answers of %d empty strings: %d kB", strs, used>>10)
+		if used > documented {
+			t.Errorf("answers of %d empty strings: the cache takes %d bytes, want at most %d", strs, used, documented)
+		}
+		runtime.KeepAlive(h)
+	}
+}
+
+func TestCachesPerNodeAreBounded(t *testing.T) {
+	c := &Cozyplane{vpcs: map[sdnv1alpha1.VPCRef]*tenant{}}
+	now := time.Now()
+	vpc := func(i int) sdnv1alpha1.VPCRef { return sdnv1alpha1.VPCRef{Name: fmt.Sprint(i)} }
+	get := func(i int) plugin.Handler {
+		now = now.Add(time.Millisecond)
+		h, err := c.tenant(vpc(i), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	first := get(0)
+	get(1)
+	idle := c.vpcs[vpc(1)]
+	limiter := idle.limiter
+	for i := 2; i < 3*maxCaches; i++ {
+		get(i)
+		if get(0) != first {
+			t.Fatal("the busiest VPC lost its cache")
+		}
+	}
+	n := 0
+	for _, t := range c.vpcs {
+		if t.cache != nil {
+			n++
+		}
+	}
+	if n != maxCaches {
+		t.Errorf("%d caches, want %d", n, maxCaches)
+	}
+	if idle.cache != nil || get(1) == nil || c.vpcs[vpc(1)].limiter != limiter {
+		t.Error("an evicted VPC must get a new cache and keep its limiter")
+	}
+}
+
 func TestReadiness(t *testing.T) {
 	path := t.TempDir() + "/ready.sock"
 	if Probe(path) == nil {
@@ -370,9 +491,10 @@ func TestReadiness(t *testing.T) {
 func TestParse(t *testing.T) {
 	for in, ok := range map[string]bool{
 		"cozyplane {\n listen 10.0.0.1,fd00::1\n domain cozy.local\n ready /run/s\n}": true,
-		"cozyplane":                            false,
-		"cozyplane {\n listen eth0\n}":         false,
-		"cozyplane {\n listen ::1\n nope x\n}": false,
+		"cozyplane":                             false,
+		"cozyplane {\n node n1\n listen ::1\n}": false,
+		"cozyplane {\n listen eth0\n}":          false,
+		"cozyplane {\n listen ::1\n nope x\n}":  false,
 	} {
 		cfg, err := parse(caddy.NewTestController("dns", in))
 		if (err == nil) != ok {

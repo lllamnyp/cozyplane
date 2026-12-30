@@ -6,6 +6,8 @@ package main
 import (
 	"fmt"
 	"os"
+	"runtime/debug"
+	"strconv"
 
 	"github.com/coredns/coredns/core/dnsserver"
 	"github.com/coredns/coredns/coremain"
@@ -24,6 +26,10 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+	// Collect garbage harder near the container's limit instead of being killed at it.
+	if limit, err := strconv.ParseInt(os.Getenv("MEMORY_LIMIT"), 10, 64); err == nil && limit > 0 {
+		debug.SetMemoryLimit(limit / 10 * 9)
 	}
 	dnsserver.Directives = cozyplane.Directives
 	coremain.Run()

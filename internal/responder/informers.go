@@ -32,6 +32,7 @@ import (
 
 	localv1alpha1 "github.com/lllamnyp/cozyplane/api/localsdn/v1alpha1"
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
+	"github.com/lllamnyp/cozyplane/internal/nodeaddr"
 	"github.com/lllamnyp/cozyplane/internal/retry"
 	localclient "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/clientset/versioned"
 	localinformers "github.com/lllamnyp/cozyplane/pkg/generated/localsdn/informers/externalversions"
@@ -46,6 +47,30 @@ const (
 	svcIndex      = "service"
 	localVPCIndex = "localVPC"
 )
+
+// NodeAddresses returns the InternalIPs of the named node, retrying until the kube-apiserver answers.
+func NodeAddresses(ctx context.Context, cfg *rest.Config, name string) ([]string, error) {
+	kube, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	node, err := retry.GetNode(ctx, kube, name, retry.Backoff, func(err error) {
+		log.Printf("waiting for the kube-apiserver at %s: %v", cfg.Host, err)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var addrs []string
+	for _, a := range []string{nodeaddr.InternalV4(node), nodeaddr.InternalV6(node)} {
+		if a != "" {
+			addrs = append(addrs, a)
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("node %q has no InternalIP", name)
+	}
+	return addrs, nil
+}
 
 // TenantAPIAbsent reports whether the cluster has no sdn.cozystack.io API, and so no VPCs.
 func TenantAPIAbsent(cfg *rest.Config) (bool, error) {
