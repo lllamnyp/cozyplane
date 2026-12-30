@@ -379,6 +379,9 @@ on the pod's loopback and never reaches the datapath.
   bound to the VPC IP alone does not answer on the fabric IP. One bound to the pod's
   hostname answers only the pod itself, because everyone else's packets arrive on
   the VPC IP; the kernel refuses that bind for IPv6.
+- Over IPv6, UDP to the pod's own name works only if the server replies from the
+  address it was asked on. Otherwise the reply leaves from another address of the pod,
+  and a connected client does not accept it.
 - When the fabric IP falls inside a range of one of the pod's VPCs, the route is not
   added: inside the VPC that address may belong to another pod. A peered VPC's range
   is not checked, so a pod does not reach the one peer address equal to its own

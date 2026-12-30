@@ -1216,15 +1216,7 @@ func addPodAddrRoute(link netlink.Link, podIP net.IP) error {
 	return nil
 }
 
-// addFabricLocalRoute lets a VPC pod connect to itself by its own name: kubelet
-// maps the pod's hostname to status.podIP in /etc/hosts, and that is the fabric
-// IP, which the pod's interface does not carry. The route makes the address
-// local to the pod without configuring it anywhere, so nothing that lists
-// interface addresses sees or advertises it (docs/internals.md, "The
-// dual-address bridge").
-//
-// A fabric IP inside cidrs, the ranges of the pod's VPCs, gets no route: there
-// the address belongs to the VPC, and may be another pod's.
+// addFabricLocalRoute lets a VPC pod reach itself by its own name (docs/internals.md, "The dual-address bridge").
 func addFabricLocalRoute(netns string, fabricIP net.IP, cidrs []string) error {
 	if sdnv1alpha1.CIDRsOverlap([]string{hostIPNet(fabricIP).String()}, cidrs) {
 		return nil
