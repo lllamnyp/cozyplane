@@ -194,6 +194,7 @@ split-horizon resolver already gives).
 - [x] CRD-served API (prototype) with RBAC and validation
 - [x] Aggregated apiserver (extension API) — built and served
 - [x] Durable etcd (operator-managed, TLS/headless) with a built-in single-pod fallback
+- [x] etcd members spread over nodes by default; apiserver and etcd placement set from values (verified by rendering)
 - [x] Default-deny VPC attachment: a `VPCBinding` authorizes use, the VPC's namespace is ownership
 - Migration cutover adopts the Kube-OVN model (replaces the `/migrate`+`/bind` subresource idea — the only caller is our own controller, and Kube-OVN exposes no such API) — `live-migration.md`
   - [x] Stage 1 — the PortClaim controller keeps `spec.node` on the live pod of the current node, else the only live pod (generic; the former `VMI.status.nodeName` watch is removed)
