@@ -1005,6 +1005,9 @@ func watchPeerings(ctx context.Context, factory sdninformers.SharedInformerFacto
 
 	var mu sync.Mutex
 	resync := func() {
+		if !peerings.Informer().HasSynced() || !vpcs.Informer().HasSynced() {
+			return // a partial cache would remove live peerings
+		}
 		mu.Lock()
 		defer mu.Unlock()
 

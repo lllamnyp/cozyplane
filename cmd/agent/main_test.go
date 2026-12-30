@@ -17,12 +17,15 @@ limitations under the License.
 package main
 
 import (
+	"log/slog"
 	"net"
+	"reflect"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	sdnv1alpha1 "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1"
+	"github.com/lllamnyp/cozyplane/datapath"
 )
 
 func half(ns, name, localVPC, peerNS, peerVPC string) *sdnv1alpha1.VPCPeering {
@@ -300,4 +303,19 @@ func TestNormalizeBindAddr(t *testing.T) {
 		t.Fatalf("normalized %q is not listenable: %v", addr, err)
 	}
 	l.Close()
+}
+
+// ownNets decides which ranges stay on a node, so it must keep every VPC it can.
+func TestOwnNets(t *testing.T) {
+	got := ownNets([]*sdnv1alpha1.VPC{
+		vpcWith(0, "10.1.0.0/16"),
+		vpcWith(100),
+		vpcWith(101, "bad"),
+		vpcWith(102, "10.0.0.0/16"),
+		vpcWith(103, "10.0.0.0/16"),
+	}, slog.New(slog.DiscardHandler))
+	want := []datapath.OwnNet{{VNI: 102, CIDR: "10.0.0.0/16"}, {VNI: 103, CIDR: "10.0.0.0/16"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ownNets = %v, want %v", got, want)
+	}
 }

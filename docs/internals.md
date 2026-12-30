@@ -107,7 +107,7 @@ budget on a 6.12 kernel (6.8 accepted it — caught only on the dev cluster; the
 same divergence took the whole hook down on 6.18, field note 12), and any callee
 stack of its own overflowed the 512-byte combined-frame limit against
 `from_pod`'s already-large frame. The **agent seeds** a zeroed PERCPU entry per
-VPC net (`EnsureVPCCounter`, alongside `SetNetwork`); the datapath can't create
+VPC net (`EnsureVPCCounter`, alongside `SyncOwnNetworks`); the datapath can't create
 one. PERCPU so the hooks never contend; the agent sums across CPUs and serves
 Prometheus text on `:9411/metrics`, labeled by VPC. Net 0 (default) is never
 metered; north-south (gateway/floating) and ServiceVIP replies are a follow-up.

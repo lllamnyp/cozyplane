@@ -48,6 +48,7 @@ type Manager struct {
 	// winner's freshly pinned link (found live: every node lost its eth1
 	// from_uplink attach the moment three watchers raced).
 	floatMu       sync.Mutex
+	networksMu    sync.Mutex // held for a whole syncNetworks
 	floatBound    floatBinding
 	recreatedPins []string
 }
@@ -403,8 +404,11 @@ func (m *Manager) SyncOwnNetworks(desired []OwnNet) (added, removed int, err err
 }
 
 // syncNetworks makes the own-range (own) or the peer (!own) entries of the networks
-// map exactly want. An own-range entry maps to its own scope net.
+// map exactly want. An own-range entry maps to its own scope net. An entry it cannot
+// write does not hold up the others.
 func (m *Manager) syncNetworks(want map[overlayLpmKey]uint32, own bool) (added, removed int, err error) {
+	m.networksMu.Lock()
+	defer m.networksMu.Unlock()
 	have := map[overlayLpmKey]bool{}
 	var stale []overlayLpmKey
 	var key overlayLpmKey
@@ -423,9 +427,11 @@ func (m *Manager) syncNetworks(want map[overlayLpmKey]uint32, own bool) (added, 
 	if err := it.Err(); err != nil {
 		return 0, 0, fmt.Errorf("iterate networks: %w", err)
 	}
+	var errs []error
 	for _, k := range stale {
 		if err := m.objs.Networks.Delete(k); err != nil && !isNotExist(err) {
-			return added, removed, err
+			errs = append(errs, fmt.Errorf("delete range %x of net %d: %w", k.Addr.B, k.ScopeNet, err))
+			continue
 		}
 		removed++
 	}
@@ -434,11 +440,12 @@ func (m *Manager) syncNetworks(want map[overlayLpmKey]uint32, own bool) (added, 
 			continue
 		}
 		if err := m.objs.Networks.Put(k, v); err != nil {
-			return added, removed, err
+			errs = append(errs, fmt.Errorf("put range %x of net %d: %w", k.Addr.B, k.ScopeNet, err))
+			continue
 		}
 		added++
 	}
-	return added, removed, nil
+	return added, removed, errors.Join(errs...)
 }
 
 // PeerNet is a peering delivery entry: within Scope, CIDR resolves to Net (the
