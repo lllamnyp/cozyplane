@@ -148,6 +148,7 @@ spec:
     natGateway: {name: partner}        #   SNAT through that NAT gateway
     # internet: {}                     #   leave as the Port's FloatingIP
     # blackhole: {}                    #   drop, counted
+    # portClaim: {name: router}        #   hand to a VM of this VPC that routes
 status:
   state: Active                        # Active | Unresolved | Conflict (§3.3)
   conditions: [Resolved]
@@ -245,6 +246,20 @@ For a packet from a VPC Port:
 A Port with no table has only the local and peer routes. A route applies in one
 direction; the peer needs its own route back.
 
+**Limitation: IPv4 and IPv6 routes are not fully separate.** IPv4 addresses are stored
+inside `64:ff9b::/96`, so:
+
+- a `natGateway`, `internet` or `blackhole` route to an IPv6 prefix that contains
+  `64:ff9b::/96`, such as `::/0`, also takes the IPv4 traffic that no longer route
+  matches. Add a `0.0.0.0/0` route to treat IPv4 differently;
+- in the same way, an IPv4 route to one of these targets takes IPv6 traffic to the
+  matching `64:ff9b::` addresses;
+- a `portClaim` route takes only its own family. When it is the longest match for a
+  packet of the other family, the packet has no route; a shorter one is not tried;
+- an IPv4 prefix and its `64:ff9b::` form, such as `0.0.0.0/0` and `64:ff9b::/96`, are
+  one entry of a table. The IPv4 route is programmed, and the agent logs an error. The
+  other one still shows `Active`.
+
 ### 3.2 Targets
 
 - **`natGateway`** — SNAT to the NAT gateway's address of the packet's family, for
@@ -256,6 +271,8 @@ direction; the peer needs its own route back.
   1:1 rewrite; a Port with no FloatingIP of the packet's family is dropped and
   counted.
 - **`blackhole`** — dropped and counted.
+- **`portClaim`** — handed, addresses unchanged, to the Port of that `PortClaim`:
+  a VM of the same VPC that routes, such as a VPN gateway or a firewall (§3.4).
 
 **A FloatingIP's inbound replies follow the route.** Inbound, a FloatingIP needs no
 route: `to_pod` rewrites the destination for any client. Outbound, the FloatingIP
@@ -290,12 +307,105 @@ The controller sets each Route's `state`:
 | state | when | datapath |
 |-------|------|----------|
 | `Active` | the table is this VPC's and the target resolves | programmed |
-| `Unresolved` | the table is missing or another VPC's; the destination lies inside the VPC's own CIDR; the NAT gateway is missing, in another VPC, or has no address of the destination's family | programmed as blackhole |
+| `Unresolved` | the table is missing or another VPC's; the destination lies inside the VPC's own CIDR; a `portClaim` route's destination lies inside a cluster range (`ClusterInternal`, §3.4); the NAT gateway or the PortClaim is missing, in another VPC, or has no address of the destination's family; the PortClaim is a secondary address | programmed as blackhole |
 | `Conflict` | an older Route in the same table has the same destination | not programmed |
 
 An `Unresolved` route drops its traffic rather than letting it fall to a shorter
 route, such as a partner-bound prefix falling to `0/0` and leaving through the
 default NAT gateway.
+
+### 3.4 A Port as the target
+
+```yaml
+spec:
+  routeTableRef: {name: main}
+  destination: 192.0.2.0/24            # the site behind the VPN
+  target: {portClaim: {name: router}}  # the VPN VM's interface
+```
+
+A pod's packet to `192.0.2.0/24` arrives at the router VM as the pod sent it. The
+router does with it what it likes: encrypts it into a tunnel, filters it, NATs it.
+What comes back out of the tunnel has a source in `192.0.2.0/24`, an address the
+router does not own, and the anti-spoof check of every VPC Port drops such packets.
+The route is therefore also the grant that lets them through.
+
+**The target is a `PortClaim`, not an address or a pod.** The claim pins the
+router's address for as long as it exists, so the route survives a restart and a
+live migration of the VM. It is looked up in the route's namespace and must be of the
+table's own VPC.
+
+**What the grant allows.** A Port may send a packet whose source is not its own
+address only when all of this holds:
+
+| check | why |
+|-------|-----|
+| some Active route of the VPC, in any of its tables, sends a destination that contains the source to this very Port | the Port forwards from where it was told to route, and no other Port does |
+| the source is not an address of the VPC, of a node or in `egress.internalCIDRs`, not the VPC's resolver, and not link-local, loopback or multicast | a `0.0.0.0/0` route contains them all; without this the router could pose as any pod |
+| the source is not an address of a peer, unless the route's destination lies inside that peer's CIDR | with `10.50.0.0/16` peered, a route `10.50.10.0/24 → portClaim` takes that /24 from the peer (§3.1), so the router answers for it; `0.0.0.0/0` does not take the peer's range |
+| the destination is an address of the same VPC | a peer has not agreed to this route; two routers do not relay through the VPC |
+
+Any other packet is the spoofing it looks like: dropped, counted in
+`cozyplane_sg_drops_total`. The grant is part of the route: it ends when the route is
+deleted, stops being Active, or the claim's Port is gone. Only the VPC's namespace
+can create Routes (§2.6), so a tenant that merely attaches pods through a
+`VPCBinding` cannot give one of them the grant, and no route reaches into another
+tenant's VPC.
+
+A longer route in the table does not narrow the grant. With `0.0.0.0/0` to a router
+and `203.0.113.0/24` to a blackhole or a NAT gateway, traffic to `203.0.113.0/24` does
+not go through the router, yet the router may still send from those addresses into the
+VPC. A blackhole stops what leaves the VPC, not what enters it; use SecurityGroups for
+that, or name the router's prefixes instead of `0.0.0.0/0`.
+
+**A firewall must NAT what it sends to the internet.** The router can pass on, with its
+source unchanged, only what comes from outside into the VPC. A pod's own packet keeps
+the pod's source, which the router may not use toward the fabric. So a firewall VM
+behind a `0.0.0.0/0` route rewrites the source to its own address, and its own table
+sends that on through `internet` or a `natGateway`. A tunnel does this by itself: the
+pod's packet travels inside one that carries the router's address.
+
+**SecurityGroups.** The router is a door of the VPC, so both ends are judged as
+north-south traffic:
+
+- leaving, the sender needs a `to: {cidr}` rule that covers the destination;
+- entering, the receiver needs a `from: {cidr}` rule that covers the remote source;
+- TCP is checked on the opening packet only. UDP is checked per packet, so a reply
+  from the remote site needs a rule too, as on a floating IP;
+- a Port in a group neither sends nor receives IPv4 fragments through the router: the
+  groups cannot judge them. They are counted in `cozyplane_sg_drops_total`;
+- the router's own groups do not judge what passes through it, only what is
+  addressed to it. Filtering transit is the router's job.
+
+**Limits.**
+
+- The router's table should send the tunnel's outer packets elsewhere, usually
+  `0.0.0.0/0 → internet`. It may be the same table: the router's own packet to a
+  destination routed to it is dropped (`no_port`), not looped back.
+- A destination inside the cluster's own ranges is not routed (§3.1 step 2). A
+  `portClaim` route that lies entirely inside one of them is `Unresolved` with the reason
+  `ClusterInternal`. The controller knows them from `--internal-cidrs`, the same list the
+  agents get: the chart's `egress.clusterCIDR`, `egress.serviceCIDR` and
+  `egress.internalCIDRs`. Its traffic and the router's grant are the same either way.
+
+  Cases the status does not show:
+  - a route wider than such a range is `Active` but does not carry the part inside it;
+  - the node network is not in the list by default. A route inside it is `Active` and
+    its traffic reaches the router, but the router may not answer from a node's address;
+  - a `natGateway` or `internet` route inside such a range is `Active` but carries nothing.
+- What the remote site sends to a ServiceVIP is dropped (`no_port`): it must address
+  the pods.
+- A NAT64 router can be the target of `64:ff9b::/96` or `::/0` only in a table with no
+  IPv4 `Route` that covers the same addresses (§3.1). It cannot serve the IPv4 addresses
+  of the VPC, of a peer or in `egress.internalCIDRs`.
+- A packet with IPv4 options or an IPv6 extension header, a v6 fragment included,
+  is dropped and counted in `cozyplane_sg_drops_total`: the group checks read the
+  port at a fixed offset.
+- Live migration of the router interrupts its traffic, for 0.2–0.3 s when measured
+  on nodes that already hosted Ports of the VPC. The new node programs the
+  VPC's routes only once the Port is there, unless it already hosts a Port of the VPC.
+  The old node keeps them for 15 s to pass on what other nodes still send to it.
+- The return path is not automatic. The remote site needs its own route to the
+  VPC, which the VPN normally provides.
 
 ## 4. The SNAT mechanism
 
@@ -467,8 +577,9 @@ the fabric bridge.
 | `unsupported` | not TCP, UDP or an ICMP echo request |
 
 `route_drops[{net, reason}]` counts routing refusals per VPC: `blackhole`,
-`unresolved`, `no_floating_ip` (an `internet` route from a Port without one), and
-`no_route`. A refused packet is dropped; it never falls through to another egress
+`unresolved`, `no_floating_ip` (an `internet` route from a Port without one),
+`no_port` (the target Port of a `portClaim` route is not there, or is the sender
+itself, or a router sent to an address of the VPC that no Port has), and `no_route`. A refused packet is dropped; it never falls through to another egress
 path.
 
 ## 5. Datapath
@@ -478,7 +589,9 @@ path.
 | map | type | key → value | written by |
 |-----|------|-------------|-----------|
 | `port_rt` | HASH | `{net, Port IP}` → table id | agent, for local Ports |
-| `vpc_routes` | LPM | `{table id, prefix}` → `{kind, natgateway id}`; kind ∈ local, peer, nat, internet, blackhole | agent; local and peer entries are copied into every table of the VPC |
+| `vpc_routes` | LPM | `{table id, prefix}` → `{kind, natgateway id}`; kind ∈ local, peer, nat, internet, blackhole, unresolved, port | agent; local and peer entries are copied into every table of the VPC |
+| `rt_port` | LPM | `{table id, prefix}` → the target Port's VPC IP, for `port` routes | agent |
+| `fwd_src` | LPM | `{host veth ifindex, prefix}` → `{net, Port VPC IP, inside a peer}`: the router behind that veth may forward from the prefix (§3.4) | agent, this node's routers |
 | `nat_gw` | HASH | natgateway id → `{v4, v6, net, active blocks[8], count}` | agent, this node's blocks |
 | `nat_addrs` | HASH | address → `{natgateway id, net}` | agent, every node |
 | `nat_blk_owner` | HASH | `{natgateway id, block}` → node IP | agent, every node |
@@ -506,11 +619,36 @@ own stack and instruction budget.
    it looks up the Port's table and the longest match:
    - **nat, internet, blackhole, unresolved** — handled here: SNAT and send (§4),
      FloatingIP rewrite and send, or drop and count.
+   - **port** — tail-calls `to_router` (slot 9): the sender's egress rules, then
+     delivery to the target Port (below).
    - **local, peer, no table, no match** — it sets `RT_DONE` (mark bit 18) and
      tail-calls `from_pod`, which continues past the tail call as today: east-west
      delivery, peered delivery, or the gateway pod and drop.
 3. `from_pod` clears `RT_DONE` before the packet leaves. A pod cannot forge the mark:
    the kernel clears a packet's mark when it leaves the pod's network namespace.
+
+**A route to a Port** (§3.4) needs no address rewrite, so the packet itself does not
+say that it was routed. On the node that is said by a mark (bit 23 toward the
+target, bit 24 from it), and `to_pod` tests it before any lookup by address: the
+outside address may equal somebody's floating IP. Between nodes it is said by the
+inner destination MAC, which nothing else reads on a VPC frame and every
+encapsulation overwrites: `02:cf:ce:<table id>` toward the target, so the receiving
+node finds the same target in the same table, and `02:cf:cd:00:00:00` from it. A
+Geneve option would do too, but would push a full-size packet over the underlay's
+MTU. An agent that predates these marks drops the packet, or, on a node that hosts the
+VPC's gateway pod, hands it to that pod, which may send it to the internet. So create
+routes to a Port once every agent is updated, and delete them before a rollback.
+
+`from_pod` has no stack left for the source check, so its anti-spoof miss tail-calls
+`from_router` (slot 8), which admits the packet or drops it. An ordinary packet pays
+nothing for it. A grant counts only while its Port is the one delivered to that veth
+(`locals`), so the agent may write it for a router that is still migrating in, and it
+takes effect at the cutover.
+
+A grant must not cross families: IPv4 addresses are stored inside `64:ff9b::/96`, which
+`::/0` contains. In `rt_port` and `fwd_src` the top bit of the key's first word (table id
+or ifindex) therefore tells the family, and a `portClaim` entry of `vpc_routes` records
+the family of its prefix. `vpc_routes` keys and the other targets do not (§3.1).
 
 The FloatingIP egress rewrite and the VPC SNAT move from `from_pod` into
 `vpc_egress`. Every off-VPC or peered packet of a VPC Port pays one tail call, and
@@ -520,7 +658,8 @@ the block lookup of §4.4 and the ICMP-error translation of §4.5. `from_uplink`
 passes a frame addressed to another host's MAC (`PACKET_OTHERHOST`) to the kernel
 untouched: an underlay that floods frames, such as an OCI VLAN, would otherwise
 deliver one reply per node that received it. The tail-call slots
-are 4 and 5 of `lb_prog`, which is not pinned.
+of `lb_prog`, which is not pinned, are 4 (`vpc_egress`), 5 (`from_pod`), 6
+(`nat_reverse`), 8 (`from_router`) and 9 (`to_router`).
 
 ## 6. Who does what
 
@@ -599,8 +738,8 @@ traffic, and `door="eip"` counts `internet`-route traffic.
 ## 10. Not in this design
 
 Egress-node mode (centralised SNAT), more than one address per family per NAT
-gateway, NAT64/NAT46, tenant appliances and forwarding grants as route targets,
-route tables selected by anything but the pod, routes inside a VPC's own CIDR,
+gateway, NAT64/NAT46, several target Ports for one route (ECMP or failover between
+routers), route tables selected by anything but the pod, routes inside a VPC's own CIDR,
 subnets, flow logs, and stateful tracking of inbound FloatingIP flows. Lifting the
 SNAT caps (§4.1) is [#66](https://github.com/lllamnyp/cozyplane/issues/66).
 

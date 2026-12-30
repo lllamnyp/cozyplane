@@ -17,7 +17,10 @@ limitations under the License.
 package main
 
 import (
+	"errors"
+	"log/slog"
 	"net"
+	"reflect"
 	"testing"
 	"time"
 
@@ -67,7 +70,7 @@ func TestPlanRoutesPrecedence(t *testing.T) {
 		egRoute("main", "192.0.2.0/24", sdnv1alpha1.RouteStateConflict, bh),
 	}
 	got := planRoutes([]*sdnv1alpha1.RouteTable{egTable("main", "v", 7, true, 0)}, routes, vpcs,
-		map[uint32][]string{100: {"10.50.0.0/16", "10.60.0.0/16"}}, map[vpcKey]uint32{{"t", "egress"}: 3})
+		map[uint32][]string{100: {"10.50.0.0/16", "10.60.0.0/16"}}, map[vpcKey]uint32{{"t", "egress"}: 3}, nil)
 	want := map[string]datapath.Route{
 		"0.0.0.0/0":       {Table: 7, CIDR: "0.0.0.0/0", Kind: datapath.RouteNAT, NATGateway: 3},
 		"10.0.0.0/16":     {Table: 7, CIDR: "10.0.0.0/16", Kind: datapath.RouteLocal},
@@ -82,6 +85,167 @@ func TestPlanRoutesPrecedence(t *testing.T) {
 		if w, ok := want[r.CIDR]; !ok || w != r {
 			t.Errorf("route %s = %+v, want %+v", r.CIDR, r, want[r.CIDR])
 		}
+	}
+}
+
+func egClaimPort(ns, claim, vpcNS, vpc, ip string) *sdnv1alpha1.Port {
+	return &sdnv1alpha1.Port{
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+			sdnv1alpha1.LabelClaimNamespace: ns, sdnv1alpha1.LabelClaimName: claim,
+		}},
+		Spec: sdnv1alpha1.PortSpec{VPCRef: sdnv1alpha1.VPCRef{Namespace: vpcNS, Name: vpc}, IP: ip},
+	}
+}
+
+// planRoutes: a Route to a PortClaim is programmed with the address of the
+// claim's Port in the table's VPC. A Port of another tenant's claim, or in another
+// VPC, never stands in for it: the route drops instead.
+func TestPlanRoutesPortClaim(t *testing.T) {
+	vpcs := map[vpcKey]*sdnv1alpha1.VPC{{"t", "v"}: egVPC("v", 100, "10.0.0.0/16")}
+	tables := []*sdnv1alpha1.RouteTable{egTable("main", "v", 7, true, 0)}
+	target := sdnv1alpha1.RouteTarget{PortClaim: &sdnv1alpha1.LocalPortClaimRef{Name: "router"}}
+	for _, tc := range []struct {
+		name  string
+		state sdnv1alpha1.RouteState
+		ports []*sdnv1alpha1.Port
+		want  datapath.Route
+	}{
+		{"bound", sdnv1alpha1.RouteStateActive, []*sdnv1alpha1.Port{
+			egClaimPort("t", "other", "t", "v", "10.0.0.3"),
+			egClaimPort("t", "router", "t", "v", "fd00::4"),
+			egClaimPort("t", "router", "t", "v", "10.0.0.4"),
+		}, datapath.Route{Table: 7, CIDR: "192.0.2.0/24", Kind: datapath.RoutePort, Port: "10.0.0.4"}},
+		{"no Port", sdnv1alpha1.RouteStateActive, nil,
+			datapath.Route{Table: 7, CIDR: "192.0.2.0/24", Kind: datapath.RouteUnresolved}},
+		{"foreign Ports", sdnv1alpha1.RouteStateActive, []*sdnv1alpha1.Port{
+			egClaimPort("u", "router", "t", "v", "10.0.0.4"),
+			egClaimPort("t", "router", "u", "v", "10.0.0.4"),
+			egClaimPort("t", "router", "t", "w", "10.0.0.4"),
+		}, datapath.Route{Table: 7, CIDR: "192.0.2.0/24", Kind: datapath.RouteUnresolved}},
+		{"not resolved by the controller", sdnv1alpha1.RouteStateUnresolved, []*sdnv1alpha1.Port{egClaimPort("t", "router", "t", "v", "10.0.0.4")},
+			datapath.Route{Table: 7, CIDR: "192.0.2.0/24", Kind: datapath.RouteUnresolved}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := planRoutes(tables, []*sdnv1alpha1.Route{egRoute("main", "192.0.2.0/24", tc.state, target)}, vpcs, nil, nil, tc.ports)
+			for _, r := range got {
+				if r.CIDR == tc.want.CIDR && r != tc.want {
+					t.Errorf("route = %+v, want %+v", r, tc.want)
+				}
+			}
+			if len(got) != 2 { // and the local route
+				t.Errorf("got %d routes, want 2: %+v", len(got), got)
+			}
+		})
+	}
+}
+
+// planForwardGrants grants a destination to the veths of the Port it is routed to,
+// and to no Port of another VPC.
+func TestPlanForwardGrants(t *testing.T) {
+	port := func(table uint32, cidr, ip string) datapath.Route {
+		return datapath.Route{Table: table, CIDR: cidr, Kind: datapath.RoutePort, Port: ip}
+	}
+	veth := func(net_ uint32, ifindex int, ips ...string) datapath.LocalPortVeth {
+		v := datapath.LocalPortVeth{Net: net_, Ifindex: ifindex}
+		for _, ip := range ips {
+			v.IPs = append(v.IPs, net.ParseIP(ip))
+		}
+		return v
+	}
+	got := planForwardGrants([]datapath.Route{
+		port(1, "192.0.0.0/16", "10.0.0.4"),
+		port(2, "10.50.10.0/24", "10.0.0.4"), // another table of the VPC, inside a peer
+		port(1, "10.0.0.0/8", "10.0.0.4"),    // around the peer
+		port(1, "2001:db8::/32", "fd00::4"),
+		port(1, "198.51.100.0/24", "10.0.0.5"), // a Port of another node
+		port(3, "192.0.2.0/24", "10.0.0.4"),    // another VPC, same address
+		{Table: 1, CIDR: "0.0.0.0/0", Kind: datapath.RouteNAT, NATGateway: 3},
+	}, map[uint32]uint32{1: 100, 2: 100, 3: 200}, map[uint32][]string{100: {"10.50.0.0/16"}},
+		[]datapath.LocalPortVeth{veth(100, 7, "10.0.0.4", "fd00::4"), veth(100, 8, "10.0.0.4"), veth(300, 9, "10.0.0.4")})
+	want := []datapath.ForwardGrant{
+		{Ifindex: 7, CIDR: "192.0.0.0/16", Net: 100, Port: "10.0.0.4"},
+		{Ifindex: 8, CIDR: "192.0.0.0/16", Net: 100, Port: "10.0.0.4"},
+		{Ifindex: 7, CIDR: "10.50.10.0/24", Net: 100, Port: "10.0.0.4", InsidePeer: true},
+		{Ifindex: 8, CIDR: "10.50.10.0/24", Net: 100, Port: "10.0.0.4", InsidePeer: true},
+		{Ifindex: 7, CIDR: "10.0.0.0/8", Net: 100, Port: "10.0.0.4"},
+		{Ifindex: 8, CIDR: "10.0.0.0/8", Net: 100, Port: "10.0.0.4"},
+		{Ifindex: 7, CIDR: "2001:db8::/32", Net: 100, Port: "fd00::4"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("grants = %+v\nwant %+v", got, want)
+	}
+}
+
+// A deleted route's grant goes even when the veths cannot be listed, the others stay,
+// and the sync is retried until the list succeeds.
+func TestForwardGrantsWithoutVethList(t *testing.T) {
+	var listErr error
+	w := &egressWatcher{log: slog.New(slog.DiscardHandler), listVeths: func() ([]datapath.LocalPortVeth, error) {
+		if listErr != nil {
+			return nil, listErr
+		}
+		return []datapath.LocalPortVeth{{Net: 100, Ifindex: 7, IPs: []net.IP{net.ParseIP("10.0.0.4")}}}, nil
+	}}
+	routes := []datapath.Route{
+		{Table: 1, CIDR: "192.0.2.0/24", Kind: datapath.RoutePort, Port: "10.0.0.4"},
+		{Table: 1, CIDR: "198.51.100.0/24", Kind: datapath.RoutePort, Port: "10.0.0.4"},
+	}
+	local := map[datapath.PortTable]bool{{Net: 100, IP: "10.0.0.4"}: true}
+	for _, tc := range []struct {
+		name   string
+		err    error
+		routes []datapath.Route
+		retry  bool
+	}{
+		{"both routes", nil, routes, false},
+		{"one deleted, no list", errors.New("netlink"), routes[:1], true},
+		{"the list is back", nil, routes[:1], false},
+	} {
+		listErr = tc.err
+		var got []string
+		for _, g := range w.forwardGrants(tc.routes, map[uint32]uint32{1: 100}, nil, local) {
+			got = append(got, g.CIDR)
+		}
+		var want []string
+		for _, r := range tc.routes {
+			want = append(want, r.CIDR)
+		}
+		if !reflect.DeepEqual(got, want) || w.grantRetry != tc.retry {
+			t.Errorf("%s: grants %v, retry %v; want %v, %v", tc.name, got, w.grantRetry, want, tc.retry)
+		}
+	}
+}
+
+// A node keeps a VPC's routes for as long as it passes on the packets of a Port
+// that moved away, and no longer. That time starts when the Port is found gone, not
+// when it was last seen, up to a sweep earlier.
+func TestTablesForOutlivesTheLastPort(t *testing.T) {
+	v, start, last := vpcKey{"t", "v"}, time.Now(), map[vpcKey]time.Time{}
+	for _, tc := range []struct {
+		after  time.Duration
+		hosted bool
+		want   bool
+	}{
+		{0, false, false},
+		{0, true, true},
+		{29 * time.Second, false, true},
+		{29*time.Second + migrateFwdGrace, false, true},
+		{30*time.Second + migrateFwdGrace, false, false},
+		{31*time.Second + migrateFwdGrace, false, false},
+		{60 * time.Second, true, true}, // back again: the time starts anew
+		{89 * time.Second, false, true},
+		{90*time.Second + migrateFwdGrace, false, false},
+	} {
+		hosted := map[vpcKey]bool{}
+		if tc.hosted {
+			hosted[v] = true
+		}
+		if got := tablesFor(hosted, last, start.Add(tc.after))[v]; got != tc.want {
+			t.Errorf("after %s, hosted %v: %v, want %v", tc.after, tc.hosted, got, tc.want)
+		}
+	}
+	if len(last) != 0 {
+		t.Errorf("remembers %v", last)
 	}
 }
 

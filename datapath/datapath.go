@@ -134,6 +134,8 @@ func (m *Manager) Load(vni uint32) error {
 		6: m.objs.CozyplaneNatReverse,
 		// Slot 7 is the VPCEndpoint program (docs/vpc-endpoints.md).
 		7: m.objs.CozyplaneEndpoint,
+		8: m.objs.CozyplaneFromRouter,
+		9: m.objs.CozyplaneToRouter,
 	} {
 		if err := m.objs.LbProg.Put(slot, uint32(prog.FD())); err != nil {
 			return fmt.Errorf("populate vpc egress tail-call slot %d: %w", slot, err)

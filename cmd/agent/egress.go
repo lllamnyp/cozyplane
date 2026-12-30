@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -94,7 +95,7 @@ func canonicalCIDR(c string) string {
 // never falls to a shorter route; a Conflict loser is not programmed.
 func planRoutes(tables []*sdnv1alpha1.RouteTable, routes []*sdnv1alpha1.Route,
 	vpcs map[vpcKey]*sdnv1alpha1.VPC, peerCIDRs map[uint32][]string,
-	natgwID map[vpcKey]uint32) []datapath.Route {
+	natgwID map[vpcKey]uint32, ports []*sdnv1alpha1.Port) []datapath.Route {
 	byTable := map[vpcKey][]*sdnv1alpha1.Route{}
 	for _, r := range routes {
 		k := vpcKey{r.Namespace, r.Spec.RouteTableRef.Name}
@@ -129,6 +130,10 @@ func planRoutes(tables []*sdnv1alpha1.RouteTable, routes []*sdnv1alpha1.Route,
 					e.Kind = datapath.RouteInternet
 				case tg.Blackhole != nil:
 					e.Kind = datapath.RouteBlackhole
+				case tg.PortClaim != nil:
+					if ip := claimPortIP(ports, r.Namespace, tg.PortClaim.Name, t.Spec.VPCRef.Name, cc); ip != "" {
+						e.Kind, e.Port = datapath.RoutePort, ip
+					}
 				}
 			}
 			entries[cc] = e
@@ -149,6 +154,85 @@ func planRoutes(tables []*sdnv1alpha1.RouteTable, routes []*sdnv1alpha1.Route,
 		}
 	}
 	return out
+}
+
+// claimPortIP returns the address, of dst's family, of the Port of PortClaim
+// ns/claim in VPC ns/vpc, or "".
+func claimPortIP(ports []*sdnv1alpha1.Port, ns, claim, vpc, dst string) string {
+	p, err := netip.ParsePrefix(dst)
+	if err != nil {
+		return ""
+	}
+	for _, port := range ports {
+		if port.Labels[sdnv1alpha1.LabelClaimNamespace] != ns || port.Labels[sdnv1alpha1.LabelClaimName] != claim ||
+			port.Spec.VPCRef != (sdnv1alpha1.VPCRef{Namespace: ns, Name: vpc}) || !port.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if ip, err := netip.ParseAddr(port.Spec.IP); err == nil && ip.Is4() == p.Addr().Is4() {
+			return port.Spec.IP
+		}
+	}
+	return ""
+}
+
+// tablesFor returns the VPCs whose routes this node programs: those in hosted, and
+// for migrateFwdGrace those that left it. leftAt is its memory between calls.
+func tablesFor(hosted map[vpcKey]bool, leftAt map[vpcKey]time.Time, now time.Time) map[vpcKey]bool {
+	for k := range hosted {
+		leftAt[k] = time.Time{}
+	}
+	out := map[vpcKey]bool{}
+	for k, at := range leftAt {
+		if !hosted[k] && at.IsZero() {
+			at = now
+			leftAt[k] = at
+		}
+		if !hosted[k] && now.Sub(at) > migrateFwdGrace {
+			delete(leftAt, k)
+			continue
+		}
+		out[k] = true
+	}
+	return out
+}
+
+// planForwardGrants returns what each host veth in veths may forward from: the
+// destinations that routes of its VPC send to its Port. netOf maps a table id to
+// its VPC's net, peerCIDRs a net to its peers' CIDRs.
+func planForwardGrants(routes []datapath.Route, netOf map[uint32]uint32, peerCIDRs map[uint32][]string,
+	veths []datapath.LocalPortVeth) []datapath.ForwardGrant {
+	byPort := map[datapath.PortTable][]int{}
+	for _, v := range veths {
+		for _, ip := range v.IPs {
+			k := datapath.PortTable{Net: v.Net, IP: ip.String()}
+			byPort[k] = append(byPort[k], v.Ifindex)
+		}
+	}
+	var out []datapath.ForwardGrant
+	for _, r := range routes {
+		net := netOf[r.Table]
+		if r.Kind != datapath.RoutePort || net == 0 {
+			continue
+		}
+		for _, ifindex := range byPort[datapath.PortTable{Net: net, IP: r.Port}] {
+			out = append(out, datapath.ForwardGrant{
+				Ifindex: ifindex, CIDR: r.CIDR, Net: net, Port: r.Port, InsidePeer: insideAny(r.CIDR, peerCIDRs[net]),
+			})
+		}
+	}
+	return out
+}
+
+// insideAny reports whether CIDR c lies within one of cidrs.
+func insideAny(c string, cidrs []string) bool {
+	p, err := netip.ParsePrefix(c)
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(cidrs, func(o string) bool {
+		op, err := netip.ParsePrefix(o)
+		return err == nil && op.Bits() <= p.Bits() && op.Contains(p.Addr())
+	})
 }
 
 // portTableOf returns the route table id of a Port: the table its pod named,
@@ -403,6 +487,11 @@ type egressWatcher struct {
 	more        map[uint32]bool
 	idleSince   map[types.UID]time.Time
 	active      map[uint32]int
+	leftAt      map[vpcKey]time.Time // tablesFor's memory
+	// grantRetry is set while fwd_src may not match the routes.
+	grantRetry bool
+	listVeths  func() ([]datapath.LocalPortVeth, error)
+	veths      []datapath.LocalPortVeth // the last list that succeeded
 }
 
 // watchEgress starts the VPC egress watcher (docs/vpc-egress.md §6).
@@ -417,9 +506,11 @@ func watchEgress(ctx context.Context, sdn sdninformers.SharedInformerFactory, lo
 		pressure:    map[uint32]uint64{},
 		more:        map[uint32]bool{},
 		idleSince:   map[types.UID]time.Time{},
+		leftAt:      map[vpcKey]time.Time{},
 		pending:     map[types.UID]time.Time{},
 		pendingName: map[types.UID]string{},
 		blockIdle:   map[datapath.NATBlock]time.Time{},
+		listVeths:   datapath.ListLocalPortVeths,
 	}
 	if err := mgr.ClearLegacyVPCNAT(); err != nil {
 		w.log.Warn("clear legacy VPC NAT maps", "err", err)
@@ -464,7 +555,7 @@ func watchEgress(ctx context.Context, sdn sdninformers.SharedInformerFactory, lo
 				w.sweep()
 				w.resync(ctx)
 			case <-pressure.C:
-				if w.checkPressure() {
+				if w.checkPressure() || w.grantRetry {
 					w.resync(ctx)
 				}
 			}
@@ -522,6 +613,7 @@ func (w *egressWatcher) resync(ctx context.Context) {
 	// The VPCs this node hosts a Port of, and their Ports' tables.
 	hosted := map[vpcKey]bool{}
 	portTables := map[datapath.PortTable]uint32{}
+	local := map[datapath.PortTable]bool{}
 	for _, p := range ports {
 		if p.Spec.Node != w.self || !p.DeletionTimestamp.IsZero() {
 			continue
@@ -532,18 +624,31 @@ func (w *egressWatcher) resync(ctx context.Context) {
 			continue
 		}
 		hosted[k] = true
+		local[datapath.PortTable{Net: uint32(vpc.Status.VNI), IP: p.Spec.IP}] = true
 		if t := portTableOf(p, tables); t != 0 {
 			portTables[datapath.PortTable{Net: uint32(vpc.Status.VNI), IP: p.Spec.IP}] = t
 		}
 	}
+	routed := tablesFor(hosted, w.leftAt, time.Now())
 	var hostedTables []*sdnv1alpha1.RouteTable
 	for _, t := range tables {
-		if hosted[vpcKey{t.Namespace, t.Spec.VPCRef.Name}] {
+		if routed[vpcKey{t.Namespace, t.Spec.VPCRef.Name}] {
 			hostedTables = append(hostedTables, t)
 		}
 	}
-	if err := w.mgr.SyncRoutes(planRoutes(hostedTables, routes, vpcs, peerCIDRs, natgwID)); err != nil {
+	planned := planRoutes(hostedTables, routes, vpcs, peerCIDRs, natgwID, ports)
+	if err := w.mgr.SyncRoutes(planned); err != nil {
 		w.log.Error("sync vpc_routes", "err", err)
+	}
+	netOf := map[uint32]uint32{}
+	for _, t := range hostedTables {
+		if vpc := vpcs[vpcKey{t.Namespace, t.Spec.VPCRef.Name}]; vpc != nil && t.Status.ID > 0 {
+			netOf[uint32(t.Status.ID)] = uint32(vpc.Status.VNI)
+		}
+	}
+	if err := w.mgr.SyncForwardGrants(w.forwardGrants(planned, netOf, peerCIDRs, local)); err != nil {
+		w.log.Error("sync fwd_src", "err", err)
+		w.grantRetry = true
 	}
 	if err := w.mgr.SyncPortTables(portTables); err != nil {
 		w.log.Error("sync port_rt", "err", err)
@@ -640,6 +745,35 @@ func (w *egressWatcher) resync(ctx context.Context) {
 		w.log.Info("released NAT port block", "lease", name)
 	}
 	w.publishMetrics(natgws, vpcList)
+}
+
+// forwardGrants returns the grants for the compiled routes and sets grantRetry. local
+// holds this node's Ports. When it cannot list the veths it uses the last list: the
+// datapath ignores a grant whose Port is not behind that veth.
+func (w *egressWatcher) forwardGrants(routes []datapath.Route, netOf map[uint32]uint32,
+	peerCIDRs map[uint32][]string, local map[datapath.PortTable]bool) []datapath.ForwardGrant {
+	w.grantRetry = false
+	if !slices.ContainsFunc(routes, func(r datapath.Route) bool { return r.Kind == datapath.RoutePort }) {
+		return nil
+	}
+	if veths, err := w.listVeths(); err != nil {
+		w.log.Error("list pod veths for fwd_src", "err", err)
+		w.grantRetry = true
+	} else {
+		w.veths = veths
+	}
+	grants := planForwardGrants(routes, netOf, peerCIDRs, w.veths)
+	granted := map[datapath.PortTable]bool{}
+	for _, g := range grants {
+		granted[datapath.PortTable{Net: g.Net, IP: g.Port}] = true
+	}
+	for _, r := range routes {
+		k := datapath.PortTable{Net: netOf[r.Table], IP: r.Port}
+		if r.Kind == datapath.RoutePort && local[k] && !granted[k] {
+			w.grantRetry = true // its veth is not there yet
+		}
+	}
+	return grants
 }
 
 // leaseActive reports whether a lease is already marked active.

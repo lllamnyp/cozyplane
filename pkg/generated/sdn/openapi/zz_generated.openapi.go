@@ -2020,11 +2020,17 @@ func schema_cozyplane_api_sdn_v1alpha1_RouteTarget(ref common.ReferenceCallback)
 							Ref:         ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.RouteBlackholeTarget"),
 						},
 					},
+					"portClaim": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PortClaim sends the traffic, addresses unchanged, to the Port of a PortClaim in the same VPC, and lets that Port send into the VPC from the destination.",
+							Ref:         ref("github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalPortClaimRef"),
+						},
+					},
 				},
 			},
 		},
 		Dependencies: []string{
-			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalNATGatewayRef", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.RouteBlackholeTarget", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.RouteInternetTarget"},
+			"github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalNATGatewayRef", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.LocalPortClaimRef", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.RouteBlackholeTarget", "github.com/lllamnyp/cozyplane/api/sdn/v1alpha1.RouteInternetTarget"},
 	}
 }
 

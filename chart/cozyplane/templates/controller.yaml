@@ -260,9 +260,11 @@ spec:
             - --leader-elect=true
             - --metrics-bind-address=0
             - --health-probe-bind-address=:8081
+            {{- with concat (list .Values.egress.clusterCIDR .Values.egress.serviceCIDR) .Values.egress.internalCIDRs | compact }}
+            - --internal-cidrs={{ join "," . }}
+            {{- end }}
             {{- if .Values.egress.clusterCIDR }}
             - --gateway-image={{ .Values.image }}
-            - --internal-cidrs={{ concat (list .Values.egress.clusterCIDR .Values.egress.serviceCIDR) .Values.egress.internalCIDRs | compact | join "," }}
             {{- with .Values.egress.clusterDNS }}
             - --cluster-dns={{ . }}
             {{- end }}

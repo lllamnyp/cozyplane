@@ -747,6 +747,7 @@ type RouteTarget struct {
 	NATGateway *LocalNATGatewayRef
 	Internet   *RouteInternetTarget
 	Blackhole  *RouteBlackholeTarget
+	PortClaim  *LocalPortClaimRef
 }
 
 // RouteSpec declares one route.

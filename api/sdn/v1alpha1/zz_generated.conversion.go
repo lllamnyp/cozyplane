@@ -1926,6 +1926,7 @@ func autoConvert_v1alpha1_RouteTarget_To_sdn_RouteTarget(in *RouteTarget, out *s
 	out.NATGateway = (*sdn.LocalNATGatewayRef)(unsafe.Pointer(in.NATGateway))
 	out.Internet = (*sdn.RouteInternetTarget)(unsafe.Pointer(in.Internet))
 	out.Blackhole = (*sdn.RouteBlackholeTarget)(unsafe.Pointer(in.Blackhole))
+	out.PortClaim = (*sdn.LocalPortClaimRef)(unsafe.Pointer(in.PortClaim))
 	return nil
 }
 
@@ -1938,6 +1939,7 @@ func autoConvert_sdn_RouteTarget_To_v1alpha1_RouteTarget(in *sdn.RouteTarget, ou
 	out.NATGateway = (*LocalNATGatewayRef)(unsafe.Pointer(in.NATGateway))
 	out.Internet = (*RouteInternetTarget)(unsafe.Pointer(in.Internet))
 	out.Blackhole = (*RouteBlackholeTarget)(unsafe.Pointer(in.Blackhole))
+	out.PortClaim = (*LocalPortClaimRef)(unsafe.Pointer(in.PortClaim))
 	return nil
 }
 

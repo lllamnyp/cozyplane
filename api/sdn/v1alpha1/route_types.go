@@ -130,6 +130,10 @@ type RouteTarget struct {
 	// Blackhole drops the traffic.
 	// +optional
 	Blackhole *RouteBlackholeTarget `json:"blackhole,omitempty"`
+	// PortClaim sends the traffic, addresses unchanged, to the Port of a PortClaim
+	// in the same VPC, and lets that Port send into the VPC from the destination.
+	// +optional
+	PortClaim *LocalPortClaimRef `json:"portClaim,omitempty"`
 }
 
 // RouteSpec declares one route: a destination and a target.
