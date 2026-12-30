@@ -475,7 +475,7 @@ func run(nodeName string, mtu int, vni uint32, cniConfName string, genevePort ui
 		serveMetrics(ctx, mgr, factory.Sdn().V1alpha1().VPCs(), cfg, nodeName, metricsAddr, metricsSecure, log)
 
 		register := func(context.Context) error {
-			watchVPCs(factory, mgr, log)
+			watchVPCs(ctx, factory, mgr, log)
 			watchVPCGateways(ctx, factory, mgr, log)
 			watchEgress(ctx, factory, localFactory, lc, mgr, nodePools, nodeIPs, nodeName, state.NodeIP, log)
 			watchPorts(ctx, factory, localFactory, sdnClient, client, mgr, nodeName, state.NodeIP, log)
@@ -706,45 +706,64 @@ func watchNodes(ctx context.Context, client kubernetes.Interface, mgr *datapath.
 	return nil
 }
 
-// watchVPCs mirrors VPC CIDR -> network id into the networks map. Best-effort:
-// the caller starts the informer without blocking on cache sync, so a missing
-// sdn API (during bootstrap) doesn't stall the agent.
-func watchVPCs(factory sdninformers.SharedInformerFactory, mgr *datapath.Manager, log *slog.Logger) {
-	informer := factory.Sdn().V1alpha1().VPCs().Informer()
+// watchVPCs keeps the networks map's own-range entries equal to the VPCs that
+// exist. It changes nothing until the VPC cache has synced.
+func watchVPCs(ctx context.Context, factory sdninformers.SharedInformerFactory, mgr *datapath.Manager, log *slog.Logger) {
+	vpcs := factory.Sdn().V1alpha1().VPCs()
 
-	apply := func(obj any) {
-		vpc, ok := obj.(*sdnv1alpha1.VPC)
-		if !ok || vpc.Status.VNI == 0 || len(vpc.Spec.CIDRs) == 0 {
+	var mu sync.Mutex
+	resync := func() {
+		if !vpcs.Informer().HasSynced() {
 			return
 		}
-		vni := uint32(vpc.Status.VNI)
-		// A VPC's own CIDR resolves to itself within its own scope (scope==net).
-		if err := mgr.SetNetwork(vni, vpc.Spec.CIDRs[0], vni); err != nil {
-			log.Error("set network", "vpc", vpc.Name, "err", err)
+		mu.Lock()
+		defer mu.Unlock()
+		all, err := vpcs.Lister().List(labels.Everything())
+		if err != nil {
+			log.Error("list vpcs", "err", err)
 			return
 		}
-		// Seed the metering counter (#2): the datapath only increments an
-		// existing entry (it can't allocate one — stack limits), so the agent
-		// creates it here.
-		if err := mgr.EnsureVPCCounter(vni); err != nil {
-			log.Warn("seed vpc counter", "vpc", vpc.Name, "err", err)
+		own := ownNets(all, log)
+		added, removed, err := mgr.SyncOwnNetworks(own)
+		if err != nil {
+			log.Error("sync VPC ranges", "err", err)
 		}
-		log.Info("network set", "vpc", vpc.Name, "cidr", vpc.Spec.CIDRs[0], "vni", vpc.Status.VNI)
+		if added+removed > 0 {
+			log.Info("VPC ranges synced", "added", added, "removed", removed, "vpcs", len(own))
+		}
+		for _, n := range own {
+			// The datapath only increments an existing counter entry.
+			if err := mgr.EnsureVPCCounter(n.VNI); err != nil {
+				log.Warn("seed vpc counter", "vni", n.VNI, "err", err)
+			}
+		}
 	}
-
-	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    apply,
-		UpdateFunc: func(_, newObj any) { apply(newObj) },
-		DeleteFunc: func(obj any) {
-			vpc, ok := obj.(*sdnv1alpha1.VPC)
-			if !ok || vpc.Status.VNI == 0 || len(vpc.Spec.CIDRs) == 0 {
-				return
-			}
-			if err := mgr.DelNetwork(uint32(vpc.Status.VNI), vpc.Spec.CIDRs[0]); err != nil {
-				log.Error("del network", "vpc", vpc.Name, "err", err)
-			}
-		},
+	_, _ = vpcs.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(any) { resync() },
+		UpdateFunc: func(_, _ any) { resync() },
+		DeleteFunc: func(any) { resync() },
 	})
+	go func() {
+		if cache.WaitForCacheSync(ctx.Done(), vpcs.Informer().HasSynced) {
+			resync()
+		}
+	}()
+}
+
+// ownNets returns the range of every VPC that has a VNI, skipping unparsable CIDRs.
+func ownNets(vpcs []*sdnv1alpha1.VPC, log *slog.Logger) []datapath.OwnNet {
+	var out []datapath.OwnNet
+	for _, v := range vpcs {
+		if v.Status.VNI == 0 || len(v.Spec.CIDRs) == 0 {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(v.Spec.CIDRs[0]); err != nil {
+			log.Error("VPC range", "vpc", v.Namespace+"/"+v.Name, "err", err)
+			continue
+		}
+		out = append(out, datapath.OwnNet{VNI: uint32(v.Status.VNI), CIDR: v.Spec.CIDRs[0]})
+	}
+	return out
 }
 
 // watchPorts mirrors remote VPC ports (pods on other nodes) into the remotes
@@ -986,6 +1005,9 @@ func watchPeerings(ctx context.Context, factory sdninformers.SharedInformerFacto
 
 	var mu sync.Mutex
 	resync := func() {
+		if !peerings.Informer().HasSynced() || !vpcs.Informer().HasSynced() {
+			return // a partial cache would remove live peerings
+		}
 		mu.Lock()
 		defer mu.Unlock()
 

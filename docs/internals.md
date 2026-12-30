@@ -107,7 +107,7 @@ budget on a 6.12 kernel (6.8 accepted it — caught only on the dev cluster; the
 same divergence took the whole hook down on 6.18, field note 12), and any callee
 stack of its own overflowed the 512-byte combined-frame limit against
 `from_pod`'s already-large frame. The **agent seeds** a zeroed PERCPU entry per
-VPC net (`EnsureVPCCounter`, alongside `SetNetwork`); the datapath can't create
+VPC net (`EnsureVPCCounter`, alongside `SyncOwnNetworks`); the datapath can't create
 one. PERCPU so the hooks never contend; the agent sums across CPUs and serves
 Prometheus text on `:9411/metrics`, labeled by VPC. Net 0 (default) is never
 metered; north-south (gateway/floating) and ServiceVIP replies are a follow-up.
@@ -852,7 +852,10 @@ one informer factory):
   (host route and `locals`, from the veth's alias record), and every other node
   drops any local route for it, so a staged migration target receives nothing
   until cutover ([live-migration.md](live-migration.md) § "The default network").
-- **VPCs** → `networks[vpc.cidr] = vpc.vni` when the VNI is assigned.
+- **VPCs** → `networks[vpc.cidr] = vpc.vni` when the VNI is assigned. Once the VPC
+  cache has synced, and on every VPC event, the agent makes these entries exactly
+  those of the VPCs that exist: VNIs are reused, so a leftover would become part of
+  the next VPC with that VNI.
 - **Ports** → `remotes[port.ip/32] = port.nodeIP` for ports on other nodes. VPC
   pod reachability. (`Port.spec.nodeIP` is filled by the plugin from the agent
   state, so no node-name→IP lookup is needed.) A **local** port turning
