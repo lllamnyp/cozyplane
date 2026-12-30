@@ -366,7 +366,8 @@ func floatContends(cur, next floatBinding) bool {
 // SetFloating records the 1:1 mapping in both directions: floating[publicIP] =
 // {net, VPC IP} for inbound DNAT, and floating_egress[{net, VPC IP}] = publicIP
 // for the pod's outbound SNAT. net is the target pod's network id (its VNI). No
-// conntrack — the datapath is stateless in both directions.
+// conntrack — the datapath is stateless in both directions. If publicIP was
+// mapped to another target, that target's outbound entry is removed.
 func (m *Manager) SetFloating(publicIP, vpcIP string, net_ uint32) error {
 	pub, err := addr128Str(publicIP)
 	if err != nil {
@@ -376,7 +377,19 @@ func (m *Manager) SetFloating(publicIP, vpcIP string, net_ uint32) error {
 	if err != nil {
 		return fmt.Errorf("vpc IP: %w", err)
 	}
-	if err := m.objs.Floating.Put(&pub, &overlayBridgeEp{Net: net_, VpcIp: vpc}); err != nil {
+	ep := overlayBridgeEp{Net: net_, VpcIp: vpc}
+	// The address moved: its previous target must stop sending from it.
+	var prev overlayBridgeEp
+	if err := m.objs.Floating.Lookup(&pub, &prev); err == nil && (prev.Net != ep.Net || prev.VpcIp != ep.VpcIp) {
+		key := overlayLocalKey{Net: prev.Net, Ip: prev.VpcIp}
+		var cur overlayAddr128
+		if err := m.objs.FloatingEgress.Lookup(&key, &cur); err == nil && cur == pub {
+			if err := m.objs.FloatingEgress.Delete(&key); err != nil && !isNotExist(err) {
+				return fmt.Errorf("del stale floating egress %s: %w", publicIP, err)
+			}
+		}
+	}
+	if err := m.objs.Floating.Put(&pub, &ep); err != nil {
 		return fmt.Errorf("set floating %s: %w", publicIP, err)
 	}
 	if err := m.objs.FloatingEgress.Put(&overlayLocalKey{Net: net_, Ip: vpc}, &pub); err != nil {

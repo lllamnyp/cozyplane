@@ -613,6 +613,8 @@ external address (`docs/north-south.md`). The pieces:
   neighbour resolution for the destination). This one path covers both a reply to
   an inbound connection *and* a connection the pod originates — the mapping is a
   stateless 1:1 bijection either way (which is why `float_ct` is gone). The
+  agent keeps it a bijection when an address moves to another target: writing
+  the new mapping removes the previous target's reverse entry. The
   redirect matters: the reply would otherwise face `rp_filter` and the FORWARD
   chain; `redirect_neigh` bypasses them and fills the L2 header from the
   destination's neighbour entry — the datapath's usual "don't route, deliver by
