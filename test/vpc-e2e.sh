@@ -196,6 +196,18 @@ got=$(who net0 "http://$A1F:8080/")
   || fail "north-south via the fabric IP broke (got '$got') — the bridge is programmed from the claim now"
 
 # ---------------------------------------------------------------------------
+phase "a VPC pod reaches itself by its own name"
+# kubelet maps the pod's hostname to the fabric IP in /etc/hosts.
+got=$($K -n "$NS" exec a1 -- sh -c 'curl -gs -m3 "http://$(hostname):8080/"' 2>/dev/null | tr -d "[:space:]")
+[ "$got" = "a1" ] && pass "a1 -> its own hostname ($A1F) reaches a1" \
+  || fail "a1 does not reach itself by its hostname (got '$got')"
+if $K -n "$NS" exec a1 -- ip -o addr 2>/dev/null | grep -qF "$A1F/"; then
+  fail "an interface of a1 carries the fabric IP $A1F"
+else
+  pass "no interface of a1 carries the fabric IP"
+fi
+
+# ---------------------------------------------------------------------------
 phase "peering"
 apply <<EOF
 apiVersion: sdn.cozystack.io/v1alpha1

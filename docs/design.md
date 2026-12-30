@@ -500,7 +500,9 @@ CRDs (sketch):
 
 - **`status.podIP` semantics for tenant pods**: confirm nothing in the stack
   assumes the pod can *originate* from `status.podIP` (it can't — that address is
-  node-side only). Audit operators that reverse-connect.
+  node-side only). Audit operators that reverse-connect. A pod connecting to
+  *itself* by its hostname, which `/etc/hosts` maps to `status.podIP`, works
+  ([internals.md](internals.md) § "The dual-address bridge").
 - **Conntrack scale** for the per-pod bridge across many probes/connections.
 - **Geneve identity TLV** interop and offload support on target NICs.
 - **Gateway HA for the pool-less fallback.** Largely *closed*: a `VPCGateway` with

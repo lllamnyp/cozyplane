@@ -367,7 +367,32 @@ the tenant's `to_pod` admits the off-VPC source.
 A VPC pod has two addresses: its `status.podIP` is a unique **fabric** IP from
 the node pod CIDR (allocated by host-local, reachable cluster-wide over the
 default overlay), while its interface carries the **VPC** (tenant) IP. The fabric
-IP is a node-side handle, never configured inside the pod.
+IP is a node-side handle, never configured on an interface inside the pod.
+
+**The pod reaches itself by its own name.** kubelet writes `status.podIP` next to
+the pod's hostname in `/etc/hosts`, so a process that connects to its own hostname
+connects to the fabric IP. At ADD the CNI plugin makes that address local to the
+pod with one route, `local <fabricIP> dev lo table local`. Such a connection stays
+on the pod's loopback and never reaches the datapath.
+
+- No interface carries the address, so software that lists interface addresses
+  still finds only the VPC IP, and the source of everything the pod sends out is
+  still the VPC IP.
+- Nobody else gains a way in: `to_pod` rewrites the fabric IP to the VPC IP before
+  a packet enters the pod.
+- The listener has to accept the address, as one bound to all addresses does. One
+  bound to the VPC IP alone does not answer on the fabric IP. One bound to the pod's
+  hostname answers only the pod itself, because everyone else's packets arrive on
+  the VPC IP; the kernel refuses that bind for IPv6.
+- Over IPv6, UDP to the pod's own name works only if the server replies from the
+  address it was asked on. Otherwise the reply leaves from another address of the pod,
+  and a connected client does not accept it.
+- When the fabric IP falls inside a range of one of the pod's VPCs, the route is not
+  added: inside the VPC that address may belong to another pod. A peered VPC's range
+  is not checked, so a pod does not reach the one peer address equal to its own
+  fabric IP.
+- The route is added at ADD only. A pod created by an older plugin gets it when it is
+  recreated.
 
 The translation is **eBPF NAT** — no iptables, no fwmark, no policy routing.
 The datapath keeps its own small connection table (`ct_fwd`/`ct_rev`, LRU

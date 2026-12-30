@@ -327,7 +327,9 @@ The CNI result reports the **fabric IP** as the pod's IP — so `status.podIP`,
 Endpoints, and Services are cluster-unique and probe-able — **while the pod's
 interface inside the netns carries the VPC IP**. This divergence is deliberate
 and is exactly what hides the fabric (`kubectl get pod -o wide` shows the fabric
-IP; `ip addr` inside the pod shows the VPC IP).
+IP; `ip addr` inside the pod shows the VPC IP). The pod still answers to its own
+fabric IP, which its `/etc/hosts` names, through a local route and not an address
+([internals.md](internals.md) § "The dual-address bridge").
 
 The risk: some runtimes assume the reported sandbox IP is actually configured on
 the pod interface. **We must validate that containerd/CRI-O accept a reported pod
