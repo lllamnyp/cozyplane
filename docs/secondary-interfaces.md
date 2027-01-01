@@ -75,9 +75,19 @@ It does **not** get:
 - cluster DNS steering — a query sent from a secondary interface is not
   rewritten to the pod's fabric address; resolve through `eth0`;
 - IPv6 Router Advertisements — the responder serves primary interfaces, since
-  an RA would also install a default route;
-- a floating IP — `FloatingIP` on a secondary interface's address is not
-  supported yet.
+  an RA would also install a default route.
+
+A `FloatingIP` on a secondary interface's address is not refused, and has not
+been validated. It matches its target by VPC and address alone, so it becomes
+`Ready` like any other. Whether the public address then answers is left to two
+things nothing checks:
+
+- the VPC's default RouteTable must route to `internet`, because that is the
+  table a secondary interface gets, and a floating address translates replies
+  under an `internet` route only;
+- the guest must send replies out of the secondary interface, by policy routing
+  on the source address, because its default route is on `eth0` and a packet
+  leaving `eth0` with another interface's address is dropped.
 
 ## Traffic
 
@@ -163,7 +173,9 @@ never by its VPC.
 - Each secondary address is its own `Port`, labelled
   `sdn.cozystack.io/pod-interface: <interface>`, with the interface's MAC.
   Anything that targets an address in the VPC can target it: a `FloatingIP` on
-  it gives the pod a further public address.
+  it gives the pod a further public address. For an address on a secondary
+  interface, see the limits on a `FloatingIP` under
+  [What a secondary interface gets](#what-a-secondary-interface-gets).
 - On the primary interface, replies leave by the default route through the
   interface the address is on, so the guest needs no policy routing. To
   originate from a secondary address the guest picks it as the source.
