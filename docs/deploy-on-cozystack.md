@@ -86,7 +86,7 @@ kube-apiserver, but with no kube-proxy the `kubernetes.default` ClusterIP
 the agent must dial a *real* apiserver endpoint, not the ClusterIP. On Talos
 that is **KubePrism** (a node-local apiserver load balancer at `localhost:7445`);
 `values-talos.yaml` sets `kubeApiServer.{host,port}` to it, wired into the agent
-and responder as `KUBERNETES_SERVICE_HOST/PORT`. On a non-Talos cluster, point
+and `cozyplane-dns` as `KUBERNETES_SERVICE_HOST/PORT`. On a non-Talos cluster, point
 `kubeApiServer` at whatever node-local apiserver reachability you have (e.g. a
 per-node HAProxy, or a control-plane VIP). Leave it empty only where a service
 proxy already serves the ClusterIP at agent start. Any of the forms in
@@ -100,7 +100,7 @@ persistent-etcd follow-up.
 
 ## Reaching the API server
 
-`kubeApiServer.{host,port}` (cozyplane chart, agent + responder) and
+`kubeApiServer.{host,port}` (cozyplane chart, agent + `cozyplane-dns`) and
 `apiServerURL` (cozyplane-kpr chart) name the apiserver the hostNetwork
 components dial before any ClusterIP is served. Supported host forms:
 
@@ -117,11 +117,11 @@ certificate must name the host as written.
 
 The hostname never resolves through the cluster DNS: its ClusterIP is served
 by cozyplane-kpr and its pods are networked by the agent, so neither is up
-when these components start. Both DaemonSets run `dnsPolicy: Default`, so the
+when these components start. These DaemonSets run `dnsPolicy: Default`, so the
 name resolves exactly as it does for the kubelet: the node's `/etc/hosts`,
 then the resolvers the kubelet is configured with. Until the name resolves
-and the apiserver answers, the agent and responder log and retry with backoff
-(1 s doubling to 30 s); kpr retries for a minute and then exits for the
+and the apiserver answers, the agent logs and retries with backoff (1 s doubling
+to 30 s), as does `cozyplane-dns`; kpr retries for a minute and then exits for the
 kubelet to restart it.
 
 ## Install

@@ -262,12 +262,12 @@ split-horizon resolver already gives).
   - [x] Increment 3 — v6 guest autoconfiguration: userspace RA (M=1) + per-veth DHCPv6 server in the agent handing out the exact pinned `/128` (Linux ignores a /128 PIO — vm-provisioning.md Q2 answered empirically), closes [#8](../../issues/8) for addresses; the v6-VPC-on-v4-cluster *DNS transport* still waits on cross-family (e2e: RA route received + the stock DHCPv6 client leased the pinned address)
 - [x] **Reserved VPC address ranges** — [design.md](design.md) §3 "VPC address ranges". The apiserver refuses a new VPC that overlaps one. Prerequisite of VPC DNS below
 - [ ] **VPC DNS on an address of its own** — **design: [vpc-dns.md](vpc-dns.md)**. VPC pods use `169.254.169.253` instead of the cluster DNS address
-  - [x] The address in the datapath, answered by the resolver in the agent pod. Tested on the compiled object and, for IPv4, on a real cluster with a socket load balancer
-  - [ ] The `cozyplane-dns` DaemonSet
-  - [ ] Resolver hardening: cache, limits, reply size, operator-set upstreams
+  - [x] The address in the datapath, answered by the per-node resolver. Tested on the compiled object and, for IPv4, on a real cluster with a socket load balancer
+  - [x] `cozyplane-dns`: CoreDNS with our plugin in a DaemonSet of its own, a cache and a query limit per VPC, bounded reply size, operator-set upstreams. **dev4-validated** (IPv4): no lookup lost while it and the agent rolled
   - [ ] Refusal of a VPC on `hostNetwork`
   - [ ] Default: a `MutatingAdmissionPolicy` points new VPC pods at it
   - [ ] Webhook, soon after: the same for pods that name only a PortClaim, and for Kubernetes before 1.36
+  - [ ] A count per VPC of queries that still use the interception, and a warning event on pods that will
   - [ ] Interception of the cluster DNS address off by default, then deleted
 - [ ] Name-based addressing / system-view DNS re-point — judgement pending: demo act 7 (`demo/07-dns.sh`) shows what the split-horizon resolver already does; decide from there whether anything beyond it is wanted. (The old `control-plane.md` §5 pointer described the superseded /migrate-era system-view DNS.)
 - [x] **Secondary interfaces: a pod or VM in several VPCs** — [secondary-interfaces.md](secondary-interfaces.md). The CNI attaches the VPCs listed in `k8s.v1.cni.cncf.io/networks` natively (no Multus, no NetworkAttachmentDefinition), reports them in `network-status`, pins them with PortClaims and cuts each over on live migration. Unit-tested and **dev4-validated** (pod level: both directions, isolation, refusals, announcement cutover, teardown, agent restart, binding revocation; KubeVirt 1.9 VM in two VPCs: both addresses over DHCP, kept across stop/start and a live migration). The phase in `test/e2e.sh` passes on kind, map recreation included. Out of this step: forwarding between interfaces, more than one interface per VPC, hot-plug, floating IPs on a secondary interface.

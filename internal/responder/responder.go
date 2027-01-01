@@ -14,19 +14,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package responder implements the split-horizon DNS resolver for VPC pods
-// (docs/services-in-vpc.md). The datapath steers a VPC pod's query to the
-// cluster DNS address here, rewriting its source to the pod's fabric IP —
-// the per-Port handle the resolver keys the tenant view on.
+// Package responder holds what cozyplane-dns knows about cluster names: which
+// VPC a query comes from, and what that VPC may resolve (docs/services-in-vpc.md).
 //
-// Resolution is kube-dns-parity in shape, tenant-scoped in content:
-//
-//   - Cluster-domain names are answered authoritatively, never forwarded:
-//     a headless Service annotated into the querier's VPC resolves to its
-//     backends' VPC IPs (A/AAAA, per-hostname records, SRV); every other
-//     cluster-domain name is NXDOMAIN. Not forwarding these prevents probing
-//     other tenants' existence and never hands out dead-end ClusterIPs.
-//   - Everything else defers to the node's upstream resolvers.
+// A Service attached to the querier's VPC, or to a peer of it, resolves to VPC
+// addresses. Every other cluster-domain name is NXDOMAIN, so that a tenant
+// cannot probe for others.
 package responder
 
 import (
@@ -34,7 +27,6 @@ import (
 	"net"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/miekg/dns"
 	corev1 "k8s.io/api/core/v1"
@@ -76,41 +68,20 @@ type State interface {
 	EndpointVIPFor(ns, name string, vpc sdnv1alpha1.VPCRef) net.IP
 }
 
-// Resolver serves the per-net DNS view.
+// Resolver answers cluster-domain names.
 type Resolver struct {
-	Domain    string   // cluster domain, e.g. "cluster.local"
-	Upstreams []string // "host:port" forwarders for non-cluster names
-	State     State
+	Domain string // cluster domain, e.g. "cluster.local"
+	State  State
 }
 
-// ServeDNS implements dns.Handler.
-func (r *Resolver) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
-	if len(req.Question) != 1 {
-		r.reply(w, req, r.refused(req))
-		return
-	}
+// Answer returns the reply to a cluster-domain question from port's VPC, or nil for any other name.
+func (r *Resolver) Answer(req *dns.Msg, port *sdnv1alpha1.Port) *dns.Msg {
 	q := req.Question[0]
 	qname := strings.ToLower(q.Name)
-
-	host, _, err := net.SplitHostPort(w.RemoteAddr().String())
-	if err != nil {
-		r.reply(w, req, r.refused(req))
-		return
+	if !dns.IsSubDomain(dns.Fqdn(r.Domain), qname) {
+		return nil
 	}
-	port := r.State.PortByFabricIP(canonIP(host))
-	if port == nil {
-		// Not a datapath-steered VPC query (someone dialed the node address
-		// directly): refuse rather than leak any view.
-		r.reply(w, req, r.refused(req))
-		return
-	}
-
-	zone := dns.Fqdn(r.Domain)
-	if dns.IsSubDomain(zone, qname) {
-		r.reply(w, req, r.authoritative(req, q, qname, port))
-		return
-	}
-	r.forward(w, req)
+	return r.authoritative(req, q, qname, port)
 }
 
 // authoritative answers a cluster-domain name for the querying Port's VPC.
@@ -340,38 +311,10 @@ func containsVPC(refs []sdnv1alpha1.VPCRef, want sdnv1alpha1.VPCRef) bool {
 	return slices.Contains(refs, want)
 }
 
-// forward relays a non-cluster name to the node's upstream resolvers over the
-// same transport the client used, returning the first response.
-func (r *Resolver) forward(w dns.ResponseWriter, req *dns.Msg) {
-	proto := "udp"
-	if _, ok := w.RemoteAddr().(*net.TCPAddr); ok {
-		proto = "tcp"
-	}
-	c := &dns.Client{Net: proto, Timeout: 3 * time.Second}
-	for _, up := range r.Upstreams {
-		in, _, err := c.Exchange(req.Copy(), up)
-		if err != nil || in == nil {
-			continue
-		}
-		in.Id = req.Id
-		r.reply(w, req, in)
-		return
-	}
-	m := new(dns.Msg)
-	m.SetRcode(req, dns.RcodeServerFailure)
-	r.reply(w, req, m)
-}
-
 func (r *Resolver) nxdomain(m *dns.Msg) *dns.Msg {
 	m.Rcode = dns.RcodeNameError
 	m.Answer = nil
 	m.Ns = []dns.RR{r.soa()}
-	return m
-}
-
-func (r *Resolver) refused(req *dns.Msg) *dns.Msg {
-	m := new(dns.Msg)
-	m.SetRcode(req, dns.RcodeRefused)
 	return m
 }
 
@@ -389,19 +332,6 @@ func (r *Resolver) soa() dns.RR {
 		Expire:  86400,
 		Minttl:  ttl,
 	}
-}
-
-// reply writes m, truncating UDP responses to the client's advertised size.
-func (r *Resolver) reply(w dns.ResponseWriter, req *dns.Msg, m *dns.Msg) {
-	if _, ok := w.RemoteAddr().(*net.UDPAddr); ok {
-		size := dns.MinMsgSize
-		if opt := req.IsEdns0(); opt != nil {
-			size = int(opt.UDPSize())
-		}
-		m.Truncate(size)
-	}
-	m.Compress = true
-	_ = w.WriteMsg(m)
 }
 
 // canonIP normalizes a textual IP to its canonical form so map lookups match

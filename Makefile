@@ -25,10 +25,12 @@ fmt: ## Run go fmt against code.
 .PHONY: vet
 vet: ## Run go vet against code.
 	go vet ./...
+	go -C dns vet ./...
 
 .PHONY: test
 test: fmt vet ## Run Go unit tests.
 	go test ./...
+	go -C dns test ./...
 
 ##@ Build
 
@@ -36,4 +38,4 @@ test: fmt vet ## Run Go unit tests.
 build: fmt vet ## Build all binaries.
 	go build -o bin/cozyplane-apiserver ./cmd/apiserver
 	go build -o bin/sdn-controller ./cmd/sdn-controller
-	go build -o bin/cozyplane-responder ./cmd/responder
+	go -C dns build -o ../bin/cozyplane-dns .

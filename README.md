@@ -139,6 +139,7 @@ address form, etc.) live in [CLAUDE.md](CLAUDE.md).
 bpf/            eBPF datapath (C, CO-RE) — tc classifier + maps; compiled object is committed and go:embed'd
 datapath/       Go: load/pin eBPF, manage Geneve + maps, program bridges/locals/remotes/floating/peers
 cmd/cni/        CNI plugin binary (per-pod ADD/DEL; VPC attach, PortClaim bind)
+dns/            cozyplane-dns, the DNS resolver for VPC pods: CoreDNS with our plugin (separate module)
 cmd/agent/      node agent DaemonSet (loads datapath, watches Nodes/VPCs/Ports/…)
 cmd/sdn-controller/  controllers: VNI assignment, peering, floating IPs, live-migration cutover/GC
 cmd/apiserver/  aggregated API server — serves the sdn.cozystack.io API
@@ -149,7 +150,7 @@ pkg/apiserver/  aggregated apiserver framework
 pkg/registry/   REST storage for the apiserver
 pkg/generated/  generated clientset/informers/listers/openapi
 config/crd/     generated CRDs (the prototype serving path, alongside the aggregated server)
-deploy/         DaemonSet, controller Deployment, RBAC
+deploy/         agent and cozyplane-dns DaemonSets, controller, apiserver, RBAC
 chart/          four Helm charts: cozyplane, -kpr, -apiserver, -cilium-crds (docs/packaging.md)
 packages/packagesources/  Cozystack PackageSource manifests that serve chart/ straight from git
 test/           kind cluster config + e2e suite

@@ -78,6 +78,9 @@ kubectl apply -f config/crd/
 # the node agent (DaemonSet) — brings up the default network; nodes go Ready
 kubectl apply -f deploy/agent.yaml
 
+# the DNS resolver for VPC pods (DaemonSet)
+kubectl apply -f deploy/dns.yaml
+
 # the controller (assigns each VPC a network id)
 kubectl apply -f deploy/controller.yaml
 
@@ -110,6 +113,7 @@ Verify the base is healthy:
 ```bash
 kubectl get nodes                                   # all Ready
 kubectl -n kube-system get pods -l app=cozyplane-agent   # one per node, Running
+kubectl -n kube-system get pods -l app=cozyplane-dns     # one per node, Ready
 kubectl -n kube-system get pods -l k8s-app=kube-dns      # CoreDNS Ready
 ```
 

@@ -75,6 +75,28 @@ jobs:
       - name: cross-compile arm64
         run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go -C kpr build -o /dev/null .
 
+  # dns/ is a separate module too, and replaces the main one with this tree.
+  dns:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: dns/go.mod
+          cache-dependency-path: dns/go.sum
+
+      - name: go vet
+        run: go -C dns vet ./...
+
+      - name: go test
+        run: go -C dns test -race ./...
+
+      - name: go mod tidy
+        run: go -C dns mod tidy -diff
+
+      - name: cross-compile arm64
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go -C dns build -o /dev/null .
+
   helm:
     runs-on: ubuntu-latest
     steps:

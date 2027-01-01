@@ -34,6 +34,10 @@ kind_up() {
   $K -n kube-system patch ds cozyplane-kpr --type=json -p \
     "[{\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args\",\"value\":[\"--k8s-api-server-urls=https://${cpip}:6443\"]}]" >/dev/null
   $K -n kube-system rollout status ds/cozyplane-kpr --timeout=240s || return 1
+  # Before the tenant API exists: cozyplane-dns must be ready without it, or a
+  # Helm install that waits for this release could never reach the apiserver's.
+  sed "s#ghcr.io/lllamnyp/cozyplane:dev#${IMAGE}#g" "$ROOT/deploy/dns.yaml" | $K apply -f - >/dev/null
+  $K -n kube-system rollout status ds/cozyplane-dns --timeout=120s || return 1
   # The tenant kinds are served only by the aggregated apiserver; they have no
   # CRDs (docs/api-groups.md). deploy/apiserver.yaml self-signs and runs a
   # single ephemeral etcd, so it needs neither cert-manager nor an etcd operator.
@@ -43,4 +47,5 @@ kind_up() {
   $K get vpcs.sdn.cozystack.io >/dev/null || { echo "the sdn.cozystack.io group is not served"; return 1; }
   sed "s#ghcr.io/lllamnyp/cozyplane:dev#${IMAGE}#g" "$ROOT/deploy/controller.yaml" | $K apply -f - >/dev/null
   $K -n kube-system rollout status deploy/cozyplane-controller --timeout=180s || return 1
+  $K -n kube-system rollout status ds/cozyplane-dns --timeout=120s || return 1
 }

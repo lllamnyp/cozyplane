@@ -54,6 +54,9 @@ shared address would be ambiguous).
   map, `Port` → remote VPC pod /32s, `VPCPeering` → the peers map. It depends
   only on the **core** API for the default network, so it can bootstrap before
   the VPC API exists.
+- **`cozyplane-dns`** (`dns/`, DaemonSet, `hostNetwork`, no capabilities). The DNS
+  resolver for VPC pods: CoreDNS with a plugin that answers from the querying
+  VPC's point of view ([vpc-dns.md](vpc-dns.md) §5).
 - **`cozyplane` CNI plugin** (`cmd/cni`, invoked by kubelet per pod). Sets up the
   pod's veth, allocates the IP, programs the per-veth network id, and attaches
   the classifier. Two paths: default (host-local IPAM) and VPC (claim a `Port`).
@@ -497,20 +500,22 @@ ClusterIP, so the behaviour is unchanged (LRU eviction falls back to
 `dns_ips`).
 
 The rewritten **fabric source doubles as the per-Port identity handle**: the
-responder (`cmd/responder`, an unprivileged second container in the agent
-DaemonSet) maps it to the querying Port and answers that VPC's view —
+resolver (`cozyplane-dns`, CoreDNS with the plugin in `dns/`, a DaemonSet of its
+own; [vpc-dns.md](vpc-dns.md) §5) maps it to the querying Port and answers that VPC's view —
 annotation-attached headless Services resolve to backend **VPC IPs**
 (A/AAAA/per-hostname/SRV), services attached to an *actively peered* VPC
 (a Ready `VPCPeering` half; peered CIDRs are disjoint, so the answers are
 unambiguous and natively reachable) resolve the same way, every other
 cluster-domain name is authoritative NXDOMAIN (never forwarded: other tenants
 stay unprovable, and cluster ClusterIPs would be dead ends anyway), and
-non-cluster names forward to the node's own upstreams. The agent publishes
+non-cluster names go to the node's own upstreams, or to those the operator
+sets, through a cache per VPC. The agent publishes
 `dns_ips` from the `kube-system/kube-dns` Service (`--cluster-dns` overrides,
-`--vpc-dns=false` disables); the responder autodetects the cluster domain
+`--vpc-dns=false` disables); the resolver autodetects the cluster domain
 by asking the `kube-dns` ClusterIP for the PTR record of the `kubernetes`
 Service, once its informers have synced (which waits for the aggregated
-apiserver) and before it binds its sockets; `CLUSTER_DOMAIN` overrides.
+apiserver) and before it binds its sockets; the chart's `clusterDomain`
+overrides.
 
 ### ServiceVIPs (ClusterIP inside a VPC)
 
@@ -811,13 +816,13 @@ network, nodes go Ready) → CoreDNS / controller / workloads → VPC API usable
 
 **Nothing before CoreDNS resolves through the cluster DNS.** CoreDNS needs the
 agent (it is a pod-network pod), and its ClusterIP needs kpr, so a bootstrap
-component that resolved a name through it would wait on itself. The agent and
-kpr DaemonSets run `dnsPolicy: Default`: their resolv.conf is the node's and
+component that resolved a name through it would wait on itself. The agent,
+`cozyplane-dns` and kpr DaemonSets run `dnsPolicy: Default`: their resolv.conf is the node's and
 their `/etc/hosts` the kubelet's copy of the node's, so an apiserver hostname
-resolves as it does for the kubelet. The first API call (the agent's own Node,
-the responder's node addresses) retries with backoff instead of exiting, so an
+resolves as it does for the kubelet. The agent's first API call, for its own
+Node, retries with backoff instead of exiting, so an
 apiserver that is not yet reachable or resolvable delays startup rather than
-crash-looping it. The responder's one use of the cluster DNS, detecting the
+crash-looping it. `cozyplane-dns`'s one use of the cluster DNS, detecting the
 cluster domain, waits until the aggregated apiserver serves (§3, "VPC DNS
 steering").
 
@@ -1186,6 +1191,7 @@ datapath/                  Go wrapper around the eBPF datapath
 
 cmd/cni/main.go            CNI plugin (ADD/DEL/CHECK), default/VPC/gateway paths
 cmd/agent/main.go          node agent: datapath bring-up + sdn API watches
+dns/                       cozyplane-dns: CoreDNS with our plugin, a Go module of its own
 cmd/gateway/main.go        per-VPC egress gateway (forward + filter + SNAT)
 cmd/sdn-controller/main.go controller-runtime manager
 cmd/apiserver/main.go      aggregated API server entrypoint (scaffolded)
@@ -1193,6 +1199,8 @@ cmd/apiserver/main.go      aggregated API server entrypoint (scaffolded)
 internal/controller/sdn/   VPCReconciler (VNI assignment), VPCBindingReconciler
                            (revocation reap), VPCPeeringReconciler (status),
                            GatewayReconciler (egress gateway Deployments)
+internal/responder/        what a VPC may resolve, and which VPC is asking (used by dns/)
+internal/nodeaddr/         the node addresses the agent and cozyplane-dns agree on
 internal/retry/            retry a startup step (first API call) with backoff
 internal/cmd/server/       aggregated apiserver options/wiring (start.go)
 internal/setup/            apiserver group registration + openapi merge
@@ -1204,7 +1212,7 @@ pkg/registry/               REST storage (vpc, vpcbinding, vpcpeering, port)
 pkg/generated/sdn/          generated clientset/informers/listers/openapi
 
 config/crd/                 generated CRDs (how VPC/Port are served today)
-deploy/                     agent DaemonSet, controller Deployment, RBAC
+deploy/                     agent and cozyplane-dns DaemonSets, controller, apiserver, RBAC
 hack/                       codegen scripts; Makefile drives generate/build
 ```
 

@@ -159,10 +159,8 @@ metadata:
 of its own, `169.254.169.253`. [vpc-dns.md](vpc-dns.md) is the design for making
 that the default and for deleting the interception of the cluster DNS address.*
 
-A per-node responder, **the same process as the metadata responder** in
-[vm-provisioning.md](vm-provisioning.md) (decided in review): one node-local,
-less-privileged-than-the-agent service with two listeners (DNS + metadata
-HTTP), sharing the datapath steering and the per-net source identification.
+A per-node resolver, `cozyplane-dns` ([vpc-dns.md](vpc-dns.md) §5), less
+privileged than the agent.
 
 - `from_pod` intercepts `dst == cluster DNS IP, port 53` from VPC pods and
   redirects to the node-local resolver, identifying the querying net the same
@@ -183,13 +181,13 @@ HTTP), sharing the datapath steering and the per-net source identification.
   NXDOMAIN.
 - **The cluster domain is autodetected** from the cluster DNS's PTR record for
   the `kubernetes` Service (`kubernetes.default.svc.<domain>`), which the
-  Kubernetes DNS spec requires. The responder asks once its informers sync,
+  Kubernetes DNS spec requires. The resolver asks once its informers sync,
   which waits for the aggregated apiserver; no VPC pod can query before that,
   and the cluster DNS is up well before it. The `clusterDomain` chart value
   overrides, and is required where the cluster DNS serves no reverse zones.
 - **Everything else defers upstream, kube-dns-style** (decided in review):
   non-cluster names forward to the node's upstream resolvers — the same
-  upstreams kube-dns itself uses — from day one. A deliberate, documented
+  upstreams kube-dns itself uses — or to those in the `dns.upstreams` chart value. A deliberate, documented
   system service, like metadata; not an isolation hole: answers are data,
   reachability still requires an egress path.
 
@@ -269,13 +267,12 @@ etcd pods (or VM-hosted members) in `vpc-a`, Services annotated into the VPC:
 ## Increments
 
 1. **Resolver + headless + upstream forwarding** — per-node split-horizon
-   resolver (shared with metadata), DNS interception in `from_pod`, headless
+   resolver, DNS interception in `from_pod`, headless
    answers as VPC IPs, non-cluster names forwarded upstream. Already unblocks
    etcd *peer* traffic and all name-based intra-VPC addressing. kind-testable.
    **Implemented and validated on the dev cluster (2026-07-06)** — `dns_steer`/`dns_return`
    in the datapath (the pod's fabric IP is the rewritten source and the
-   per-Port identity handle), `cmd/responder` as an unprivileged second
-   container in the agent DaemonSet, e2e-covered on kind (kube-proxy) and
+   per-Port identity handle), an unprivileged resolver on each node, e2e-covered on kind (kube-proxy) and
    validated on the dev cluster (Talos + Cilium KPR): headless answers as VPC IPs with
    same-node and cross-node delivery, per-hostname records, UDP + TCP, upstream
    forwarding via the node resolvers, authoritative NXDOMAIN across tenants,
@@ -337,8 +334,7 @@ etcd pods (or VM-hosted members) in `vpc-a`, Services annotated into the VPC:
 - **Resolver scope**: kube-dns-parity — authoritative for the cluster domain
   (answer or NXDOMAIN, never forward), everything else defers to the upstream
   forwarder, from day one.
-- **Responder packaging**: one per-node process serves both split-horizon DNS
-  and the metadata endpoint.
+- **Resolver packaging**: a DaemonSet of its own ([vpc-dns.md](vpc-dns.md) §5).
 - **Ordering**: confirmed — this draft precedes all KPR work; increment 1 is
   the first shippable slice.
 

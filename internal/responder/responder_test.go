@@ -96,27 +96,12 @@ func testResolver() *Resolver {
 	return &Resolver{Domain: "cluster.local", State: st}
 }
 
-type fakeWriter struct {
-	dns.ResponseWriter
-	remote net.Addr
-	msg    *dns.Msg
-}
-
-func (w *fakeWriter) RemoteAddr() net.Addr        { return w.remote }
-func (w *fakeWriter) WriteMsg(m *dns.Msg) error   { w.msg = m; return nil }
-func (w *fakeWriter) LocalAddr() net.Addr         { return &net.UDPAddr{} }
-func (w *fakeWriter) Write(b []byte) (int, error) { return len(b), nil }
-
+// query returns the answer to the pod at from, nil if the name is not a cluster name.
 func query(t *testing.T, r *Resolver, from string, name string, qtype uint16) *dns.Msg {
 	t.Helper()
 	req := new(dns.Msg)
 	req.SetQuestion(dns.Fqdn(name), qtype)
-	w := &fakeWriter{remote: &net.UDPAddr{IP: net.ParseIP(from), Port: 40000}}
-	r.ServeDNS(w, req)
-	if w.msg == nil {
-		t.Fatalf("no reply written for %s", name)
-	}
-	return w.msg
+	return r.Answer(req, r.State.PortByFabricIP(from))
 }
 
 func answers(m *dns.Msg) []string {
@@ -212,22 +197,9 @@ func TestClusterDomainNeverForwarded(t *testing.T) {
 	}
 }
 
-func TestUnknownSourceRefused(t *testing.T) {
-	m := query(t, testResolver(), "10.9.9.9", "etcd.team-a.svc.cluster.local", dns.TypeA)
-	if m.Rcode != dns.RcodeRefused {
-		t.Fatalf("want REFUSED for a non-steered source, got %v", dns.RcodeToString[m.Rcode])
-	}
-}
-
-func TestExternalNameForwarded(t *testing.T) {
-	// No upstreams configured: the forward path must SERVFAIL — anything but
-	// an authoritative NXDOMAIN proves the name left the cluster zone.
-	m := query(t, testResolver(), "10.244.1.5", "example.com", dns.TypeA)
-	if m.Rcode != dns.RcodeServerFailure {
-		t.Fatalf("want SERVFAIL (no upstreams), got %v", dns.RcodeToString[m.Rcode])
-	}
-	if m.Authoritative {
-		t.Fatalf("external name must not be answered authoritatively")
+func TestExternalNameIsNotAnswered(t *testing.T) {
+	if m := query(t, testResolver(), "10.244.1.5", "example.com", dns.TypeA); m != nil {
+		t.Fatalf("got %v, want no answer", m)
 	}
 }
 

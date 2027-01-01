@@ -1,8 +1,7 @@
 # VPC DNS: a resolver address of its own
 
-**Status: the address is served (§3); the rest is not built.** Pods are not pointed
-at it yet, and the resolver is still a container of the agent pod. What runs today
-is described in [services-in-vpc.md](services-in-vpc.md) ("DNS — split-horizon
+**Status: the address is served (§3) by `cozyplane-dns` (§5); the rest is not
+built.** Pods are not pointed at the address yet. What they use today is described in [services-in-vpc.md](services-in-vpc.md) ("DNS — split-horizon
 resolver") and [internals.md](internals.md) ("VPC DNS steering").
 
 A VPC pod's `resolv.conf` names the cluster DNS address, which does not exist
@@ -41,7 +40,7 @@ A fixed address that is not a Service has none of these problems.
 | DNS servers chosen per VPC | No. A tenant that wants its own server sets `dnsPolicy: None` |
 | Node search domains | Not inherited by a VPC pod |
 | VPC pod with `hostNetwork` | Rejected |
-| Where the resolver runs | Its own DaemonSet |
+| The resolver | CoreDNS with a plugin of our own, in its own DaemonSet |
 
 ## 3. Address and datapath
 
@@ -72,7 +71,7 @@ were reserved can shadow the resolver.
 **Return, in `to_pod`.** A packet from the node address and port 15354 gets the
 resolver address and port 53 as its source and the pod's VPC IP as its
 destination. The original address is a constant, so there is no `dns_ct` lookup.
-The separate port keeps the two paths apart while both exist, and lets the
+The separate port keeps the two paths apart while both exist, and will let the
 resolver count legacy queries per VPC (§7) without a new map.
 
 The rewrite to the fabric IP remains necessary. VPC addresses overlap between
@@ -253,34 +252,67 @@ kubelet or KubeVirt.
 
 ## 5. The resolver
 
-It stays the current program, moved and hardened.
+`cozyplane-dns` is CoreDNS with a plugin of our own, `cozyplane`, in a Go module
+of its own (`dns/`) so that CoreDNS's dependencies stay out of the main one. For
+each query the plugin:
 
-**Its own DaemonSet**, `cozyplane-dns`. Today it is a container in the agent
-pod, so replacing the agent stops DNS on that node, and a VPC pod has no other
-resolver to fall back to.
+1. finds the pod, and so the VPC, by the fabric IP in the query's source, and
+   refuses a query from any other address;
+2. answers a name in the cluster domain itself;
+3. passes any other name through that VPC's cache to CoreDNS's `forward` plugin.
+
+**One cache per VPC.** CoreDNS's `cache` plugin keys an answer by the question
+alone, so one shared instance would give a VPC the answers of another. The
+plugin keeps an unmodified instance for each VPC instead.
+
+- It holds 1024 positive and 1024 negative answers of at most 4096 bytes each,
+  measured in memory: a crafted answer can take 16 times as much there as on the
+  wire. A larger answer is passed on but not kept. A full cache takes about 1 MB
+  with ordinary answers and 10 MB at worst.
+- A node keeps the caches of the 32 VPCs that queried last, so at most 320 MB. A
+  VPC without a cache loses nothing but speed: its lookups go upstream.
+- It is dropped when the VPC has not queried for an hour.
+- Cluster names are not cached; they come from informers.
+- The node's DNS server may have a cache of its own, as Talos's does, which all
+  VPCs on the node share. A tenant can still tell from timing that some client of
+  the node looked up a public name.
+
+**Limits.** At most 256 queries of one VPC wait for an upstream on a node; the
+next gets SERVFAIL. A UDP reply is at most 1232 bytes, even if the client
+advertises a larger buffer; a longer one is truncated and the client retries over
+TCP.
+
+The garbage collector works harder from 90% of the container's memory limit.
+
+**Known limitation.** Answers on their way from an upstream to a pod are limited
+in number, not in bytes. An answer can be 64 kB on the wire and, if crafted, 1 MB
+in memory, so a tenant that fetches enough of those at once can exhaust the
+memory of a node's resolver. It then restarts, and VPC DNS on the node stops
+meanwhile.
+
+**Upstreams.** The chart value `dns.upstreams` lists the servers for names
+outside the cluster domain, tried in order. Empty, the default, means the node's
+DNS servers. If those serve private zones, tenants can resolve the names in them,
+including from a VPC with no way out. An operator who does not want that sets the
+value.
+
+**Addresses.** It listens only on the node's first InternalIP of each family, the
+addresses the agent programs into the datapath.
+
+**Its own DaemonSet.** A VPC pod has no other resolver to fall back to, so
+replacing the agent must not stop DNS.
 
 - It rolls with `maxSurge: 1, maxUnavailable: 0`. Old and new listen together,
   which `SO_REUSEPORT` allows between processes of the same user. On SIGTERM a
-  pod stops accepting, finishes the queries it has and exits.
+  pod finishes the queries it has and exits.
 - It declares no container ports. For a `hostNetwork` pod these become host
-  ports, and the scheduler would never place the second pod. Readiness is an
-  exec probe, since a probe over the shared port could reach the other pod.
-- It stays unprivileged, and runs at `system-node-critical` priority.
-
-**Upstreams.** A chart value lists the servers for names outside the cluster
-domain. Empty, the default, means the node's DNS servers, as today. If those
-serve private zones, tenants can resolve the names in them, including from a VPC
-with no way out. An operator who does not want that sets the value.
-
-**Hardening**, needed wherever the resolver runs:
-
-- *Cache* for forwarded names, keyed by VPC. With a shared cache a tenant could
-  tell from timing and TTLs what others on the node had looked up. Cluster names
-  come from informers and need no cache.
-- *Limit* of 256 forwarded queries in flight per VPC per node; above it the
-  answer is SERVFAIL. Otherwise one VPC can exhaust the resolver for the node.
-- *UDP replies* of at most 1232 bytes, even if the client advertises a larger
-  buffer. A longer answer is truncated and the client retries over TCP.
+  ports, and the scheduler would never place the second pod.
+- Readiness is an exec probe over a unix socket, since a probe over a port could
+  reach the other pod. The pod is ready once it knows the cluster's state, or
+  while the cluster has no `sdn.cozystack.io` API: that API is installed after
+  this chart is ready, so waiting for it would block the installation.
+- It runs with no capabilities, may only read the objects it answers from, and
+  has `system-node-critical` priority.
 
 ## 6. Alternatives rejected
 
@@ -297,6 +329,12 @@ with no way out. An operator who does not want that sets the value.
 - **Setting DNS in each Cozystack chart.** Every chart has to remember it, and
   pods created by operators or by hand are missed.
 
+- **A resolver of our own.** The first one was about 400 lines around a DNS
+  library. The cache, limits and forwarding it lacked are what CoreDNS provides.
+- **CoreDNS's `view` plugin** picks a configuration by an expression over the
+  client's address. A VPC's pods have unrelated fabric IPs, so none describes a
+  VPC.
+
 ## 7. Rollout and the end of interception
 
 The address must work on every node before pods are pointed at it: a pod with the
@@ -305,9 +343,11 @@ new setting on a node with an old agent has no DNS.
 1. **Serve.** Resolver address, the `cozyplane-dns` DaemonSet, the hardening,
    and the `hostNetwork` policy. That policy can stop an existing workload with
    the combination from being recreated. The DNS policy is in the chart but off;
-   an operator can turn it on once every agent is updated. `cozyplane-dns` and
-   the container in the agent pod may listen side by side, so the container goes
-   away only after the DaemonSet is ready everywhere.
+   an operator can turn it on once every agent is updated.
+   `cozyplane-dns` replaces the resolver container of the agent pod in one
+   upgrade, so on a node whose agent is replaced first, DNS in VPCs stops until
+   `cozyplane-dns` has started there. Until this change, every replacement of an
+   agent stopped it.
 2. **Default.** The DNS policy is on by default. This is a later release than
    step 1, and an upgrade must not skip step 1.
 3. **Webhook.** It closes the policy's gaps (§4).
@@ -319,9 +359,9 @@ new setting on a node with an old agent has no DNS.
 To roll back past step 1, turn the policy off first and recreate the pods it
 changed.
 
-**Seeing who still depends on it.** The resolver counts queries per VPC on the
-legacy port. Where the DNS policy is installed, the CNI also records a warning
-event on a pod that joins a VPC with `ClusterFirst`. It resolves the PortClaim,
+**Seeing who still depends on it** (not built). The resolver will count queries
+per VPC on the legacy port. Where the DNS policy is installed, the CNI will also
+record a warning event on a pod that joins a VPC with `ClusterFirst`. It resolves the PortClaim,
 so it catches the pods the policy cannot. It needs RBAC to create events.
 
 **What still blocks step 5 once the webhook exists:** pods

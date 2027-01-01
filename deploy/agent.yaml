@@ -98,20 +98,15 @@ rules:
   - apiGroups: ["sdn.cozystack.io"]
     resources: ["floatingips"]
     verbs: ["get", "list", "watch"]
-  # ServiceVIPs: the agent programs the svc_vips datapath map from them, the
-  # resolver answers attached ClusterIP services with the VIP, and the CNI
-  # plugin counts them as used addresses when claiming a Port IP.
+  # ServiceVIPs: the agent programs the svc_vips datapath map from them, and the
+  # CNI plugin counts them as used addresses when claiming a Port IP.
   - apiGroups: ["sdn.cozystack.io"]
     resources: ["servicevips"]
     verbs: ["get", "list", "watch"]
-  # The split-horizon resolver (responder container) answers headless Services
-  # annotated into a VPC from their EndpointSlices; the agent reads the
-  # kube-system/kube-dns Service to discover the cluster DNS address.
+  # Services: cluster-DNS discovery and the LB-uplink watcher
+  # (docs/external-addresses.md §9).
   - apiGroups: [""]
     resources: ["services"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["discovery.k8s.io"]
-    resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -200,27 +195,6 @@ spec:
               mountPath: /run/cozyplane
             - name: cni-cache
               mountPath: /var/lib/cni
-        # The split-horizon DNS resolver for VPC pods (docs/services-in-vpc.md).
-        # Unprivileged: a DNS socket on the node address (reserved port 15353,
-        # reached only via the datapath's steering) and informers.
-        - name: responder
-          image: ghcr.io/lllamnyp/cozyplane:dev
-          imagePullPolicy: IfNotPresent
-          command: ["/usr/local/bin/cozyplane-responder"]
-          env:
-            - name: NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.nodeName
-            # CLUSTER_DOMAIN is autodetected from the cluster DNS (PTR of the
-            # kubernetes Service); set it to override.
-            # Forward external names to the node's own upstreams.
-            - name: RESOLV_CONF
-              value: /host/etc/resolv.conf
-          volumeMounts:
-            - name: host-resolv
-              mountPath: /host/etc/resolv.conf
-              readOnly: true
       volumes:
         - name: cni-bin
           hostPath:
@@ -242,7 +216,3 @@ spec:
           hostPath:
             path: /var/lib/cni
             type: DirectoryOrCreate
-        - name: host-resolv
-          hostPath:
-            path: /etc/resolv.conf
-            type: File

@@ -181,7 +181,7 @@ the pod UID:
   store;
 - the **CNI** tears the bridge down from the pod's own claims at DEL (read
   before releasing — releasing is what destroys them);
-- the **responder** identifies a querying VPC pod from the underlay source of
+- the DNS resolver, **`cozyplane-dns`**, identifies a querying VPC pod from the underlay source of
   its DNS packet: address → `FabricIP` → pod → `Port`. Two lookups instead of
   one, and no denormalized address to go stale;
 - the **datapath's restart rebuild** never read the Port at all — it re-derives
